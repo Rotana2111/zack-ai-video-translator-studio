@@ -1,0 +1,8 @@
+# AI Voice Cloning Engine (VoxCPM2) & PyTorch GPU Runtime
+# Install PyTorch CUDA first on NVIDIA GPUs:
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+# Or CPU-only:
+#   pip install torch torchaudio
+voxcpm>=2.0.0
+# Optional studio vocal/BGM stem separation (automatic FFmpeg fallback if omitted):
+# demucs

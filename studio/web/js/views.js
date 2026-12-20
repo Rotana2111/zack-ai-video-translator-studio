@@ -1,0 +1,2370 @@
+/* ==========================================================================
+   Zack AI Video Translator Studio v2.0 — Complete Redesigned Studio Panels
+   12 Modular Panels:
+     1. video_preview       (Centered video stage + Expandable 5-Track Timeline)
+     2. project_browser     (Project actions, Drag-drop Import, Media Info, Recent)
+     3. smart_inspector     (Contextual Right Inspector: Video/Segment/Speaker/Sub/Export)
+     4. speaker_manager     (Spacious Speaker Cards + Gender Compatibility Checker)
+     5. transcription       (Comfortable Script & Timing Editor + Resizable Columns)
+     6. translation         (Side-by-Side Resizable Translation + Bulk Script Editor)
+     7. voice_library       (Dedicated Voice Character Library via StudioVoiceLibrary)
+     8. audio_editor        (5-Track Audio Mixer + Sync & Fade Controls)
+     9. subtitle_editor     (Live Styled Subtitle Appearance + SRT/ASS/VTT Export)
+    10. export_settings     (Structured 2x2 Export Grid + Live Render Status)
+    11. processing_monitor  (Active Job Queue & History)
+    12. system_performance  (Live CPU / RAM / GPU / VRAM & Loaded AI Models)
+   ========================================================================== */
+
+window.StudioViews = (function () {
+  const A = () => window.StudioApp;
+  const W = () => window.StudioWorkspace;
+  const esc = (v) => A().esc(v);
+
+  function langOptions(selected, includeAuto = false) {
+    return Object.entries(A().state.meta?.languages || {})
+      .filter(([code]) => includeAuto || code !== "auto")
+      .map(([code, info]) => `<option value="${esc(code)}" ${code === selected ? "selected" : ""}>${esc(info.label)}</option>`)
+      .join("");
+  }
+
+  function whisperOptions(selected) {
+    return (A().state.meta?.whisper_models || [])
+      .map((m) => `<option value="${esc(m.id)}" ${m.id === selected ? "selected" : ""}>${esc(m.label)}</option>`)
+      .join("");
+  }
+
+  function styleOptions(selected) {
+    return Object.entries(A().state.meta?.translation_styles || {})
+      .map(([k, v]) => `<option value="${esc(k)}" ${k === selected ? "selected" : ""}>${esc(v.label)}</option>`)
+      .join("");
+  }
+
+  function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
+
+  function allLibraryCharacters() {
+    const vl = window.StudioVoiceLibrary?.vl?.characters || [];
+    return vl.length ? vl : (A().state.meta?.voice_characters || []);
+  }
+
+  function pickCompatibleCharacter(gender, targetLang, excludeIds = new Set()) {
+    const chars = allLibraryCharacters();
+    const g = (gender || "female").toLowerCase();
+    const lang = (targetLang || "km").toLowerCase();
+    return (
+      chars.find((c) => c.gender === g && c.language === lang && !excludeIds.has(c.id)) ||
+      chars.find((c) => c.gender === g && !excludeIds.has(c.id)) ||
+      chars.find((c) => c.gender === g) ||
+      chars[0]
+    );
+  }
+
+  function checkSpeakerCompat(spk, charObj) {
+    if (!spk || !charObj) return { ok: true };
+    const sg = (spk.gender || "").toLowerCase();
+    const cg = (charObj.gender || "").toLowerCase();
+    if ((sg === "female" || sg === "male") && (cg === "female" || cg === "male") && sg !== cg) {
+      return {
+        ok: false,
+        message: `Detected ${sg === "female" ? "Female" : "Male"} speaker is assigned a ${cg === "female" ? "Female" : "Male"} character (${charObj.name}).`,
+      };
+    }
+    return { ok: true };
+  }
+
+  function bindResizableScriptColumns(container) {
+    container.querySelectorAll(".col-split-handle").forEach((handle) => {
+      handle.onmousedown = (e) => {
+        e.preventDefault();
+        handle.classList.add("dragging");
+        const rowWrap = handle.closest(".script-cols-wrap");
+        const rect = rowWrap.getBoundingClientRect();
+        const onMove = (mv) => {
+          const pct = Math.max(25, Math.min(75, Math.round(((mv.clientX - rect.left) / rect.width) * 100)));
+          A().state.origColPct = pct;
+          document.documentElement.style.setProperty("--orig-col-pct", `${pct}%`);
+        };
+        const onUp = () => {
+          handle.classList.remove("dragging");
+          document.removeEventListener("mousemove", onMove);
+          document.removeEventListener("mouseup", onUp);
+        };
+        document.addEventListener("mousemove", onMove);
+        document.addEventListener("mouseup", onUp);
+      };
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Shared Segment Operations
+  // ------------------------------------------------------------------------
+  async function splitSegment(segId) {
+    const p = A().state.project;
+    if (!p) return;
+    A().pushUndo();
+    A().state.project = await A().api(`/api/projects/${p.id}/segments/${segId}/split`, { method: "POST", body: { split_ratio: 0.5 } });
+    W().refreshVisiblePanels(["transcription", "translation", "subtitle_editor", "smart_inspector"]);
+    A().drawStudioWaveform();
+    A().toast(`Split segment #${segId}`, "ok");
+  }
+
+  async function mergeSegments(id1, id2) {
+    const p = A().state.project;
+    if (!p) return;
+    A().pushUndo();
+    A().state.project = await A().api(`/api/projects/${p.id}/segments/merge`, { method: "POST", body: { first_id: id1, second_id: id2 } });
+    W().refreshVisiblePanels(["transcription", "translation", "subtitle_editor", "smart_inspector"]);
+    A().drawStudioWaveform();
+    A().toast(`Merged segments #${id1} & #${id2}`, "ok");
+  }
+
+  async function addSegmentAfter(afterId = null) {
+    const p = A().state.project;
+    if (!p) return;
+    A().pushUndo();
+    const segs = [...p.segments];
+    let idx = segs.length;
+    let startT = 0.0;
+    if (afterId != null) {
+      const f = segs.findIndex((s) => s.id === afterId);
+      if (f >= 0) { idx = f + 1; startT = segs[f].end; }
+    } else if (segs.length) startT = segs[segs.length - 1].end;
+
+    segs.splice(idx, 0, {
+      id: 0, speaker_id: p.speakers?.[0]?.speaker_id || "SPEAKER_01",
+      start: round2(startT), end: round2(startT + 2.5),
+      original_language: p.detected_language || "auto", original_text: "New dialogue line...",
+      confidence: 1.0, translated_text: "", voice_assignment: "", status: "edited",
+      user_edited_orig: true, user_edited_trans: false, incomplete_sentence: false,
+      timing_offset_ms: 0, speed_override: null, voice_audio_path: null, voice_duration: null, voice_engine_used: null, error_message: null,
+    });
+    segs.forEach((s, i) => { s.id = i + 1; });
+    p.segments = segs;
+    await A().saveSegmentsImmediate();
+    W().refreshVisiblePanels(["transcription", "translation", "smart_inspector"]);
+    A().drawStudioWaveform();
+    A().toast("Added segment.", "ok");
+  }
+
+  async function deleteSegment(segId) {
+    const p = A().state.project;
+    if (!p || !confirm(`Delete segment #${segId}?`)) return;
+    A().pushUndo();
+    p.segments = p.segments.filter((s) => s.id !== segId);
+    p.segments.forEach((s, i) => { s.id = i + 1; });
+    await A().saveSegmentsImmediate();
+    W().refreshVisiblePanels(["transcription", "translation", "subtitle_editor", "smart_inspector"]);
+    A().drawStudioWaveform();
+  }
+
+  async function regenerateSingleSegment(segId) {
+    const p = A().state.project;
+    if (!p) return;
+    try {
+      A().toast(`Regenerating voice #${segId}...`, "info");
+      await A().saveSegmentsImmediate();
+      const res = await A().api(`/api/projects/${p.id}/segments/${segId}/regenerate-voice`, { method: "POST" });
+      await A().refreshCurrentProject();
+      A().toast(`Segment #${segId} voiced via ${res.engine_used}`, "ok");
+    } catch (err) { A().toast(err.message, "err"); }
+  }
+
+  // ========================================================================
+  // PANEL 1: VIDEO PREVIEW + EXPANDABLE 5-TRACK TIMELINE
+  // ========================================================================
+  function renderVideoPreview(el, state) {
+    const p = state.project;
+    const hasVid = Boolean(p?.video?.source_path);
+    const streamUrl = hasVid ? `/api/media/stream?path=${encodeURIComponent(p.video.playable_path || p.video.source_path)}` : "";
+
+    if (!hasVid) {
+      const recent = (state.projectsList || []).slice(0, 4);
+      el.innerHTML = `
+        <div class="video-panel-wrap" style="align-items:center; justify-content:center; padding:24px;" id="vp-dropzone">
+          <div class="welcome-inline">
+            <div class="brand-mark" style="width:52px;height:52px;font-size:26px;margin:0 auto 14px;">Z</div>
+            <h2 style="margin:0 0 8px; font-size:20px;">Welcome to Zack AI Video Translator Studio</h2>
+            <p class="muted" style="margin:0 0 18px; font-size:14px;">
+              Import a video to start a new AI translation &amp; dubbing session, or open an existing project.
+            </p>
+            <div class="toolbar-group" style="justify-content:center; gap:10px; margin-bottom:14px;">
+              <button class="btn btn-lg btn-primary" id="vp-welcome-import">🎬 IMPORT YOUR VIDEO</button>
+              <label class="btn btn-lg" style="cursor:pointer;">⬆ Upload File<input type="file" id="vp-welcome-upload" accept="video/*,audio/*" style="display:none;" /></label>
+            </div>
+            <div class="toolbar-group" style="justify-content:center; gap:8px;">
+              <button class="btn btn-sm" id="vp-welcome-open">📂 Open Existing Project</button>
+              <button class="btn btn-sm" id="vp-welcome-vl">🎭 Voice Character Library</button>
+            </div>
+            ${
+              recent.length
+                ? `<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border);">
+                     <div class="small muted" style="margin-bottom:8px;font-weight:700;">Recent Projects</div>
+                     <div class="toolbar-group" style="justify-content:center;gap:6px;">
+                       ${recent.map((rp) => `<button class="btn btn-xs" data-wl-open="${esc(rp.id)}">📁 ${esc(rp.name)}</button>`).join("")}
+                     </div>
+                   </div>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+      document.getElementById("vp-welcome-import").onclick = async () => {
+        const r = await A().api("/api/dialogs/pick-video");
+        if (r.path) await A().quickImportVideoPath(r.path);
+      };
+      document.getElementById("vp-welcome-upload").onchange = (e) => A().quickUploadVideoFile(e.target.files?.[0]);
+      document.getElementById("vp-welcome-open").onclick = () => openProjectsModal();
+      document.getElementById("vp-welcome-vl").onclick = () => W().openVoiceLibraryDrawer();
+      el.querySelectorAll("[data-wl-open]").forEach((b) => { b.onclick = () => A().loadProject(b.dataset.wlOpen); });
+      const dz = document.getElementById("vp-dropzone");
+      dz.ondragover = (e) => { e.preventDefault(); };
+      dz.ondrop = (e) => { e.preventDefault(); if (e.dataTransfer.files?.length) A().quickUploadVideoFile(e.dataTransfer.files[0]); };
+      return;
+    }
+
+    const spks = p.speakers || [];
+    el.innerHTML = `
+      <div class="video-panel-wrap">
+        <div class="video-viewport" id="video-viewport" title="Click video to inspect properties">
+          <video id="studio-video" playsinline preload="metadata" poster="/api/projects/${esc(p.id)}/thumbnail?_t=${encodeURIComponent(p.updated_at || "1")}" src="${streamUrl}"></video>
+          <div class="live-subtitle-overlay pos-${esc(p.subtitles?.position || "bottom")}" id="live-sub-overlay">
+            <span class="live-sub-text" id="live-sub-text"></span>
+          </div>
+        </div>
+
+        <!-- Clean Video Player Transport Bar -->
+        <div class="transport-bar">
+          <div class="transport-group">
+            <button class="play-btn-main" id="vp-play" title="Play / Pause (Space)">▶</button>
+            <button class="icon-btn" id="vp-back5" title="Back 5s">⏪</button>
+            <button class="icon-btn" id="vp-fwd5" title="Forward 5s">⏩</button>
+            <span class="time-readout" id="vp-time">00:00.0 / ${A().formatDuration(p.video.duration, true)}</span>
+          </div>
+          <div class="transport-group">
+            <button class="btn btn-xs" id="vp-preview-dub" title="Preview synchronized dubbed audio mix">🎧 Dub Mix</button>
+            <select class="compact-select adv-only" id="vp-qual" title="Preview Quality" style="height:28px;padding:2px 6px;font-size:12px;">
+              <option value="auto" ${state.previewQuality === "auto" ? "selected" : ""}>Auto</option>
+              <option value="high" ${state.previewQuality === "high" ? "selected" : ""}>Full HD</option>
+              <option value="fast" ${state.previewQuality === "fast" ? "selected" : ""}>Fast</option>
+            </select>
+            <select class="compact-select" id="vp-speed" title="Playback Speed" style="height:28px;padding:2px 6px;font-size:12px;">
+              <option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1.0×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2.0×</option>
+            </select>
+            <button class="icon-btn" id="vp-mute" title="Mute / Unmute" style="width:28px;height:28px;">🔊</button>
+            <input type="range" id="vp-vol" min="0" max="1" step="0.05" value="1" class="vol-slider" title="Volume" />
+            <button class="icon-btn" id="vp-fs" title="Fullscreen" style="width:28px;height:28px;">⛶</button>
+          </div>
+        </div>
+
+        <!-- Multi-Track Expandable Studio Timeline -->
+        <div class="timeline-dock ${state.timelineExpanded ? "expanded" : ""}" id="timeline-dock">
+          <div class="timeline-toolbar">
+            <div class="toolbar-group" style="gap:6px;">
+              <strong style="font-size:12px;">Timeline</strong>
+              ${spks.slice(0, 5).map((s) => `<span class="tag" style="border-left:3px solid ${esc(s.color)};padding-left:6px;">${esc(s.display_name)}</span>`).join("")}
+            </div>
+            <div class="toolbar-group" style="gap:5px;">
+              <button class="btn btn-xs adv-only" id="tl-z-out" title="Zoom Out">－</button>
+              <span class="small muted mono adv-only" id="tl-z-lbl">${state.timelineZoom}×</span>
+              <button class="btn btn-xs adv-only" id="tl-z-in" title="Zoom In">＋</button>
+              <button class="btn btn-xs adv-only" id="tl-z-fit" title="Fit Timeline">Fit</button>
+              <button class="btn btn-xs ${state.timelineExpanded ? "btn-primary" : ""}" id="tl-expand" title="Switch between Compact and 5-Track Expanded Timeline">
+                ${state.timelineExpanded ? "⇕ Compact" : "⇕ 5-Track Timeline"}
+              </button>
+            </div>
+          </div>
+          <div class="timeline-scroll-wrap" id="timeline-scroll-wrap">
+            <canvas id="studio-waveform" class="studio-waveform-canvas" title="Click or drag playhead to seek · Click segment to edit"></canvas>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const vid = document.getElementById("studio-video");
+    const playBtn = document.getElementById("vp-play");
+    const timeEl = document.getElementById("vp-time");
+    const updTime = () => {
+      if (timeEl) timeEl.textContent = `${A().formatDuration(vid.currentTime, true)} / ${A().formatDuration(vid.duration || p.video.duration, true)}`;
+    };
+
+    document.getElementById("video-viewport").onclick = (e) => {
+      if (e.target === vid || e.target.id === "video-viewport") A().setSelectionContext("video", null, false);
+    };
+    playBtn.onclick = () => { if (vid.paused) vid.play(); else vid.pause(); };
+    document.getElementById("vp-back5").onclick = () => A().seekVideo(vid.currentTime - 5);
+    document.getElementById("vp-fwd5").onclick = () => A().seekVideo(vid.currentTime + 5);
+    document.getElementById("vp-speed").onchange = (e) => { vid.playbackRate = parseFloat(e.target.value) || 1; };
+    document.getElementById("vp-qual")?.addEventListener("change", (e) => {
+      state.previewQuality = e.target.value;
+      vid.style.imageRendering = state.previewQuality === "fast" ? "pixelated" : "auto";
+    });
+    document.getElementById("vp-vol").oninput = (e) => { vid.volume = parseFloat(e.target.value); vid.muted = vid.volume === 0; };
+    document.getElementById("vp-mute").onclick = () => { vid.muted = !vid.muted; document.getElementById("vp-mute").textContent = vid.muted ? "🔇" : "🔊"; };
+    document.getElementById("vp-fs").onclick = () => {
+      const vp = document.getElementById("video-viewport");
+      if (document.fullscreenElement) document.exitFullscreen(); else vp?.requestFullscreen?.();
+    };
+    document.getElementById("vp-preview-dub").onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        const t = Math.max(0, Math.floor(vid.currentTime || 0));
+        const res = await A().api(`/api/projects/${p.id}/audio/preview-mix`, { method: "POST", body: { start_sec: t, end_sec: t + 18 } });
+        A().playAudioUrl(res.audio_url, `Synced Dub Mix (${t}s–${t + 18}s)`);
+      } catch (err) { A().toast(err.message, "err"); }
+      finally { e.target.disabled = false; }
+    };
+
+    // Multi-track timeline zoom & expand controls
+    const setZoom = (nz) => {
+      state.timelineZoom = Math.max(1, Math.min(8, nz));
+      const lbl = document.getElementById("tl-z-lbl");
+      if (lbl) lbl.textContent = `${state.timelineZoom}×`;
+      A().drawStudioWaveform();
+    };
+    document.getElementById("tl-z-out")?.addEventListener("click", () => setZoom(state.timelineZoom - 1));
+    document.getElementById("tl-z-in")?.addEventListener("click", () => setZoom(state.timelineZoom + 1));
+    document.getElementById("tl-z-fit")?.addEventListener("click", () => setZoom(1));
+    document.getElementById("tl-expand").onclick = () => {
+      state.timelineExpanded = !state.timelineExpanded;
+      const dock = document.getElementById("timeline-dock");
+      dock?.classList.toggle("expanded", state.timelineExpanded);
+      document.getElementById("tl-expand").textContent = state.timelineExpanded ? "⇕ Compact" : "⇕ 5-Track Timeline";
+      document.getElementById("tl-expand").classList.toggle("btn-primary", state.timelineExpanded);
+      A().drawStudioWaveform();
+    };
+
+    vid.addEventListener("play", () => { playBtn.textContent = "⏸"; });
+    vid.addEventListener("pause", () => { playBtn.textContent = "▶"; });
+    vid.addEventListener("timeupdate", () => { updTime(); A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); });
+    vid.addEventListener("loadedmetadata", () => { updTime(); A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); });
+    setTimeout(() => { A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); }, 50);
+  }
+
+  // ========================================================================
+  // PANEL 2: PROJECT & MEDIA BROWSER (LEFT SIDEBAR ~18%)
+  // ========================================================================
+  function renderProjectBrowser(el, state) {
+    const p = state.project;
+    const v = p?.video;
+    const hasVid = Boolean(v?.source_path);
+    const recent = (state.projectsList || []).slice(0, 7);
+
+    el.innerHTML = `
+      <div style="display:flex;gap:5px;margin-bottom:10px;">
+        <button class="btn btn-sm btn-primary" id="pb-new" style="flex:1;padding:0 8px;">＋ New</button>
+        <button class="btn btn-sm" id="pb-open" style="flex:1;padding:0 8px;">📂 Open</button>
+        <button class="btn btn-sm" id="pb-save" title="Save Project (Ctrl+S)" style="padding:0 9px;">💾</button>
+      </div>
+
+      <div class="drop-compact" id="pb-drop">
+        <div style="font-weight:700;font-size:14px;">🎬 Import Video</div>
+        <div class="small muted" style="margin:3px 0 9px;">Drop video file or browse disk</div>
+        <div class="toolbar-group" style="justify-content:center;">
+          <button class="btn btn-sm btn-primary" id="pb-browse">Browse</button>
+          <label class="btn btn-sm" style="cursor:pointer;">Upload<input type="file" id="pb-upload" accept="video/*,audio/*" style="display:none;" /></label>
+        </div>
+      </div>
+
+      ${
+        hasVid
+          ? `<div class="video-thumb-card" id="pb-media-card" style="cursor:pointer;" title="Click to inspect video details">
+               <img class="video-thumb-img" src="/api/projects/${esc(p.id)}/thumbnail?_t=${encodeURIComponent(p.updated_at || "1")}" onerror="this.style.display='none'" />
+               <div class="video-meta-body">
+                 <div style="font-weight:700;font-size:13px;margin-bottom:6px;word-break:break-word;">${esc(v.filename)}</div>
+                 <div class="meta-kv"><span>Duration</span><strong>${A().formatDuration(v.duration)}</strong></div>
+                 <div class="meta-kv"><span>Size</span><strong>${A().formatBytes(v.file_size_bytes)}</strong></div>
+                 <div class="meta-kv"><span>Video</span><strong>${v.width}×${v.height} · ${v.fps}fps</strong></div>
+                 <div class="meta-kv"><span>Audio</span><strong>${esc((v.audio_codec || "").toUpperCase())} ${v.audio_sample_rate}Hz</strong></div>
+                 <div class="toolbar-group" style="margin-top:8px;">
+                   <button class="btn btn-xs" id="pb-folder">📂 Folder</button>
+                   <a class="btn btn-xs" href="/api/projects/${esc(p.id)}/subtitles/download/srt" download>⬇ SRT</a>
+                   <a class="btn btn-xs" href="/api/projects/${esc(p.id)}/subtitles/download/ass" download>⬇ ASS</a>
+                 </div>
+               </div>
+             </div>`
+          : ""
+      }
+
+      <div class="section-heading" style="margin-top:12px;">
+        <span>Recent Projects</span>
+        <button class="btn btn-xs btn-ghost" id="pb-all">Manage</button>
+      </div>
+      ${
+        recent.length === 0
+          ? `<div class="small muted">No saved projects yet.</div>`
+          : recent.map((rp) => `
+              <div class="recent-item ${p && p.id === rp.id ? "active" : ""}" data-pb-open="${esc(rp.id)}">
+                <div style="font-weight:700;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(rp.name)}</div>
+                <div class="small muted" style="display:flex;justify-content:space-between;margin-top:2px;">
+                  <span>${esc(rp.status)} · ${rp.segment_count} lines</span>
+                  <span>${A().formatDuration(rp.video_duration)}</span>
+                </div>
+              </div>`).join("")
+      }
+    `;
+
+    document.getElementById("pb-new").onclick = () => openNewProjectModal();
+    document.getElementById("pb-open").onclick = () => openProjectsModal();
+    document.getElementById("pb-save").onclick = () => A().saveSegmentsImmediate().then(() => A().toast("Project saved!", "ok"));
+    document.getElementById("pb-browse").onclick = async () => { const r = await A().api("/api/dialogs/pick-video"); if (r.path) await A().quickImportVideoPath(r.path); };
+    document.getElementById("pb-upload").onchange = (e) => A().quickUploadVideoFile(e.target.files?.[0]);
+    const dz = document.getElementById("pb-drop");
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("dragover"); };
+    dz.ondragleave = () => dz.classList.remove("dragover");
+    dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("dragover"); if (e.dataTransfer.files?.length) A().quickUploadVideoFile(e.dataTransfer.files[0]); };
+    document.getElementById("pb-media-card")?.addEventListener("click", (e) => {
+      if (!e.target.closest("button,a")) A().setSelectionContext("video", null, true);
+    });
+    document.getElementById("pb-folder")?.addEventListener("click", () => A().api(`/api/projects/${p.id}/open-folder`, { method: "POST" }));
+    document.getElementById("pb-all").onclick = () => openProjectsModal();
+    el.querySelectorAll("[data-pb-open]").forEach((i) => { i.onclick = () => A().loadProject(i.dataset.pbOpen); });
+  }
+
+  // ========================================================================
+  // PANEL 3: SMART CONTEXTUAL INSPECTOR (ADAPTS TO SELECTION!)
+  // ========================================================================
+  function renderSmartInspector(el, state) {
+    const p = state.project;
+    if (!p) {
+      el.innerHTML = `<div class="studio-card"><div class="section-heading"><span>Contextual Inspector</span></div><p class="muted small">Import or open a project. This panel automatically adapts to whatever you select — Video, Segment, Speaker, Subtitle, or Export.</p></div>`;
+      return;
+    }
+
+    const ctx = state.selectionContext || "video";
+    const pills = [
+      ["video", "🎬 Video"],
+      ["segment", "🎙 Segment"],
+      ["speaker", "🗣 Speaker"],
+      ["subtitle", "💬 Subtitles"],
+      ["export", "🚀 Export"],
+    ];
+
+    const headerBar = `
+      <div class="toolbar-group" style="margin-bottom:12px;gap:4px;">
+        ${pills.map(([k, lbl]) => `<button class="btn btn-xs ${ctx === k ? "btn-primary" : "btn-ghost"}" data-ictx="${k}">${lbl}</button>`).join("")}
+      </div>
+    `;
+
+    let bodyHtml = "";
+
+    if (ctx === "segment") {
+      const seg = p.segments.find((s) => s.id === state.selectedSegmentId) || p.segments[0];
+      if (!seg) {
+        bodyHtml = `<div class="studio-card"><p class="muted small">No transcription segments yet. Run Step 2 (Transcribe) first.</p></div>`;
+      } else {
+        const spks = p.speakers || [];
+        bodyHtml = `
+          <div class="studio-card">
+            <div class="section-heading">
+              <span>Segment #${seg.id}</span>
+              <span class="tag ${seg.status === "voiced" ? "tag-ok" : "tag-accent"}">${esc(seg.status)}</span>
+            </div>
+            <div class="grid-2" style="gap:8px;">
+              <div class="field"><label>Start (sec)</label><input type="number" step="0.05" id="ins-seg-start" value="${seg.start}" /></div>
+              <div class="field"><label>End (sec)</label><input type="number" step="0.05" id="ins-seg-end" value="${seg.end}" /></div>
+            </div>
+            <div class="toolbar-group" style="margin-bottom:10px;">
+              <button class="btn btn-xs" id="ins-nudge-l">−0.1s</button>
+              <button class="btn btn-xs" id="ins-nudge-r">+0.1s</button>
+              <span class="small muted">Duration: <strong>${Math.max(0, seg.end - seg.start).toFixed(2)}s</strong> · Conf ${Math.round((seg.confidence || 0) * 100)}%</span>
+            </div>
+            <div class="field">
+              <label>Speaker</label>
+              <select id="ins-seg-spk">
+                ${(spks.length ? spks : [{ speaker_id: "SPEAKER_01", display_name: "Speaker 1", gender: "male" }])
+                  .map((s) => `<option value="${esc(s.speaker_id)}" ${s.speaker_id === seg.speaker_id ? "selected" : ""}>${s.gender === "female" ? "♀" : "♂"} ${esc(s.display_name)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field"><label>Original Text</label><textarea id="ins-seg-orig" rows="3">${esc(seg.original_text)}</textarea></div>
+            <div class="field"><label>Translated Dialogue</label><textarea id="ins-seg-trans" rows="3">${esc(seg.translated_text)}</textarea></div>
+            <div class="grid-2 adv-only" style="gap:8px;">
+              <div class="field"><label>Timing Offset (ms)</label><input type="number" step="50" id="ins-seg-off" value="${seg.timing_offset_ms || 0}" /></div>
+              <div class="field"><label>Speed Override</label><input type="number" step="0.05" min="0.7" max="1.4" id="ins-seg-spd" value="${seg.speed_override || ""}" placeholder="Auto" /></div>
+            </div>
+            <div class="toolbar-group" style="margin-top:8px;">
+              <button class="btn btn-sm" id="ins-play-orig">▶ Original</button>
+              <button class="btn btn-sm" id="ins-play-dub" ${seg.voice_audio_path ? "" : "disabled"}>🔊 Dub</button>
+              <button class="btn btn-sm btn-primary" id="ins-regen">🔄 Regen Voice</button>
+            </div>
+          </div>
+        `;
+      }
+    } else if (ctx === "speaker") {
+      const spk = (p.speakers || []).find((s) => s.speaker_id === state.selectedSpeakerId) || p.speakers?.[0];
+      if (!spk) {
+        bodyHtml = `<div class="studio-card"><p class="muted small">No speakers detected yet. Run Transcription or switch to Single Voice in the Speakers tab.</p><button class="btn btn-sm btn-primary" id="ins-goto-spk">Open Speakers</button></div>`;
+      } else {
+        const chars = allLibraryCharacters();
+        const curChar = chars.find((c) => c.id === spk.voice_character_id);
+        const compat = checkSpeakerCompat(spk, curChar);
+        bodyHtml = `
+          <div class="studio-card">
+            <div class="section-heading">
+              <span>${esc(spk.display_name)}</span>
+              <span class="tag tag-${spk.gender}">${spk.gender === "female" ? "♀ Female" : "♂ Male"} · ${spk.avg_pitch_hz}Hz</span>
+            </div>
+            ${
+              !compat.ok
+                ? `<div class="compat-warning"><strong>⚠ Gender Mismatch:</strong> ${esc(compat.message)}
+                     <div class="toolbar-group" style="margin-top:6px;"><button class="btn btn-xs btn-primary" id="ins-fix-compat">Fix Automatically</button></div>
+                   </div>`
+                : ""
+            }
+            <div class="field"><label>Assigned Voice Character</label>
+              <select id="ins-spk-char">
+                <option value="">Cloned from Video / Auto</option>
+                ${chars.map((c) => `<option value="${esc(c.id)}" ${spk.voice_character_id === c.id ? "selected" : ""}>${c.gender === "female" ? "♀" : "♂"} ${esc(c.name)} (${esc(c.language.toUpperCase())})</option>`).join("")}
+              </select>
+            </div>
+            <div class="grid-2" style="gap:8px;">
+              <div class="field"><label>AI Engine</label><select id="ins-spk-eng"><option value="voxcpm2" ${spk.voice_engine === "voxcpm2" ? "selected" : ""}>VoxCPM2 Clone</option><option value="edge_tts" ${spk.voice_engine === "edge_tts" ? "selected" : ""}>Fast Neural</option></select></div>
+              <div class="field"><label>Presentation</label><select id="ins-spk-gen"><option value="female" ${spk.gender === "female" ? "selected" : ""}>♀ Female</option><option value="male" ${spk.gender === "male" ? "selected" : ""}>♂ Male</option></select></div>
+            </div>
+            <div class="field adv-only"><label>VoxCPM2 Style / Emotion Prompt</label><input type="text" id="ins-spk-prompt" value="${esc(spk.voxcpm_style_prompt || "")}" placeholder="e.g., warm expressive storyteller" /></div>
+            <div class="toolbar-group" style="margin-top:8px;">
+              <button class="btn btn-sm" id="ins-spk-orig" ${spk.reference_audio_path ? "" : "disabled"}>▶ Original</button>
+              <button class="btn btn-sm btn-primary" id="ins-spk-prev">🔊 Preview Voice</button>
+              <button class="btn btn-sm" id="ins-spk-lib">🎭 Browse Library</button>
+            </div>
+          </div>
+        `;
+      }
+    } else if (ctx === "subtitle") {
+      const s = p.subtitles;
+      bodyHtml = `
+        <div class="studio-card">
+          <div class="section-heading"><span>Subtitle Appearance</span><span class="tag ${s.enabled ? "tag-ok" : ""}">${s.enabled ? "Visible" : "Hidden"}</span></div>
+          <label class="toggle-line"><span>Show Subtitles</span><input type="checkbox" id="ins-sub-en" ${s.enabled ? "checked" : ""} /></label>
+          <label class="toggle-line"><span>Burn into Exported Video</span><input type="checkbox" id="ins-sub-burn" ${s.burn_into_video ? "checked" : ""} /></label>
+          <div class="field"><label>Track Mode</label><select id="ins-sub-tr"><option value="translated" ${s.track_mode === "translated" ? "selected" : ""}>Translated</option><option value="original" ${s.track_mode === "original" ? "selected" : ""}>Original</option><option value="bilingual" ${s.track_mode === "bilingual" ? "selected" : ""}>Bilingual Dual</option></select></div>
+          <div class="grid-2" style="gap:8px;">
+            <div class="field"><label>Font Size</label><input type="number" id="ins-sub-sz" min="12" max="54" value="${s.font_size}" /></div>
+            <div class="field"><label>Position</label><select id="ins-sub-pos"><option value="bottom" ${s.position === "bottom" ? "selected" : ""}>Bottom</option><option value="middle" ${s.position === "middle" ? "selected" : ""}>Middle</option><option value="top" ${s.position === "top" ? "selected" : ""}>Top</option></select></div>
+          </div>
+          <div class="field"><label>Text Color</label><input type="color" id="ins-sub-col" value="${esc(s.primary_color)}" style="height:36px;padding:3px;" /></div>
+          <button class="btn btn-sm btn-primary" id="ins-sub-save" style="width:100%;">💾 Apply Subtitle Style</button>
+        </div>
+      `;
+    } else if (ctx === "export") {
+      const m = p.audio_mix;
+      const r = p.render;
+      const gpuReady = state.metrics?.gpu?.available;
+      bodyHtml = `
+        <div class="studio-card">
+          <div class="section-heading"><span>Export Summary</span><span class="tag ${gpuReady ? "tag-ok" : "tag-accent"}">${gpuReady ? "NVENC GPU" : "CPU"}</span></div>
+          <div class="meta-kv"><span>Format</span><strong>${esc((r.export_format || "mp4").toUpperCase())}</strong></div>
+          <div class="meta-kv"><span>Resolution</span><strong>${esc(r.resolution)} @ ${esc(r.fps)} FPS</strong></div>
+          <div class="meta-kv"><span>Translated Voice</span><strong>${m.dub_voice_enabled ? "ON" : "OFF"}</strong></div>
+          <div class="meta-kv"><span>Original Voice</span><strong>${m.original_vocals_enabled ? "ON" : "OFF"}</strong></div>
+          <div class="meta-kv"><span>BGM / Source FX</span><strong>${m.bgm_enabled ? "BGM" : "—"} / ${m.sfx_enabled ? "SFX" : "—"}</strong></div>
+          <button class="btn btn-lg btn-primary" id="ins-export-now" style="width:100%;margin-top:12px;">🚀 Start Rendering &amp; Export</button>
+        </div>
+      `;
+    } else {
+      // Video Context
+      const v = p.video || {};
+      bodyHtml = `
+        <div class="studio-card">
+          <div class="section-heading"><span>Video Properties</span><span class="tag tag-accent">${v.source_path ? "Loaded" : "Empty"}</span></div>
+          ${
+            v.source_path
+              ? `<div class="meta-kv"><span>File</span><strong style="max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(v.filename)}</strong></div>
+                 <div class="meta-kv"><span>Duration</span><strong>${A().formatDuration(v.duration, true)}</strong></div>
+                 <div class="meta-kv"><span>Resolution</span><strong>${v.width}×${v.height}</strong></div>
+                 <div class="meta-kv"><span>Frame Rate</span><strong>${v.fps} fps</strong></div>
+                 <div class="meta-kv"><span>Video Codec</span><strong>${esc((v.video_codec || "").toUpperCase())}</strong></div>
+                 <div class="meta-kv"><span>Audio</span><strong>${esc((v.audio_codec || "").toUpperCase())} · ${v.audio_sample_rate} Hz</strong></div>
+                 <div class="toolbar-group" style="margin-top:12px;">
+                   <button class="btn btn-sm btn-primary" id="ins-vid-tr" style="flex:1;">🎙 Go to Transcribe</button>
+                   <button class="btn btn-sm" id="ins-vid-dir">📂 Folder</button>
+                 </div>`
+              : `<p class="muted small">No video imported yet. Drop a video into the left panel or center stage to begin.</p>`
+          }
+        </div>
+      `;
+    }
+
+    el.innerHTML = headerBar + bodyHtml;
+
+    el.querySelectorAll("[data-ictx]").forEach((b) => {
+      b.onclick = () => { state.selectionContext = b.dataset.ictx; renderSmartInspector(el, state); };
+    });
+
+    if (ctx === "segment") {
+      const seg = p.segments.find((s) => s.id === state.selectedSegmentId) || p.segments[0];
+      if (seg) {
+        const saveSeg = () => {
+          A().pushUndo();
+          seg.start = Math.max(0, parseFloat(document.getElementById("ins-seg-start").value) || 0);
+          seg.end = Math.max(seg.start + 0.1, parseFloat(document.getElementById("ins-seg-end").value) || seg.start + 1);
+          seg.speaker_id = document.getElementById("ins-seg-spk").value;
+          seg.original_text = document.getElementById("ins-seg-orig").value;
+          seg.translated_text = document.getElementById("ins-seg-trans").value;
+          seg.user_edited_orig = true;
+          seg.user_edited_trans = true;
+          const offEl = document.getElementById("ins-seg-off");
+          if (offEl) seg.timing_offset_ms = parseInt(offEl.value, 10) || 0;
+          const spdEl = document.getElementById("ins-seg-spd");
+          if (spdEl) seg.speed_override = spdEl.value ? parseFloat(spdEl.value) : null;
+          A().scheduleAutosave();
+          W().refreshVisiblePanels(["transcription", "translation"]);
+          A().drawStudioWaveform();
+        };
+        ["ins-seg-start","ins-seg-end","ins-seg-spk","ins-seg-orig","ins-seg-trans","ins-seg-off","ins-seg-spd"].forEach((id) => {
+          document.getElementById(id)?.addEventListener("change", saveSeg);
+        });
+        document.getElementById("ins-nudge-l").onclick = () => { document.getElementById("ins-seg-start").value = round2(Math.max(0, seg.start - 0.1)); saveSeg(); };
+        document.getElementById("ins-nudge-r").onclick = () => { document.getElementById("ins-seg-start").value = round2(seg.start + 0.1); saveSeg(); };
+        document.getElementById("ins-play-orig").onclick = () => { A().seekVideo(seg.start); A().playAudioUrl(`/api/projects/${p.id}/segments/${seg.id}/orig-audio`, `Original #${seg.id}`); };
+        document.getElementById("ins-play-dub")?.addEventListener("click", () => A().playAudioUrl(`/api/projects/${p.id}/segments/${seg.id}/voice-audio`, `Dub #${seg.id}`));
+        document.getElementById("ins-regen").onclick = () => regenerateSingleSegment(seg.id);
+      }
+    } else if (ctx === "speaker") {
+      document.getElementById("ins-goto-spk")?.addEventListener("click", () => W().showPanel("speaker_manager", "right"));
+      const spk = (p.speakers || []).find((s) => s.speaker_id === state.selectedSpeakerId) || p.speakers?.[0];
+      if (spk) {
+        document.getElementById("ins-fix-compat")?.addEventListener("click", async () => {
+          const match = pickCompatibleCharacter(spk.gender, p.target_language);
+          if (!match) return;
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spk.speaker_id}/apply-character`, { method: "POST", body: { character_id: match.id } });
+          A().toast(`Fixed! Assigned ${match.name} (${match.gender}) to ${spk.display_name}.`, "ok");
+          W().refreshVisiblePanels(["speaker_manager", "smart_inspector"]);
+        });
+        document.getElementById("ins-spk-char").onchange = async (e) => {
+          if (!e.target.value) return;
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spk.speaker_id}/apply-character`, { method: "POST", body: { character_id: e.target.value } });
+          W().refreshVisiblePanels(["speaker_manager", "smart_inspector"]);
+        };
+        document.getElementById("ins-spk-eng").onchange = async (e) => {
+          spk.voice_engine = e.target.value;
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: p.speakers } });
+          W().refreshVisiblePanels(["speaker_manager"]);
+        };
+        document.getElementById("ins-spk-gen").onchange = async (e) => {
+          spk.gender = e.target.value;
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: p.speakers } });
+          W().refreshVisiblePanels(["speaker_manager", "smart_inspector"]);
+        };
+        document.getElementById("ins-spk-prompt")?.addEventListener("change", async (e) => {
+          spk.voxcpm_style_prompt = e.target.value;
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: p.speakers } });
+        });
+        document.getElementById("ins-spk-orig")?.addEventListener("click", () => A().playAudioUrl(`/api/projects/${p.id}/speakers/${spk.speaker_id}/preview-original`, `${spk.display_name} Original`));
+        document.getElementById("ins-spk-prev").onclick = async (e) => {
+          e.target.disabled = true;
+          try {
+            const res = await A().api(`/api/projects/${p.id}/speakers/${spk.speaker_id}/preview-target`, { method: "POST", body: { sample_text: "" } });
+            A().playAudioUrl(res.audio_url, `${spk.display_name} (${res.engine_used})`);
+          } catch (err) { A().toast(err.message, "err"); }
+          finally { e.target.disabled = false; }
+        };
+        document.getElementById("ins-spk-lib").onclick = () => W().openVoiceLibraryDrawer();
+      }
+    } else if (ctx === "subtitle") {
+      const syncSub = async (persist) => {
+        p.subtitles = {
+          ...p.subtitles,
+          enabled: document.getElementById("ins-sub-en").checked,
+          burn_into_video: document.getElementById("ins-sub-burn").checked,
+          track_mode: document.getElementById("ins-sub-tr").value,
+          font_size: parseInt(document.getElementById("ins-sub-sz").value, 10) || 24,
+          position: document.getElementById("ins-sub-pos").value,
+          primary_color: document.getElementById("ins-sub-col").value,
+        };
+        A().updateLiveSubtitleOverlay();
+        if (persist) { await A().saveProjectConfig({ subtitles: p.subtitles }); A().toast("Subtitles saved!", "ok"); W().refreshVisiblePanels(["subtitle_editor"]); }
+      };
+      ["ins-sub-en","ins-sub-burn","ins-sub-tr","ins-sub-sz","ins-sub-pos","ins-sub-col"].forEach((id) => document.getElementById(id).oninput = () => syncSub(false));
+      document.getElementById("ins-sub-save").onclick = () => syncSub(true);
+    } else if (ctx === "export") {
+      document.getElementById("ins-export-now").onclick = async () => {
+        const job = await A().api(`/api/projects/${p.id}/render`, { method: "POST", body: { render: p.render, audio_mix: p.audio_mix, auto_voice_if_missing: true } });
+        A().trackJob(job);
+      };
+    } else {
+      document.getElementById("ins-vid-tr")?.addEventListener("click", () => A().activateStep("transcribe"));
+      document.getElementById("ins-vid-dir")?.addEventListener("click", () => A().api(`/api/projects/${p.id}/open-folder`, { method: "POST" }));
+    }
+  }
+
+  // ========================================================================
+  // PANEL 4: INTELLIGENT SPEAKER MANAGER (Filters, Confidence, Manual CRUD, Auto-Match)
+  // ========================================================================
+  function renderSpeakerManager(el, state) {
+    const p = state.project;
+    if (!p) { el.innerHTML = `<div class="muted" style="padding:18px;">Import a video to detect and configure speakers.</div>`; return; }
+    const spks = p.speakers || [];
+    const segs = p.segments || [];
+    const allChars = allLibraryCharacters();
+    const templates = state.templates || [];
+    const isSingle = (p.voice_mode || "multi") === "single";
+    const activeSingle = allChars.find((c) => c.id === p.single_voice_character_id) || allChars[0];
+    const filter = state.speakerFilter || "all";
+
+    const assignedCnt = spks.filter((s) => s.assignment_status === "assigned" || (s.voice_character_id && s.gender !== "uncertain")).length;
+    const reviewCnt = spks.filter((s) => s.needs_review || s.gender === "uncertain" || s.assignment_status === "incompatible" || s.assignment_status === "unassigned").length;
+    const filteredSpks = spks.filter((s) => {
+      if (filter === "female") return s.gender === "female";
+      if (filter === "male") return s.gender === "male";
+      if (filter === "uncertain") return s.gender === "uncertain" || s.detected_gender === "uncertain";
+      if (filter === "unassigned") return !s.voice_character_id || s.assignment_status === "unassigned";
+      if (filter === "needs_review") return s.needs_review || s.gender === "uncertain" || s.assignment_status === "incompatible" || s.confidence_level === "low";
+      return true;
+    });
+
+    const filterChips = [
+      ["all", `All (${spks.length})`],
+      ["female", `♀ Female (${spks.filter((s) => s.gender === "female").length})`],
+      ["male", `♂ Male (${spks.filter((s) => s.gender === "male").length})`],
+      ["uncertain", `❓ Uncertain (${spks.filter((s) => s.gender === "uncertain").length})`],
+      ["unassigned", `Unassigned (${spks.filter((s) => !s.voice_character_id || s.assignment_status === "unassigned").length})`],
+      ["needs_review", `⚠ Review (${reviewCnt})`],
+    ];
+
+    el.innerHTML = `
+      <div class="toolbar" style="margin-bottom:8px;">
+        <button class="btn btn-sm btn-primary" id="sm-gen-all">✨ Generate Voices</button>
+        <button class="btn btn-sm" id="sm-open-lib">🎭 Voice Library</button>
+      </div>
+
+      <div class="mode-pair">
+        <div class="mode-pill ${!isSingle ? "active" : ""}" id="sm-m-multi">
+          <div style="font-weight:700;">🎭 Multi-Voice</div>
+          <div class="small muted">Distinct per speaker</div>
+        </div>
+        <div class="mode-pill ${isSingle ? "active" : ""}" id="sm-m-single">
+          <div style="font-weight:700;">🎙 Single Voice</div>
+          <div class="small muted">One voice all lines</div>
+        </div>
+      </div>
+
+      ${
+        isSingle
+          ? `<div class="spk-card" id="sm-single-drop" style="border-left-color:var(--accent);" title="Drag any character from Voice Library here">
+               <div class="spk-header">
+                 <strong style="font-size:14.5px;">${esc(activeSingle?.name || "Select Voice Character")}</strong>
+                 <span class="tag tag-accent">Single Voice</span>
+               </div>
+               <div class="field">
+                 <label>Voice Character</label>
+                 <select id="sm-single-char">${allChars.map((c) => `<option value="${esc(c.id)}" ${c.id === p.single_voice_character_id ? "selected" : ""}>${c.gender === "female" ? "♀" : "♂"} ${esc(c.name)} (${esc(c.language.toUpperCase())} · ${esc(c.speaking_style)})</option>`).join("")}</select>
+               </div>
+               <div class="field">
+                 <label>AI Voice Engine</label>
+                 <select id="sm-single-eng"><option value="edge_tts" ${p.single_voice_engine === "edge_tts" ? "selected" : ""}>⚡ Fast Neural TTS</option><option value="voxcpm2" ${p.single_voice_engine !== "edge_tts" ? "selected" : ""}>🧬 VoxCPM2 Voice Engine</option></select>
+               </div>
+               <div class="toolbar" style="margin:6px 0 0;">
+                 <button class="btn btn-sm btn-primary" id="sm-single-prev" style="flex:1;">🔊 Preview Voice</button>
+               </div>
+               <div id="sm-single-slot"></div>
+             </div>`
+          : `
+            <!-- Overall Detected Speakers & Assignment Status Banner -->
+            <div class="studio-card" style="padding:10px 12px;margin-bottom:10px;">
+              <div class="meta-kv" style="padding:0 0 6px;">
+                <strong>Detected Speakers: ${spks.length}</strong>
+                <span class="tag ${reviewCnt === 0 && spks.length > 0 ? "tag-ok" : "tag-warn"}">
+                  ${spks.length === 0 ? "Not Detected" : reviewCnt === 0 ? `✓ ${assignedCnt}/${spks.length} Ready` : `⚠ ${reviewCnt} Needs Review`}
+                </span>
+              </div>
+              <div class="toolbar-group" style="gap:5px;">
+                <button class="btn btn-xs btn-primary" id="sm-add-spk" title="Manually add a new speaker">＋ Add</button>
+                <button class="btn btn-xs" id="sm-auto-match" title="Intelligently match speakers to Voice Library">⚡ Auto-Match</button>
+                <button class="btn btn-xs" id="sm-merge-spk" ${spks.length < 2 ? "disabled" : ""} title="Merge two duplicate speakers">🔗 Merge</button>
+                <button class="btn btn-xs" id="sm-review-btn" title="Open full Review Summary">📋 Review</button>
+              </div>
+            </div>
+
+            <!-- Speaker Filter Chips -->
+            <div class="toolbar-group" style="gap:4px;margin-bottom:10px;">
+              ${filterChips.map(([k, lbl]) => `<button class="btn btn-xs ${filter === k ? "btn-primary" : "btn-ghost"}" data-sf="${k}" style="height:25px;font-size:11.5px;padding:0 8px;">${lbl}</button>`).join("")}
+            </div>
+
+            ${
+              spks.length === 0
+                ? `<div class="studio-card"><p class="muted">No speakers detected yet. Click <strong>⚡ Auto Run</strong> above or <strong>＋ Add</strong> to create speakers manually.</p></div>`
+                : filteredSpks.length === 0
+                ? `<div class="studio-card"><p class="muted small">No speakers match the selected filter.</p></div>`
+                : `
+                  <div class="toolbar adv-only" style="margin-bottom:8px;">
+                    <button class="btn btn-xs" id="sm-vox">🧬 All VoxCPM2</button>
+                    <button class="btn btn-xs" id="sm-fast">⚡ All Fast Neural</button>
+                  </div>
+                  ${filteredSpks
+                    .map((s) => {
+                      const idx = spks.findIndex((x) => x.speaker_id === s.speaker_id);
+                      const cObj = allChars.find((c) => c.id === s.voice_character_id);
+                      const compat = checkSpeakerCompat(s, cObj);
+                      const spkSegs = segs.filter((x) => x.speaker_id === s.speaker_id);
+                      const voicedCnt = spkSegs.filter((x) => x.voice_audio_path && x.status === "voiced").length;
+                      const statusBadge = spkSegs.length > 0 && voicedCnt === spkSegs.length
+                        ? `<span class="tag tag-ok">✓ Voiced ${voicedCnt}/${spkSegs.length}</span>`
+                        : voicedCnt > 0
+                        ? `<span class="tag tag-warn">Voiced ${voicedCnt}/${spkSegs.length}</span>`
+                        : `<span class="tag">Pending</span>`;
+                      const confLvl = s.confidence_level || (s.gender_confidence >= 0.78 ? "high" : s.gender_confidence >= 0.58 ? "medium" : "low");
+                      const confTag = confLvl === "high" ? "tag-ok" : confLvl === "medium" ? "tag-accent" : "tag-warn";
+                      const gTag = s.gender === "female" ? "tag-female" : s.gender === "male" ? "tag-male" : "tag-warn";
+                      const gTxt = s.gender === "female" ? "♀ Female" : s.gender === "male" ? "♂ Male" : "❓ Uncertain";
+                      const tone = s.voice_characteristics?.tone_summary ? ` · ${s.voice_characteristics.tone_summary}` : "";
+                      const isMoreOpen = state.expandedSpeakerIds.has(s.speaker_id);
+                      const isSel = state.selectedSpeakerId === s.speaker_id;
+
+                      return `
+                      <div class="spk-card ${isSel ? "selected" : ""}" style="border-left-color:${esc(s.color)}" data-drop-spk="${esc(s.speaker_id)}">
+                        <div class="spk-header">
+                          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                            <span class="tag" style="background:${esc(s.color)};color:#fff;">#${idx + 1}</span>
+                            <input type="text" class="spk-name-input" value="${esc(s.display_name)}" title="Rename speaker" />
+                          </div>
+                          ${statusBadge}
+                        </div>
+
+                        <div class="toolbar-group" style="margin-bottom:6px;gap:5px;">
+                          <span class="tag ${gTag}">${gTxt}</span>
+                          <span class="tag ${confTag}">${confLvl.toUpperCase()} ${Math.round((s.gender_confidence || 0.5) * 100)}%</span>
+                          <span class="tag">${s.segment_count} lines · ${Math.round(s.total_duration || 0)}s</span>
+                        </div>
+                        <div class="small muted" style="margin-bottom:8px;">
+                          ${A().formatDuration(s.first_appearance || 0)} → ${A().formatDuration(s.last_appearance || 0)} · ${s.avg_pitch_hz ? `${s.avg_pitch_hz}Hz` : "Pitch N/A"}${esc(tone)}
+                        </div>
+
+                        ${
+                          s.gender === "uncertain"
+                            ? `<div class="compat-warning">
+                                 <strong>❓ Uncertain Voice Presentation</strong><br/>
+                                 ${esc(s.recommendation || "Confirm Female or Male presentation below, or clone original voice with VoxCPM2.")}
+                               </div>`
+                            : !compat.ok
+                            ? `<div class="compat-warning">
+                                 <strong>⚠ Incompatible Voice Presentation</strong><br/>
+                                 ${esc(compat.message)}
+                                 <div class="toolbar-group" style="margin-top:8px;">
+                                   <button class="btn btn-xs btn-primary" data-sma="fix-compat">✓ Fix Automatically (${s.gender === "female" ? "Female" : "Male"})</button>
+                                   <button class="btn btn-xs" data-sma="keep-compat">Keep Override</button>
+                                 </div>
+                               </div>`
+                            : s.assignment_status === "unassigned"
+                            ? `<div class="compat-warning">
+                                 <strong>⚠ Unassigned Voice Character</strong><br/>
+                                 ${esc(s.recommendation || "Select a compatible character from Voice Library or clone this speaker.")}
+                               </div>`
+                            : ""
+                        }
+
+                        <div class="field">
+                          <label>Assigned AI Voice Character</label>
+                          <select class="sm-char">
+                            <option value="">🧬 Clone Original Speaker Audio (VoxCPM2)</option>
+                            ${allChars.map((c) => `<option value="${esc(c.id)}" ${s.voice_character_id === c.id ? "selected" : ""}>${c.gender === "female" ? "♀" : "♂"} ${esc(c.name)} (${esc(c.language.toUpperCase())})</option>`).join("")}
+                          </select>
+                        </div>
+
+                        <div class="grid-2" style="gap:8px;margin-bottom:8px;">
+                          <div class="field" style="margin-bottom:0;">
+                            <label>AI Engine</label>
+                            <select class="sm-e">
+                              <option value="voxcpm2" ${s.voice_engine === "voxcpm2" ? "selected" : ""}>🧬 VoxCPM2</option>
+                              <option value="edge_tts" ${s.voice_engine === "edge_tts" ? "selected" : ""}>⚡ Fast Neural</option>
+                            </select>
+                          </div>
+                          <div class="field" style="margin-bottom:0;">
+                            <label>Gender Presentation</label>
+                            <select class="sm-g">
+                              <option value="female" ${s.gender === "female" ? "selected" : ""}>♀ Female</option>
+                              <option value="male" ${s.gender === "male" ? "selected" : ""}>♂ Male</option>
+                              <option value="uncertain" ${s.gender === "uncertain" ? "selected" : ""}>❓ Uncertain</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div class="toolbar" style="margin:4px 0 0;">
+                          <div class="toolbar-group" style="gap:5px;">
+                            <button class="btn btn-sm" data-sma="orig" ${s.reference_audio_path ? "" : "disabled"} title="Play original speaker voice">▶ Orig</button>
+                            <button class="btn btn-sm btn-primary" data-sma="prev" title="Preview assigned AI voice">🔊 Preview</button>
+                            <button class="btn btn-sm" data-sma="regen" title="Regenerate lines for this speaker">🔄</button>
+                          </div>
+                          <button class="btn btn-xs btn-ghost" data-sma="more">${isMoreOpen ? "▲ Less" : "⚙ Edit"}</button>
+                        </div>
+
+                        ${
+                          isMoreOpen
+                            ? `<div class="spk-more-box">
+                                 <div class="field"><label>Saved Voice Template</label>
+                                   <select class="sm-tpl">
+                                     <option value="">None (Use Character / Direct Clone)</option>
+                                     ${templates.map((t) => `<option value="${esc(t.id)}" ${s.voice_template_id === t.id ? "selected" : ""}>${esc(t.name)} (${esc(t.gender)})</option>`).join("")}
+                                   </select>
+                                 </div>
+                                 <div class="field"><label>VoxCPM2 Mode</label>
+                                   <select class="sm-vmode">
+                                     <option value="clone" ${s.voxcpm_mode === "clone" ? "selected" : ""}>Zero-Shot Clone (Recommended)</option>
+                                     <option value="ultimate_clone" ${s.voxcpm_mode === "ultimate_clone" ? "selected" : ""}>Ultimate Clone (Audio + Prompt)</option>
+                                     <option value="voice_design" ${s.voxcpm_mode === "voice_design" ? "selected" : ""}>Voice Design (Style Prompt)</option>
+                                   </select>
+                                 </div>
+                                 <div class="field"><label>Style / Emotion Prompt</label><input type="text" class="sm-prompt" value="${esc(s.voxcpm_style_prompt || "")}" /></div>
+                                 <div class="grid-2" style="gap:8px;">
+                                   <div class="field"><label>Pitch Shift (Hz)</label><input type="number" class="sm-pitch" value="${s.pitch_shift_hz || 0}" /></div>
+                                   <div class="field"><label>Rate (%)</label><input type="number" class="sm-rate" value="${s.rate_percent || 0}" /></div>
+                                 </div>
+                                 <div class="toolbar-group" style="gap:5px;">
+                                   <button class="btn btn-xs" data-sma="save-tpl" style="flex:1;">💾 Save Template</button>
+                                   <button class="btn btn-xs" data-sma="split" ${s.segment_count < 2 ? "disabled" : ""} title="Split incorrectly merged speaker">✂ Split</button>
+                                   <button class="btn btn-xs btn-danger" data-sma="del-spk" ${spks.length <= 1 ? "disabled" : ""} title="Delete speaker">🗑</button>
+                                 </div>
+                               </div>`
+                            : ""
+                        }
+
+                        <div class="sm-slot"></div>
+                      </div>`;
+                    })
+                    .join("")}`
+            }`
+      }
+    `;
+
+    document.getElementById("sm-open-lib").onclick = () => W().openVoiceLibraryDrawer();
+    document.getElementById("sm-gen-all").onclick = async () => {
+      const job = await A().api(`/api/projects/${p.id}/generate-voices`, { method: "POST", body: { only_missing: false } });
+      A().trackJob(job);
+    };
+    document.getElementById("sm-m-multi").onclick = async () => { await A().saveProjectConfig({ voice_mode: "multi" }); renderSpeakerManager(el, state); };
+    document.getElementById("sm-m-single").onclick = async () => {
+      await A().saveProjectConfig({ voice_mode: "single", single_voice_character_id: p.single_voice_character_id || activeSingle?.id || "" });
+      renderSpeakerManager(el, state);
+    };
+
+    // Filter chips & Manual speaker toolbar actions
+    el.querySelectorAll("[data-sf]").forEach((b) => {
+      b.onclick = () => { state.speakerFilter = b.dataset.sf; renderSpeakerManager(el, state); };
+    });
+    document.getElementById("sm-add-spk")?.addEventListener("click", async () => {
+      const name = prompt("New Speaker Name:", `Speaker ${spks.length + 1}`);
+      if (name === null) return;
+      const g = confirm("Click OK for Female voice presentation, or Cancel for Male.") ? "female" : "male";
+      const res = await A().api(`/api/projects/${p.id}/speakers/add`, { method: "POST", body: { display_name: name, gender: g } });
+      A().state.project = res.project;
+      A().toast(`Added ${res.speaker.display_name}!`, "ok");
+      renderSpeakerManager(el, state);
+    });
+    document.getElementById("sm-auto-match")?.addEventListener("click", async () => {
+      A().state.project = await A().api(`/api/projects/${p.id}/speakers/auto-match?force_reassign=true`, { method: "POST" });
+      A().toast("Matched all speakers to compatible Voice Library characters!", "ok");
+      renderSpeakerManager(el, state);
+    });
+    document.getElementById("sm-review-btn")?.addEventListener("click", () => openReviewSummaryModal());
+    document.getElementById("sm-merge-spk")?.addEventListener("click", () => {
+      if (spks.length < 2) return;
+      A().openModal("Merge Duplicate Speakers", (mb) => {
+        mb.innerHTML = `
+          <p class="muted">Combine all dialogue segments from a duplicate speaker into the target speaker.</p>
+          <div class="grid-2">
+            <div class="field"><label>Duplicate Speaker (will be removed)</label><select id="mg-src">${spks.map((s) => `<option value="${esc(s.speaker_id)}">${esc(s.display_name)} (${s.segment_count}L)</option>`).join("")}</select></div>
+            <div class="field"><label>Keep &amp; Merge Into</label><select id="mg-tgt">${spks.map((s, i) => `<option value="${esc(s.speaker_id)}" ${i === 1 ? "selected" : ""}>${esc(s.display_name)} (${s.segment_count}L)</option>`).join("")}</select></div>
+          </div>
+          <div class="toolbar" style="justify-content:flex-end;margin:12px 0 0;">
+            <button class="btn" onclick="StudioApp.closeModal()">Cancel</button>
+            <button class="btn btn-primary" id="mg-go">🔗 Merge Speakers</button>
+          </div>`;
+        document.getElementById("mg-go").onclick = async () => {
+          const srcId = document.getElementById("mg-src").value;
+          const tgtId = document.getElementById("mg-tgt").value;
+          if (srcId === tgtId) { A().toast("Choose two different speakers.", "warn"); return; }
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers/merge`, { method: "POST", body: { source_speaker_id: srcId, target_speaker_id: tgtId } });
+          A().closeModal();
+          A().toast(`Merged ${srcId} into ${tgtId}!`, "ok");
+          W().refreshVisiblePanels(["speaker_manager", "transcription", "translation", "smart_inspector"]);
+          A().drawStudioWaveform();
+        };
+      });
+    });
+
+    document.getElementById("sm-vox")?.addEventListener("click", async () => {
+      spks.forEach((s) => { s.voice_engine = "voxcpm2"; });
+      A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+      renderSpeakerManager(el, state);
+    });
+    document.getElementById("sm-fast")?.addEventListener("click", async () => {
+      spks.forEach((s) => { s.voice_engine = "edge_tts"; });
+      A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+      renderSpeakerManager(el, state);
+    });
+
+    if (isSingle) {
+      const sdrop = document.getElementById("sm-single-drop");
+      sdrop.ondragover = (e) => { e.preventDefault(); sdrop.classList.add("drop-ready"); };
+      sdrop.ondragleave = () => sdrop.classList.remove("drop-ready");
+      sdrop.ondrop = async (e) => {
+        e.preventDefault();
+        sdrop.classList.remove("drop-ready");
+        const cid = e.dataTransfer.getData("text/voice-character-id");
+        if (cid) {
+          await A().saveProjectConfig({ voice_mode: "single", single_voice_character_id: cid });
+          A().toast("Assigned dropped character to Single Voice!", "ok");
+          renderSpeakerManager(el, state);
+        }
+      };
+      document.getElementById("sm-single-char").onchange = async (e) => { await A().saveProjectConfig({ single_voice_character_id: e.target.value }); renderSpeakerManager(el, state); };
+      document.getElementById("sm-single-eng").onchange = async (e) => { await A().saveProjectConfig({ single_voice_engine: e.target.value }); };
+      document.getElementById("sm-single-prev").onclick = async (e) => {
+        const cid = document.getElementById("sm-single-char").value;
+        e.target.disabled = true;
+        try {
+          const res = await A().api(`/api/voice-characters/${cid}/preview`, { method: "POST", body: { engine: document.getElementById("sm-single-eng").value, sample_text: "" } });
+          document.getElementById("sm-single-slot").innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
+          A().playAudioUrl(res.audio_url, `Single Voice (${res.engine_used})`);
+        } catch (err) { A().toast(err.message, "err"); }
+        finally { e.target.disabled = false; }
+      };
+    }
+
+    el.querySelectorAll("[data-drop-spk]").forEach((card) => {
+      const spkId = card.dataset.dropSpk;
+      const spk = spks.find((x) => x.speaker_id === spkId);
+      const slot = card.querySelector(".sm-slot");
+
+      card.onclick = (e) => {
+        if (!e.target.closest("button,select,input")) {
+          A().setSelectionContext("speaker", spkId, false);
+          el.querySelectorAll(".spk-card").forEach((c) => c.classList.toggle("selected", c.dataset.dropSpk === spkId));
+        }
+      };
+
+      // Drag-and-Drop from Voice Library with Gender Compatibility Guard!
+      card.ondragover = (e) => {
+        if (e.dataTransfer.types.includes("text/voice-character-id")) {
+          e.preventDefault();
+          card.classList.add("drop-ready");
+        }
+      };
+      card.ondragleave = () => card.classList.remove("drop-ready");
+      card.ondrop = async (e) => {
+        card.classList.remove("drop-ready");
+        const cid = e.dataTransfer.getData("text/voice-character-id");
+        if (!cid) return;
+        e.preventDefault();
+        const droppedChar = allChars.find((c) => c.id === cid);
+        const compat = checkSpeakerCompat(spk, droppedChar);
+        if (!compat.ok) {
+          const ok = confirm(`⚠ ${compat.message}\n\nKeep as a manual gender override?`);
+          if (!ok) return;
+        }
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spkId}/apply-character`, { method: "POST", body: { character_id: cid } });
+        A().toast(`Assigned "${droppedChar?.name || cid}" to ${spk.display_name}!`, "ok");
+        renderSpeakerManager(el, state);
+      };
+
+      card.querySelector(".spk-name-input").onchange = async (e) => {
+        spk.display_name = e.target.value.trim() || spk.speaker_id;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+        W().refreshVisiblePanels(["transcription", "smart_inspector"]);
+      };
+      card.querySelector(".sm-g").onchange = async (e) => {
+        spk.gender = e.target.value;
+        // Auto-match compatible character on gender presentation change!
+        const usedIds = new Set(spks.filter((x) => x.speaker_id !== spkId).map((x) => x.voice_character_id));
+        const match = pickCompatibleCharacter(spk.gender, p.target_language, usedIds);
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+        if (match) {
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spkId}/apply-character`, { method: "POST", body: { character_id: match.id } });
+        }
+        renderSpeakerManager(el, state);
+        W().refreshVisiblePanels(["smart_inspector"]);
+      };
+      card.querySelector(".sm-e").onchange = async (e) => {
+        spk.voice_engine = e.target.value;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+      };
+      card.querySelector(".sm-char").onchange = async (e) => {
+        if (!e.target.value) return;
+        const chosen = allChars.find((c) => c.id === e.target.value);
+        const compat = checkSpeakerCompat(spk, chosen);
+        if (!compat.ok) {
+          A().toast(`Warning: ${compat.message}`, "warn");
+        }
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spkId}/apply-character`, { method: "POST", body: { character_id: e.target.value } });
+        renderSpeakerManager(el, state);
+        W().refreshVisiblePanels(["smart_inspector"]);
+      };
+      card.querySelector("[data-sma='fix-compat']")?.addEventListener("click", async () => {
+        const usedIds = new Set(spks.filter((x) => x.speaker_id !== spkId).map((x) => x.voice_character_id));
+        const match = pickCompatibleCharacter(spk.gender, p.target_language, usedIds);
+        if (!match) return;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spkId}/apply-character`, { method: "POST", body: { character_id: match.id } });
+        A().toast(`Auto-fixed! Assigned ${match.name} (${match.gender}) to ${spk.display_name}.`, "ok");
+        renderSpeakerManager(el, state);
+      });
+      card.querySelector("[data-sma='keep-compat']")?.addEventListener("click", () => {
+        state.overriddenCompatSpeakers.add(spkId);
+        card.querySelector(".compat-warning")?.remove();
+        A().toast(`Manual gender override kept for ${spk.display_name}.`, "info");
+      });
+      card.querySelector("[data-sma='orig']")?.addEventListener("click", () => {
+        const u = `/api/projects/${p.id}/speakers/${spkId}/preview-original?_t=${Date.now()}`;
+        slot.innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${u}"></audio></div>`;
+      });
+      card.querySelector("[data-sma='prev']").onclick = async (e) => {
+        e.target.disabled = true;
+        try {
+          const res = await A().api(`/api/projects/${p.id}/speakers/${spkId}/preview-target`, { method: "POST", body: { sample_text: "" } });
+          slot.innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
+          A().playAudioUrl(res.audio_url, `${spk.display_name} (${res.engine_used})`);
+        } catch (err) { A().toast(err.message, "err"); }
+        finally { e.target.disabled = false; }
+      };
+      card.querySelector("[data-sma='regen']").onclick = async () => {
+        const job = await A().api(`/api/projects/${p.id}/generate-voices`, { method: "POST", body: { only_missing: false, speaker_id: spkId } });
+        A().trackJob(job);
+      };
+      card.querySelector("[data-sma='more']")?.addEventListener("click", () => {
+        if (state.expandedSpeakerIds.has(spkId)) state.expandedSpeakerIds.delete(spkId);
+        else state.expandedSpeakerIds.add(spkId);
+        renderSpeakerManager(el, state);
+      });
+
+      // Expanded More Settings controls (Voice Template, Split Speaker, Delete Speaker)
+      card.querySelector(".sm-tpl")?.addEventListener("change", async (e) => {
+        spk.voice_template_id = e.target.value || null;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+        A().toast("Voice template updated!", "ok");
+      });
+      card.querySelector(".sm-vmode")?.addEventListener("change", async (e) => {
+        spk.voxcpm_mode = e.target.value;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+      });
+      card.querySelector(".sm-prompt")?.addEventListener("change", async (e) => {
+        spk.voxcpm_style_prompt = e.target.value;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+      });
+      card.querySelector(".sm-pitch")?.addEventListener("change", async (e) => {
+        spk.pitch_shift_hz = parseInt(e.target.value, 10) || 0;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+      });
+      card.querySelector(".sm-rate")?.addEventListener("change", async (e) => {
+        spk.rate_percent = parseInt(e.target.value, 10) || 0;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+      });
+      card.querySelector("[data-sma='save-tpl']")?.addEventListener("click", async () => {
+        const name = prompt("Template Name:", `${p.name} - ${spk.display_name}`);
+        if (!name) return;
+        await A().api("/api/voice-templates/from-speaker", { method: "POST", body: { project_id: p.id, speaker_id: spkId, name } });
+        await A().refreshLists();
+        A().toast(`Saved reusable template "${name}"!`, "ok");
+      });
+      card.querySelector("[data-sma='split']")?.addEventListener("click", async () => {
+        if (!confirm(`Split ${spk.display_name} into two distinct speakers using acoustic clustering?`)) return;
+        const res = await A().api(`/api/projects/${p.id}/speakers/${spkId}/split`, { method: "POST", body: {} });
+        A().state.project = res.project;
+        A().toast(`Split into ${spk.display_name} & ${res.new_speaker.display_name}!`, "ok");
+        W().refreshVisiblePanels(["speaker_manager", "transcription", "translation"]);
+        A().drawStudioWaveform();
+      });
+      card.querySelector("[data-sma='del-spk']")?.addEventListener("click", async () => {
+        if (!confirm(`Delete ${spk.display_name}? Its dialogue lines will be reassigned.`)) return;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spkId}`, { method: "DELETE" });
+        A().toast(`Deleted ${spk.display_name}.`, "info");
+        W().refreshVisiblePanels(["speaker_manager", "transcription", "translation"]);
+        A().drawStudioWaveform();
+      });
+    });
+  }
+
+  // ========================================================================
+  // PANEL 5: ADVANCED SMART TWO-PASS TRANSCRIPTION EDITOR
+  // ========================================================================
+  function renderTranscription(el, state) {
+    const p = state.project;
+    if (!p) { el.innerHTML = `<div class="muted" style="padding:18px;">Import a video first to transcribe dialogue.</div>`; return; }
+    const spks = p.speakers || [];
+    const spkColors = Object.fromEntries(spks.map((s) => [s.speaker_id, s.color || "#6366f1"]));
+    const q = (state.searchQuery || "").toLowerCase();
+    const filtered = q
+      ? p.segments.filter((s) => s.original_text.toLowerCase().includes(q) || (s.translated_text || "").toLowerCase().includes(q) || s.speaker_id.toLowerCase().includes(q))
+      : p.segments;
+    const visible = filtered.slice(0, state.segDisplayLimit);
+    const trMode = p.transcription_mode || p.processing_profile || "balanced";
+    const reviewCnt = p.segments.filter((s) => s.needs_review || s.confidence_color === "yellow" || s.confidence_color === "red").length;
+
+    document.documentElement.style.setProperty("--orig-col-pct", `${state.origColPct || 48}%`);
+
+    el.innerHTML = `
+      <div class="toolbar" style="margin-bottom:8px;">
+        <div class="toolbar-group">
+          <select id="tr-profile" class="compact-select" title="Transcription Accuracy Profile">
+            <option value="fast" ${trMode === "fast" ? "selected" : ""}>⚡ Fast Mode</option>
+            <option value="balanced" ${trMode === "balanced" ? "selected" : ""}>⚖ Balanced (2-Pass)</option>
+            <option value="high_accuracy" ${trMode === "high_accuracy" ? "selected" : ""}>🎯 High Accuracy (Fast Speech)</option>
+          </select>
+          <select id="tr-model" class="compact-select">${whisperOptions(p.whisper_model)}</select>
+          <select id="tr-src" class="compact-select" title="Source Language (Auto or Manual)">${langOptions(p.source_language, true)}</select>
+          <button class="btn btn-sm btn-primary" id="tr-go">${p.segments.length ? "🔄 Re-Transcribe" : "🎙 Transcribe"}</button>
+          <button class="btn btn-sm" id="tr-add">＋ Add</button>
+          <input type="text" id="tr-find" placeholder="Search script..." value="${esc(state.searchQuery)}" style="width:155px;height:32px;" />
+          ${p.segments.length ? `<span class="tag ${reviewCnt === 0 ? "tag-ok" : "tag-warn"}">${reviewCnt === 0 ? "✓ All Clear" : `⚠ ${reviewCnt} Review`}</span>` : ""}
+        </div>
+      </div>
+
+      <!-- Expandable Advanced Transcription Tools (Range Re-Transcribe, Replay Range, Search & Replace) -->
+      <details class="studio-card" style="padding:8px 12px;margin-bottom:10px;">
+        <summary style="cursor:pointer;font-weight:700;font-size:12.5px;color:var(--text-muted);">⚙ Advanced Transcription — Range Re-Transcribe, Replay Range &amp; Search/Replace</summary>
+        <div class="toolbar-group" style="margin-top:10px;gap:8px;">
+          <label class="small"><input type="checkbox" id="tr-diar" checked /> Detect Speakers</label>
+          <label class="small"><input type="checkbox" id="tr-autotr" checked /> Auto-Translate</label>
+          <select id="tr-nspk" class="compact-select" style="height:28px;">
+            <option value="">Auto Speakers</option><option value="1">1 Speaker</option><option value="2">2 Speakers</option><option value="3">3 Speakers</option><option value="4">4 Speakers</option><option value="5">5 Speakers</option>
+          </select>
+          <span class="header-sep"></span>
+          <span class="small muted">Range (s):</span>
+          <input type="number" step="0.5" min="0" id="tr-rstart" value="0" style="width:68px;height:28px;" />
+          <span class="muted">→</span>
+          <input type="number" step="0.5" min="0.5" id="tr-rend" value="${Math.min(10, Math.round(p.video?.duration || 10))}" style="width:68px;height:28px;" />
+          <button class="btn btn-xs" id="tr-rplay" title="Replay selected audio range">▶ Replay Range</button>
+          <button class="btn btn-xs btn-primary" id="tr-rgo" title="Re-transcribe only this time range in High Accuracy mode">🎯 Re-Transcribe Range</button>
+          <span class="header-sep"></span>
+          <input type="text" id="tr-rep-txt" placeholder="Replace with..." value="${esc(state.replaceQuery)}" style="width:125px;height:28px;" />
+          <button class="btn btn-xs" id="tr-rep-go">Replace</button>
+        </div>
+      </details>
+
+      ${
+        p.segments.length === 0
+          ? `<div class="studio-card" style="text-align:center;padding:30px;">
+               <div style="font-size:15px;font-weight:700;margin-bottom:6px;">Ready for Smart Two-Pass Transcription</div>
+               <div class="muted" style="margin-bottom:14px;">Choose <strong>High Accuracy (Fast Speech)</strong> for rapid dialogue, then click <strong>🎙 Transcribe</strong>.</div>
+             </div>`
+          : `<div class="script-list">
+              ${visible.map((seg) => {
+                const idx = p.segments.findIndex((x) => x.id === seg.id);
+                const nextSeg = p.segments[idx + 1];
+                const col = spkColors[seg.speaker_id] || "#6366f1";
+                const cCol = seg.confidence_color || (seg.confidence >= 0.78 ? "green" : seg.confidence >= 0.55 ? "yellow" : "red");
+                const confTagCls = cCol === "green" ? "tag-ok" : cCol === "yellow" ? "tag-warn" : "tag-err";
+                const confDot = cCol === "green" ? "🟢" : cCol === "yellow" ? "🟡" : "🔴";
+                const spdBadge = seg.speed_label === "very_fast"
+                  ? `<span class="tag tag-warn" title="Very fast speech (${seg.speech_speed_wps} w/s)">⚡ Very Fast</span>`
+                  : seg.speed_label === "fast"
+                  ? `<span class="tag tag-accent" title="Fast speech (${seg.speech_speed_wps} w/s)">⚡ Fast</span>`
+                  : "";
+                return `
+                <div class="script-row ${state.selectedSegmentId === seg.id ? "selected" : ""}" style="border-left-color:${esc(col)};" data-seg-id="${seg.id}">
+                  <div class="script-row-meta">
+                    <div class="script-row-left">
+                      <strong>#${seg.id}</strong>
+                      <input type="number" step="0.05" class="time-inp" data-tf="start" value="${seg.start}" title="Start time (s)" />
+                      <span class="muted">→</span>
+                      <input type="number" step="0.05" class="time-inp" data-tf="end" value="${seg.end}" title="End time (s)" />
+                      <select class="seg-spk-dd compact-select" style="height:28px;font-size:12px;">
+                        ${(spks.length ? spks : [{ speaker_id: "SPEAKER_01", display_name: "Speaker 1", gender: "male" }])
+                          .map((s) => `<option value="${esc(s.speaker_id)}" ${s.speaker_id === seg.speaker_id ? "selected" : ""}>${s.gender === "female" ? "♀" : "♂"} ${esc(s.display_name)}</option>`).join("")}
+                      </select>
+                      <span class="tag ${confTagCls}" title="Recognition confidence (advisory)">${confDot} ${Math.round((seg.confidence || 0) * 100)}%</span>
+                      ${spdBadge}
+                      ${seg.audio_quality === "noisy" ? `<span class="tag tag-warn">Noisy</span>` : ""}
+                      ${seg.missing_speech_warning ? `<span class="tag tag-err" title="Active speech detected in nearby gap — review!">⚠ Missed Speech?</span>` : ""}
+                      ${seg.refined_pass2 ? `<span class="tag tag-ok" title="Refined by Pass 2">P2</span>` : ""}
+                      ${seg.unclear_words?.length ? `<span class="tag tag-warn" title="Unclear words: ${esc(seg.unclear_words.join(", "))}">? ${seg.unclear_words.length} unclear</span>` : ""}
+                    </div>
+                    <div class="script-row-actions">
+                      <button class="btn btn-xs" data-ra="play" title="Play original audio">▶ Orig</button>
+                      ${seg.voice_audio_path ? `<button class="btn btn-xs" data-ra="dub" title="Play dubbed audio">🔊 Dub</button>` : ""}
+                      <button class="btn btn-xs" data-ra="retrans" title="Re-transcribe just this segment in High Accuracy mode">🎯</button>
+                      <button class="btn btn-xs" data-ra="regen" title="Regenerate voice for this line">🔄</button>
+                      <button class="btn btn-xs" data-ra="split" title="Split segment">✂</button>
+                      ${nextSeg ? `<button class="btn btn-xs" data-ra="merge" data-next="${nextSeg.id}" title="Merge with next">🔗</button>` : ""}
+                      <button class="btn btn-xs btn-danger" data-ra="del" title="Delete segment">✕</button>
+                    </div>
+                  </div>
+                  <div class="script-cols-wrap">
+                    <textarea class="script-ta" data-tf="original_text" rows="2" placeholder="Original dialogue...">${esc(seg.original_text)}</textarea>
+                    <div class="col-split-handle" title="Drag to resize Original / Translated column width"></div>
+                    <textarea class="script-ta" data-tf="translated_text" rows="2" placeholder="Translated dialogue (editable)...">${esc(seg.translated_text || "")}</textarea>
+                  </div>
+                  ${
+                    seg.words?.length
+                      ? `<details style="margin-top:5px;"><summary class="small muted" style="cursor:pointer;">Word Timestamps (${seg.words.length})</summary>
+                           <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">
+                             ${seg.words.slice(0, 40).map((w) => `<span class="tag ${w.prob < 0.55 ? "tag-warn" : ""}" style="font-size:10.5px;" title="${w.start}s–${w.end}s (${Math.round((w.prob||0)*100)}%)">${esc(w.word)}</span>`).join("")}
+                           </div>
+                         </details>`
+                      : ""
+                  }
+                </div>`;
+              }).join("")}
+            </div>`
+      }
+    `;
+
+    document.getElementById("tr-go").onclick = async () => {
+      const n = document.getElementById("tr-nspk")?.value || "";
+      const job = await A().api(`/api/projects/${p.id}/transcribe`, {
+        method: "POST",
+        body: {
+          whisper_model: document.getElementById("tr-model").value,
+          source_language: document.getElementById("tr-src").value,
+          transcription_mode: document.getElementById("tr-profile").value,
+          run_diarization: document.getElementById("tr-diar")?.checked ?? true,
+          clean_vocals_first: true,
+          num_speakers: n ? parseInt(n, 10) : null,
+          auto_translate_after: document.getElementById("tr-autotr")?.checked ?? true,
+        },
+      });
+      A().trackJob(job);
+    };
+    document.getElementById("tr-profile").onchange = async (e) => {
+      await A().saveProjectConfig({ transcription_mode: e.target.value, processing_profile: e.target.value });
+    };
+    document.getElementById("tr-add").onclick = () => addSegmentAfter(state.selectedSegmentId);
+    document.getElementById("tr-find").oninput = (e) => { state.searchQuery = e.target.value; renderTranscription(el, state); };
+    document.getElementById("tr-rplay")?.addEventListener("click", () => {
+      const rs = parseFloat(document.getElementById("tr-rstart").value) || 0;
+      const re = parseFloat(document.getElementById("tr-rend").value) || (rs + 5);
+      A().seekVideo(rs);
+      A().playAudioUrl(`/api/projects/${p.id}/audio/range-preview?start_sec=${rs}&end_sec=${re}`, `Range ${rs}s–${re}s`);
+    });
+    document.getElementById("tr-rgo")?.addEventListener("click", async (e) => {
+      const rs = parseFloat(document.getElementById("tr-rstart").value) || 0;
+      const re = parseFloat(document.getElementById("tr-rend").value) || (rs + 5);
+      e.target.disabled = true;
+      try {
+        A().toast(`Re-transcribing ${rs}s–${re}s in High Accuracy mode...`, "info");
+        const res = await A().api(`/api/projects/${p.id}/transcribe-range`, { method: "POST", body: { start_sec: rs, end_sec: re } });
+        A().state.project = res.project;
+        A().toast(`Updated ${res.added} segment(s) in range!`, "ok");
+        W().refreshVisiblePanels(["transcription", "translation", "smart_inspector"]);
+        A().drawStudioWaveform();
+      } catch (err) { A().toast(err.message, "err"); }
+      finally { e.target.disabled = false; }
+    });
+    document.getElementById("tr-rep-go")?.addEventListener("click", async () => {
+      const f = document.getElementById("tr-find").value;
+      const r = document.getElementById("tr-rep-txt").value;
+      state.replaceQuery = r;
+      if (!f) return;
+      A().pushUndo();
+      p.segments.forEach((s) => {
+        if (s.original_text.includes(f)) { s.original_text = s.original_text.split(f).join(r); s.user_edited_orig = true; }
+      });
+      await A().saveSegmentsImmediate();
+      renderTranscription(el, state);
+      A().toast(`Replaced "${f}" → "${r}"`, "ok");
+    });
+
+    bindResizableScriptColumns(el);
+
+    el.querySelectorAll(".script-row[data-seg-id]").forEach((row) => {
+      const id = parseInt(row.dataset.segId, 10);
+      const seg = p.segments.find((s) => s.id === id);
+      if (!seg) return;
+      row.onclick = (e) => {
+        if (!e.target.closest("button,select,input,textarea,.col-split-handle,details,summary")) {
+          A().setSelectionContext("segment", id, false);
+          A().seekVideo(seg.start);
+          el.querySelectorAll(".script-row").forEach((r) => r.classList.toggle("selected", parseInt(r.dataset.segId, 10) === id));
+        }
+      };
+      row.oncontextmenu = (e) => { e.preventDefault(); state.selectedSegmentId = id; A().showSegmentContextMenu(e.clientX, e.clientY, id); };
+      row.querySelectorAll("[data-tf]").forEach((inp) => {
+        inp.onchange = () => {
+          A().pushUndo();
+          const f = inp.dataset.tf;
+          if (f === "start" || f === "end") seg[f] = Math.max(0, parseFloat(inp.value) || 0);
+          else if (f === "original_text") { seg.original_text = inp.value; seg.user_edited_orig = true; }
+          else if (f === "translated_text") { seg.translated_text = inp.value; seg.user_edited_trans = true; }
+          A().scheduleAutosave();
+          W().refreshVisiblePanels(["smart_inspector"]);
+        };
+      });
+      row.querySelector(".seg-spk-dd").onchange = (e) => { A().pushUndo(); seg.speaker_id = e.target.value; A().scheduleAutosave(); A().drawStudioWaveform(); };
+      row.querySelector("[data-ra='play']").onclick = () => { A().seekVideo(seg.start); A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/orig-audio`, `Original #${id}`); };
+      row.querySelector("[data-ra='dub']")?.addEventListener("click", () => A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/voice-audio`, `Dub #${id}`));
+      row.querySelector("[data-ra='retrans']").onclick = async (e) => {
+        e.target.disabled = true;
+        try {
+          const res = await A().api(`/api/projects/${p.id}/transcribe-range`, { method: "POST", body: { start_sec: Math.max(0, seg.start - 0.25), end_sec: seg.end + 0.25 } });
+          A().state.project = res.project;
+          A().toast(`Re-transcribed segment #${id} in High Accuracy mode!`, "ok");
+          W().refreshVisiblePanels(["transcription", "translation"]);
+        } catch (err) { A().toast(err.message, "err"); }
+        finally { e.target.disabled = false; }
+      };
+      row.querySelector("[data-ra='regen']").onclick = () => regenerateSingleSegment(id);
+      row.querySelector("[data-ra='split']").onclick = () => splitSegment(id);
+      row.querySelector("[data-ra='merge']")?.addEventListener("click", (e) => mergeSegments(id, parseInt(e.target.dataset.next, 10)));
+      row.querySelector("[data-ra='del']").onclick = () => deleteSegment(id);
+    });
+  }
+
+  // ========================================================================
+  // PANEL 6: TRANSLATION EDITOR (RESIZABLE SIDE-BY-SIDE & BULK SCRIPT)
+  // ========================================================================
+  function renderTranslation(el, state) {
+    const p = state.project;
+    if (!p) { el.innerHTML = `<div class="muted" style="padding:18px;">Import and transcribe a video first.</div>`; return; }
+    const isBulk = state.translationMode === "bulk";
+    const spkColors = Object.fromEntries((p.speakers || []).map((s) => [s.speaker_id, s.color || "#6366f1"]));
+    const origBulk = p.segments.map((s) => `${s.id}. [${s.start.toFixed(2)}s - ${s.end.toFixed(2)}s] ${s.original_text}`).join("\n");
+    const transBulk = p.segments.map((s) => `${s.id}. ${s.translated_text}`).join("\n");
+
+    document.documentElement.style.setProperty("--orig-col-pct", `${state.origColPct || 48}%`);
+
+    el.innerHTML = `
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <select id="tl-tgt" class="compact-select">${langOptions(p.target_language, false)}</select>
+          <select id="tl-sty" class="compact-select">${styleOptions(p.translation_style)}</select>
+          <button class="btn btn-sm btn-primary" id="tl-all">🌐 Translate All</button>
+          <button class="btn btn-sm" id="tl-sel" ${state.checkedSegIds.size ? "" : "disabled"}>✨ Selected (${state.checkedSegIds.size})</button>
+          <button class="btn btn-sm adv-only" id="tl-regen">🔄 Regenerate</button>
+        </div>
+        <div class="toolbar-group">
+          <input type="text" id="tl-f" placeholder="Find..." value="${esc(state.searchQuery)}" style="width:115px;height:32px;" />
+          <input type="text" id="tl-r" placeholder="Replace..." value="${esc(state.replaceQuery)}" style="width:115px;height:32px;" />
+          <button class="btn btn-sm" id="tl-rep">Replace</button>
+          <button class="btn btn-sm ${!isBulk ? "btn-primary" : ""}" id="tl-m-side">Side-by-Side</button>
+          <button class="btn btn-sm ${isBulk ? "btn-primary" : ""}" id="tl-m-bulk">Bulk Script</button>
+        </div>
+      </div>
+
+      ${
+        isBulk
+          ? `<div class="grid-2"><textarea id="tl-bo" class="bulk-ta">${esc(origBulk)}</textarea><textarea id="tl-bt" class="bulk-ta">${esc(transBulk)}</textarea></div>
+             <button class="btn btn-sm btn-primary" id="tl-bsave" style="margin-top:10px;">💾 Apply Numbered Script</button>`
+          : `<div class="script-list">
+              ${p.segments.slice(0, state.segDisplayLimit).map((s) => {
+                const col = spkColors[s.speaker_id] || "#6366f1";
+                return `
+                <div class="script-row ${state.selectedSegmentId === s.id ? "selected" : ""}" style="border-left-color:${esc(col)};" data-tl-row="${s.id}">
+                  <div class="script-row-meta">
+                    <div class="script-row-left">
+                      <input type="checkbox" class="tl-ck" data-id="${s.id}" ${state.checkedSegIds.has(s.id) ? "checked" : ""} />
+                      <strong>#${s.id}</strong>
+                      <span class="small mono muted">${A().formatDuration(s.start, true)} → ${A().formatDuration(s.end, true)}</span>
+                      <span class="tag">${esc(s.speaker_id)}</span>
+                      ${s.user_edited_trans ? `<span class="tag tag-ok">🔒 Edited</span>` : ""}
+                    </div>
+                    <div class="script-row-actions">
+                      <button class="btn btn-xs" data-tla="play" data-id="${s.id}">▶ Orig</button>
+                      <button class="btn btn-xs" data-tla="regen" data-id="${s.id}" title="Regenerate voice">🔄 Voice</button>
+                    </div>
+                  </div>
+                  <div class="script-cols-wrap">
+                    <div class="orig-box">${esc(s.original_text)}</div>
+                    <div class="col-split-handle" title="Drag to resize column split"></div>
+                    <textarea class="script-ta" data-tli="${s.id}" rows="2" placeholder="Translated text...">${esc(s.translated_text)}</textarea>
+                  </div>
+                </div>`;
+              }).join("")}
+            </div>`
+      }
+    `;
+
+    const runTr = async (force, onlySel) => {
+      const job = await A().api(`/api/projects/${p.id}/translate`, {
+        method: "POST",
+        body: {
+          target_language: document.getElementById("tl-tgt").value,
+          translation_style: document.getElementById("tl-sty").value,
+          force_overwrite_edited: force,
+          segment_ids: onlySel ? Array.from(state.checkedSegIds) : null,
+        },
+      });
+      A().trackJob(job);
+    };
+    document.getElementById("tl-all").onclick = () => runTr(false, false);
+    document.getElementById("tl-sel").onclick = () => runTr(true, true);
+    document.getElementById("tl-regen")?.addEventListener("click", () => { if (confirm("Overwrite all translations?")) runTr(true, false); });
+    document.getElementById("tl-m-side").onclick = () => { state.translationMode = "side"; renderTranslation(el, state); };
+    document.getElementById("tl-m-bulk").onclick = () => { state.translationMode = "bulk"; renderTranslation(el, state); };
+    document.getElementById("tl-rep").onclick = async () => {
+      const f = document.getElementById("tl-f").value, r = document.getElementById("tl-r").value;
+      if (!f) return;
+      A().pushUndo();
+      p.segments.forEach((s) => { if (s.translated_text.includes(f)) { s.translated_text = s.translated_text.split(f).join(r); s.user_edited_trans = true; } });
+      await A().saveSegmentsImmediate();
+      renderTranslation(el, state);
+    };
+
+    if (isBulk) {
+      document.getElementById("tl-bsave").onclick = async () => {
+        A().pushUndo();
+        A().state.project = await A().api(`/api/projects/${p.id}/bulk-script`, {
+          method: "POST",
+          body: { orig_text: document.getElementById("tl-bo").value, trans_text: document.getElementById("tl-bt").value },
+        });
+        A().toast("Applied numbered script edits!", "ok");
+      };
+    } else {
+      bindResizableScriptColumns(el);
+      el.querySelectorAll(".tl-ck").forEach((c) => {
+        c.onchange = () => {
+          const id = parseInt(c.dataset.id, 10);
+          if (c.checked) state.checkedSegIds.add(id); else state.checkedSegIds.delete(id);
+          const b = document.getElementById("tl-sel");
+          if (b) { b.disabled = !state.checkedSegIds.size; b.textContent = `✨ Selected (${state.checkedSegIds.size})`; }
+        };
+      });
+      el.querySelectorAll("[data-tli]").forEach((ta) => {
+        ta.onchange = () => {
+          const seg = p.segments.find((s) => s.id === parseInt(ta.dataset.tli, 10));
+          if (!seg) return;
+          A().pushUndo();
+          seg.translated_text = ta.value;
+          seg.user_edited_trans = true;
+          A().scheduleAutosave();
+        };
+      });
+      el.querySelectorAll("[data-tla='play']").forEach((b) => {
+        b.onclick = () => {
+          const id = parseInt(b.dataset.id, 10);
+          const seg = p.segments.find((s) => s.id === id);
+          if (seg) A().seekVideo(seg.start);
+          A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/orig-audio`, `Original #${id}`);
+        };
+      });
+      el.querySelectorAll("[data-tla='regen']").forEach((b) => { b.onclick = () => regenerateSingleSegment(parseInt(b.dataset.id, 10)); });
+      el.querySelectorAll("[data-tl-row]").forEach((row) => {
+        row.onclick = (e) => {
+          if (!e.target.closest("button,input,textarea,.col-split-handle")) {
+            A().setSelectionContext("segment", parseInt(row.dataset.tlRow, 10), false);
+          }
+        };
+      });
+    }
+  }
+
+  // ========================================================================
+  // PANEL 8: PRO 4-TRACK AUDIO MIXER & 3-STEM SEPARATION QUALITY CHECK
+  // ========================================================================
+  function renderAudioEditor(el, state) {
+    const p = state.project;
+    if (!p) { el.innerHTML = `<div class="muted" style="padding:18px;">Import a video to separate &amp; mix audio tracks.</div>`; return; }
+    const m = p.audio_mix;
+    const rep = p.separation_report || {};
+    const tracksRep = rep.tracks || {};
+    const stats = state.lastMixStats;
+
+    el.innerHTML = `
+      <!-- Top Mixer Control Bar: Auto/Manual Mix, Master Volume, Peak/Clip Meter & A/B Compare -->
+      <div class="toolbar" style="margin-bottom:10px;">
+        <div class="toolbar-group">
+          <select id="ae-mmode" class="compact-select" title="Smart Auto Mixing vs Manual">
+            <option value="auto" ${(m.mixing_mode || "auto") === "auto" ? "selected" : ""}>✨ Smart Auto Mix</option>
+            <option value="manual" ${m.mixing_mode === "manual" ? "selected" : ""}>🎛 Manual Mix</option>
+          </select>
+          <span class="small muted">Master:</span>
+          <input type="range" id="ae-master" min="0" max="1.8" step="0.05" value="${m.master_volume ?? 1.0}" style="width:90px;" />
+          <span class="small mono" id="ae-master-lbl">${Math.round((m.master_volume ?? 1.0) * 100)}%</span>
+          ${
+            stats
+              ? `<span class="tag ${stats.clipping_detected ? "tag-err" : "tag-ok"}" title="Peak ${stats.peak_db} dBFS · RMS ${stats.rms_db} dBFS">
+                   ${stats.clipping_detected ? `⚠ CLIP (${stats.raw_peak_db}dB)` : `Peak ${stats.peak_db}dB · Clean`}
+                 </span>`
+              : `<span class="tag">Peak Meter Ready</span>`
+          }
+        </div>
+        <div class="toolbar-group">
+          <button class="btn btn-sm" id="ae-ab-orig" title="Play untouched Original video audio">▶ A: Original</button>
+          <button class="btn btn-sm btn-primary" id="ae-prev" title="Preview synchronized Translated Mix">🎧 B: Dubbed Mix</button>
+          <button class="btn btn-sm" id="ae-save">💾 Save</button>
+        </div>
+      </div>
+
+      <!-- 4 Dedicated Pro Tracks (Enable / Mute / Solo / Volume / Stem Preview / Export) -->
+      <div class="grid-2" style="margin-bottom:10px;">
+        <!-- Track 1: Original Dialogue -->
+        <div class="studio-card" style="margin-bottom:0;">
+          <div class="section-heading">
+            <label><input type="checkbox" id="ae-voc" ${m.original_vocals_enabled ? "checked" : ""} /> 1. Original Dialogue</label>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs ${m.original_vocals_muted ? "btn-danger" : ""}" data-mute="original_vocals" title="Mute">M</button>
+              <button class="btn btn-xs ${m.solo_track === "original_vocals" ? "btn-warn" : ""}" data-solo="original_vocals" title="Solo">S</button>
+              <span class="tag">${esc(tracksRep.vocals?.status || "Ready")}</span>
+            </div>
+          </div>
+          <div class="input-row" style="margin-bottom:8px;">
+            <input type="range" id="ae-voc-v" min="0" max="1.5" step="0.05" value="${m.original_vocals_volume}" />
+            <span class="small mono" style="width:42px;">${Math.round((m.original_vocals_volume || 0) * 100)}%</span>
+          </div>
+          <div class="toolbar" style="margin:0;">
+            <label class="small"><input type="checkbox" id="ae-voc-dn" ${m.original_voice_denoise ? "checked" : ""} /> Denoise</label>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs" data-sprev="vocals">▶ Preview</button>
+              <a class="btn btn-xs" href="/api/projects/${esc(p.id)}/audio/stems/vocals/download" download>⬇ WAV</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Track 2: Translated Voice -->
+        <div class="studio-card" style="margin-bottom:0;">
+          <div class="section-heading">
+            <label><input type="checkbox" id="ae-dub" ${m.dub_voice_enabled ? "checked" : ""} /> 2. Translated AI Voice</label>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs ${m.dub_voice_muted ? "btn-danger" : ""}" data-mute="dub_voice" title="Mute">M</button>
+              <button class="btn btn-xs ${m.solo_track === "dub_voice" ? "btn-warn" : ""}" data-solo="dub_voice" title="Solo">S</button>
+              <span class="tag tag-accent">VoxCPM2</span>
+            </div>
+          </div>
+          <div class="input-row" style="margin-bottom:8px;">
+            <input type="range" id="ae-dub-v" min="0" max="2.0" step="0.05" value="${m.dub_voice_volume}" />
+            <span class="small mono" style="width:42px;">${Math.round((m.dub_voice_volume || 0) * 100)}%</span>
+          </div>
+          <div class="toolbar-group" style="gap:10px;">
+            <label class="small"><input type="checkbox" id="ae-duck" ${m.auto_duck_background !== false ? "checked" : ""} /> Auto-Duck Music</label>
+            <label class="small"><input type="checkbox" id="ae-norm" ${m.normalize_dub_loudness !== false ? "checked" : ""} /> Normalize Loudness</label>
+          </div>
+        </div>
+
+        <!-- Track 3: Background Music -->
+        <div class="studio-card" style="margin-bottom:0;">
+          <div class="section-heading">
+            <label><input type="checkbox" id="ae-bgm" ${m.bgm_enabled ? "checked" : ""} /> 3. Background Music</label>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs ${m.bgm_muted ? "btn-danger" : ""}" data-mute="bgm" title="Mute">M</button>
+              <button class="btn btn-xs ${m.solo_track === "bgm" ? "btn-warn" : ""}" data-solo="bgm" title="Solo">S</button>
+              <span class="tag">${esc(tracksRep.bgm?.status || "Harmonic")}</span>
+            </div>
+          </div>
+          <div class="input-row" style="margin-bottom:8px;">
+            <input type="range" id="ae-bgm-v" min="0" max="1.5" step="0.05" value="${m.bgm_volume}" />
+            <span class="small mono" style="width:42px;">${Math.round((m.bgm_volume || 0) * 100)}%</span>
+          </div>
+          <div class="toolbar" style="margin:0;">
+            <div class="toolbar-group" style="gap:6px;">
+              <label class="small"><input type="checkbox" id="ae-bgm-loop" ${m.bgm_loop_enabled ? "checked" : ""} /> Loop</label>
+              <span class="small muted">Fade:</span>
+              <input type="number" step="0.5" min="0" id="ae-bgm-fi" value="${m.bgm_fade_in_sec || 0}" style="width:48px;height:26px;padding:2px 4px;" title="BGM Fade In (s)" />
+              <input type="number" step="0.5" min="0" id="ae-bgm-fo" value="${m.bgm_fade_out_sec || 0}" style="width:48px;height:26px;padding:2px 4px;" title="BGM Fade Out (s)" />
+            </div>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs" data-sprev="bgm">▶ Preview</button>
+              <a class="btn btn-xs" href="/api/projects/${esc(p.id)}/audio/stems/bgm/download" download>⬇ WAV</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Track 4: Sound Effects -->
+        <div class="studio-card" style="margin-bottom:0;">
+          <div class="section-heading">
+            <label><input type="checkbox" id="ae-sfx" ${m.sfx_enabled ? "checked" : ""} /> 4. Sound Effects (SFX)</label>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs ${m.sfx_muted ? "btn-danger" : ""}" data-mute="sfx" title="Mute">M</button>
+              <button class="btn btn-xs ${m.solo_track === "sfx" ? "btn-warn" : ""}" data-solo="sfx" title="Solo">S</button>
+              <span class="tag">${esc(tracksRep.sfx?.status || "Transient")}</span>
+            </div>
+          </div>
+          <div class="input-row" style="margin-bottom:8px;">
+            <input type="range" id="ae-sfx-v" min="0" max="1.5" step="0.05" value="${m.sfx_volume}" />
+            <span class="small mono" style="width:42px;">${Math.round((m.sfx_volume || 0) * 100)}%</span>
+          </div>
+          <div class="toolbar" style="margin:0;">
+            <label class="small"><input type="checkbox" id="ae-orig" ${m.original_audio_enabled ? "checked" : ""} /> Raw Full Original</label>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs" data-sprev="sfx">▶ Preview</button>
+              <a class="btn btn-xs" href="/api/projects/${esc(p.id)}/audio/stems/sfx/download" download>⬇ WAV</a>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="ae-slot"></div>
+
+      <!-- Expandable Audio Separation, Quality Check & Sync Settings -->
+      <details class="studio-card" style="padding:10px 13px;margin-top:10px;">
+        <summary style="cursor:pointer;font-weight:700;font-size:13px;">🎛 Audio Separation Quality Check &amp; Sync Settings ${rep.method ? `(${esc(rep.method)})` : ""}</summary>
+        <div style="margin-top:10px;">
+          <div class="toolbar" style="margin-bottom:8px;">
+            <div class="toolbar-group">
+              <select id="ae-sep-model" class="compact-select">
+                <option value="auto" ${(m.separation_model || "auto") === "auto" ? "selected" : ""}>Auto (Best Available)</option>
+                <option value="spectral_hpss" ${m.separation_model === "spectral_hpss" ? "selected" : ""}>Spectral Vocal-Mask + HPSS (Fast Offline)</option>
+                <option value="hdemucs_neural" ${m.separation_model === "hdemucs_neural" ? "selected" : ""}>HDemucs Neural 4-Stem (High Quality GPU)</option>
+              </select>
+              <button class="btn btn-sm btn-primary" id="ae-run-sep">🎛 Separate / Retry Stems</button>
+            </div>
+            <div class="toolbar-group">
+              <select id="ae-sync" class="compact-select"><option value="auto" ${m.sync_mode === "auto" ? "selected" : ""}>Sync: Auto Formant-Safe</option><option value="manual" ${m.sync_mode === "manual" ? "selected" : ""}>Sync: Manual</option><option value="none" ${m.sync_mode === "none" ? "selected" : ""}>Sync: Off</option></select>
+              <input type="number" step="0.02" min="1.05" max="1.38" id="ae-mxs" value="${m.max_speed_factor}" style="width:65px;height:30px;" title="Max Auto Speed" />
+              <input type="number" step="50" id="ae-off" value="${m.global_offset_ms}" style="width:72px;height:30px;" title="Global Offset (ms)" />
+              <input type="number" step="0.2" min="0" id="ae-fi" value="${m.fade_in_sec}" style="width:55px;height:30px;" title="Master Fade In (s)" />
+              <input type="number" step="0.2" min="0" id="ae-fo" value="${m.fade_out_sec}" style="width:55px;height:30px;" title="Master Fade Out (s)" />
+              <input type="hidden" id="ae-orig-v" value="${m.original_audio_volume}" />
+            </div>
+          </div>
+
+          ${
+            rep.warnings?.length
+              ? `<div class="compat-warning" style="margin-bottom:8px;"><strong>Separation Quality Notes:</strong> ${rep.warnings.map((w) => esc(w)).join(" · ")}</div>`
+              : ""
+          }
+          ${
+            Object.keys(tracksRep).length
+              ? `<table class="seg-table">
+                   <thead><tr><th>Stem</th><th>Status</th><th>Energy Share</th><th>RMS / Peak</th></tr></thead>
+                   <tbody>
+                     ${["original", "vocals", "bgm", "sfx"].filter((k) => tracksRep[k]).map((k) => {
+                       const t = tracksRep[k];
+                       return `<tr><td><strong>${esc(t.label)}</strong></td><td><span class="tag tag-accent">${esc(t.status)}</span></td><td>${t.share_pct}%</td><td class="mono small">${t.rms_db} dB / ${t.peak_db} dB</td></tr>`;
+                     }).join("")}
+                   </tbody>
+                 </table>`
+              : `<div class="small muted">Click <strong>🎛 Separate / Retry Stems</strong> to run 3-stem separation and inspect quality metrics.</div>`
+          }
+        </div>
+      </details>
+    `;
+
+    const readMix = () => ({
+      ...p.audio_mix,
+      mixing_mode: document.getElementById("ae-mmode").value,
+      master_volume: parseFloat(document.getElementById("ae-master").value) || 1.0,
+      original_audio_enabled: document.getElementById("ae-orig").checked,
+      original_audio_volume: parseFloat(document.getElementById("ae-orig-v").value) || 0.0,
+      original_vocals_enabled: document.getElementById("ae-voc").checked,
+      original_vocals_volume: parseFloat(document.getElementById("ae-voc-v").value),
+      original_voice_denoise: document.getElementById("ae-voc-dn").checked,
+      bgm_enabled: document.getElementById("ae-bgm").checked,
+      bgm_volume: parseFloat(document.getElementById("ae-bgm-v").value),
+      bgm_loop_enabled: document.getElementById("ae-bgm-loop").checked,
+      bgm_fade_in_sec: parseFloat(document.getElementById("ae-bgm-fi").value) || 0,
+      bgm_fade_out_sec: parseFloat(document.getElementById("ae-bgm-fo").value) || 0,
+      sfx_enabled: document.getElementById("ae-sfx").checked,
+      sfx_volume: parseFloat(document.getElementById("ae-sfx-v").value),
+      dub_voice_enabled: document.getElementById("ae-dub").checked,
+      dub_voice_volume: parseFloat(document.getElementById("ae-dub-v").value),
+      auto_duck_background: document.getElementById("ae-duck").checked,
+      normalize_dub_loudness: document.getElementById("ae-norm").checked,
+      separation_model: document.getElementById("ae-sep-model").value,
+      sync_mode: document.getElementById("ae-sync").value,
+      max_speed_factor: parseFloat(document.getElementById("ae-mxs").value) || 1.22,
+      global_offset_ms: parseInt(document.getElementById("ae-off").value, 10) || 0,
+      fade_in_sec: parseFloat(document.getElementById("ae-fi").value) || 0,
+      fade_out_sec: parseFloat(document.getElementById("ae-fo").value) || 0,
+    });
+
+    document.getElementById("ae-master").oninput = (e) => {
+      document.getElementById("ae-master-lbl").textContent = `${Math.round(parseFloat(e.target.value) * 100)}%`;
+    };
+    el.querySelectorAll("[data-mute]").forEach((b) => {
+      b.onclick = async () => {
+        const key = `${b.dataset.mute}_muted`;
+        const next = readMix();
+        next[key] = !p.audio_mix[key];
+        await A().saveProjectConfig({ audio_mix: next });
+        renderAudioEditor(el, state);
+      };
+    });
+    el.querySelectorAll("[data-solo]").forEach((b) => {
+      b.onclick = async () => {
+        const next = readMix();
+        next.solo_track = p.audio_mix.solo_track === b.dataset.solo ? "" : b.dataset.solo;
+        await A().saveProjectConfig({ audio_mix: next });
+        renderAudioEditor(el, state);
+      };
+    });
+    el.querySelectorAll("[data-sprev]").forEach((b) => {
+      b.onclick = async () => {
+        const stemsInfo = await A().api(`/api/projects/${p.id}/audio/stems`);
+        const info = stemsInfo.stems?.[b.dataset.sprev];
+        if (!info?.exists) { A().toast("Run 'Separate / Retry Stems' first.", "warn"); return; }
+        A().playAudioUrl(info.audio_url, `Stem: ${b.dataset.sprev.toUpperCase()}`);
+      };
+    });
+    document.getElementById("ae-ab-orig").onclick = async () => {
+      const stemsInfo = await A().api(`/api/projects/${p.id}/audio/stems`);
+      if (stemsInfo.stems?.original?.exists) A().playAudioUrl(stemsInfo.stems.original.audio_url, "A: Original Source Audio");
+      else A().playAudioUrl(`/api/projects/${p.id}/audio/range-preview?start_sec=0&end_sec=20`, "A: Original Source Audio");
+    };
+    document.getElementById("ae-run-sep").onclick = async () => {
+      const model = document.getElementById("ae-sep-model").value;
+      const job = await A().api(`/api/projects/${p.id}/audio/separate`, { method: "POST", body: { separation_model: model, force_recompute: true } });
+      A().trackJob(job);
+    };
+    document.getElementById("ae-save").onclick = async () => { await A().saveProjectConfig({ audio_mix: readMix() }); A().toast("Audio mixer saved!", "ok"); };
+    document.getElementById("ae-prev").onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        await A().saveProjectConfig({ audio_mix: readMix() });
+        const res = await A().api(`/api/projects/${p.id}/audio/preview-mix`, { method: "POST", body: { start_sec: 0, end_sec: 20 } });
+        state.lastMixStats = res.stats;
+        renderAudioEditor(el, state);
+        document.getElementById("ae-slot").innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
+      } catch (err) { A().toast(err.message, "err"); }
+      finally { e.target.disabled = false; }
+    };
+  }
+
+  // ========================================================================
+  // PANEL 9: SUBTITLE EDITOR
+  // ========================================================================
+  function renderSubtitleEditor(el, state) {
+    const p = state.project;
+    if (!p) { el.innerHTML = `<div class="muted" style="padding:18px;">Import a video to style subtitles.</div>`; return; }
+    const s = p.subtitles;
+
+    el.innerHTML = `
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <label><input type="checkbox" id="sb-en" ${s.enabled ? "checked" : ""} /> Subtitles ON</label>
+          <label><input type="checkbox" id="sb-burn" ${s.burn_into_video ? "checked" : ""} /> Burn Into Video</label>
+          <button class="btn btn-sm btn-primary" id="sb-save">💾 Save Subtitles</button>
+        </div>
+        <div class="toolbar-group">
+          <a class="btn btn-sm" href="/api/projects/${esc(p.id)}/subtitles/download/srt" download>⬇ SRT</a>
+          <a class="btn btn-sm" href="/api/projects/${esc(p.id)}/subtitles/download/ass" download>⬇ ASS</a>
+          <a class="btn btn-sm" href="/api/projects/${esc(p.id)}/subtitles/download/vtt" download>⬇ VTT</a>
+        </div>
+      </div>
+
+      <div class="grid-4">
+        <div class="field"><label>Track</label><select id="sb-tr"><option value="translated" ${s.track_mode === "translated" ? "selected" : ""}>Translated</option><option value="original" ${s.track_mode === "original" ? "selected" : ""}>Original</option><option value="bilingual" ${s.track_mode === "bilingual" ? "selected" : ""}>Bilingual Dual</option></select></div>
+        <div class="field"><label>Font</label><input type="text" id="sb-fn" value="${esc(s.font_name)}" /></div>
+        <div class="field"><label>Size</label><input type="number" id="sb-sz" min="12" max="54" value="${s.font_size}" /></div>
+        <div class="field"><label>Position</label><select id="sb-pos"><option value="bottom" ${s.position === "bottom" ? "selected" : ""}>Bottom</option><option value="middle" ${s.position === "middle" ? "selected" : ""}>Middle</option><option value="top" ${s.position === "top" ? "selected" : ""}>Top</option></select></div>
+        <div class="field"><label>Color</label><input type="color" id="sb-col" value="${esc(s.primary_color)}" style="height:36px;padding:3px;" /></div>
+        <div class="field"><label>Background Box</label><div class="input-row"><input type="checkbox" id="sb-bge" ${s.background_enabled ? "checked" : ""} /><input type="color" id="sb-bgc" value="${esc(s.background_color)}" style="height:36px;padding:3px;" /></div></div>
+        <div class="field"><label>BG Opacity</label><input type="range" id="sb-bgo" min="0" max="1" step="0.05" value="${s.background_opacity}" /></div>
+        <div class="field"><label>Timing Offset (ms)</label><input type="number" step="50" id="sb-off" value="${s.timing_offset_ms}" /></div>
+      </div>
+      <textarea id="sb-raw" rows="5" readonly style="font-family:var(--mono);font-size:12px;"></textarea>
+    `;
+
+    const sync = async (persist) => {
+      p.subtitles = {
+        ...p.subtitles,
+        enabled: document.getElementById("sb-en").checked,
+        burn_into_video: document.getElementById("sb-burn").checked,
+        track_mode: document.getElementById("sb-tr").value,
+        font_name: document.getElementById("sb-fn").value || "Noto Sans Khmer",
+        font_size: parseInt(document.getElementById("sb-sz").value, 10) || 24,
+        position: document.getElementById("sb-pos").value,
+        primary_color: document.getElementById("sb-col").value,
+        background_enabled: document.getElementById("sb-bge").checked,
+        background_color: document.getElementById("sb-bgc").value,
+        background_opacity: parseFloat(document.getElementById("sb-bgo").value),
+        timing_offset_ms: parseInt(document.getElementById("sb-off").value, 10) || 0,
+      };
+      A().updateLiveSubtitleOverlay();
+      if (persist) { await A().saveProjectConfig({ subtitles: p.subtitles }); A().toast("Subtitle settings saved!", "ok"); }
+    };
+    ["sb-en","sb-burn","sb-tr","sb-fn","sb-sz","sb-pos","sb-col","sb-bge","sb-bgc","sb-bgo","sb-off"].forEach((id) => document.getElementById(id).oninput = () => sync(false));
+    document.getElementById("sb-save").onclick = () => sync(true);
+    A().api(`/api/projects/${p.id}/subtitles/preview?fmt=srt`).then((r) => { const t = document.getElementById("sb-raw"); if (t) t.value = r.content; }).catch(() => {});
+  }
+
+  // ========================================================================
+  // PANEL 10: REDESIGNED 2x2 EXPORT STUDIO PANEL (ZERO WASTED SPACE!)
+  // ========================================================================
+  function renderExportSettings(el, state) {
+    const p = state.project;
+    if (!p) { el.innerHTML = `<div class="muted" style="padding:18px;">Import a video to configure export settings.</div>`; return; }
+    const r = p.render;
+    const m = p.audio_mix;
+    const profiles = state.meta?.render_profiles || {};
+    const job = state.activeJob && state.activeJob.task_type === "render" ? state.activeJob : null;
+
+    el.innerHTML = `
+      <div class="export-grid">
+        <!-- GROUP A: Audio Tracks -->
+        <div class="studio-card" style="margin-bottom:0;">
+          <div class="section-heading">
+            <span>A. Audio Tracks</span>
+            <button class="btn btn-xs btn-primary" id="ex-pmix">🎧 Preview 15s Mix</button>
+          </div>
+          <label class="toggle-line"><span>Original Voice</span><input type="checkbox" id="ex-ov" ${m.original_vocals_enabled ? "checked" : ""} /></label>
+          <label class="toggle-line"><span>Translated AI Voice</span><input type="checkbox" id="ex-dub" ${m.dub_voice_enabled ? "checked" : ""} /></label>
+          <label class="toggle-line"><span>Background Music (BGM)</span><input type="checkbox" id="ex-bgm" ${m.bgm_enabled ? "checked" : ""} /></label>
+          <label class="toggle-line" style="margin-bottom:0;"><span>Sound Effects (SFX)</span><input type="checkbox" id="ex-sfx" ${m.sfx_enabled ? "checked" : ""} /></label>
+          <div id="ex-slot"></div>
+        </div>
+
+        <!-- GROUP B: Video Output -->
+        <div class="studio-card" style="margin-bottom:0;">
+          <div class="section-heading"><span>B. Video Output</span></div>
+          <div class="grid-2" style="gap:8px;">
+            <div class="field"><label>Format</label><select id="ex-fmt">${["mp4","mkv","wav","mp3","srt","ass","vtt"].map((f) => `<option value="${f}" ${r.export_format === f ? "selected" : ""}>${f.toUpperCase()}</option>`).join("")}</select></div>
+            <div class="field"><label>Quality Profile</label><select id="ex-prof">${Object.entries(profiles).map(([k, v]) => `<option value="${esc(k)}" ${r.profile === k ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select></div>
+            <div class="field"><label>Resolution</label><select id="ex-res">${["original","2160p","1440p","1080p","720p","480p"].map((x) => `<option value="${x}" ${r.resolution === x ? "selected" : ""}>${x}</option>`).join("")}</select></div>
+            <div class="field"><label>FPS</label><select id="ex-fps">${["original","24","25","30","60"].map((x) => `<option value="${x}" ${r.fps === x ? "selected" : ""}>${x}</option>`).join("")}</select></div>
+          </div>
+          <div class="field adv-only" style="margin-bottom:0;"><label>Video Codec</label><select id="ex-vc"><option value="auto" ${r.video_codec === "auto" ? "selected" : ""}>Auto (NVENC GPU / Copy)</option><option value="h264_nvenc" ${r.video_codec === "h264_nvenc" ? "selected" : ""}>H.264 NVENC</option><option value="libx264" ${r.video_codec === "libx264" ? "selected" : ""}>H.264 CPU</option><option value="hevc_nvenc" ${r.video_codec === "hevc_nvenc" ? "selected" : ""}>H.265 NVENC</option><option value="copy" ${r.video_codec === "copy" ? "selected" : ""}>Stream Copy (Fastest)</option></select></div>
+        </div>
+
+        <!-- GROUP C: Audio Output -->
+        <div class="studio-card" style="margin-bottom:0;">
+          <div class="section-heading"><span>C. Audio Output</span></div>
+          <div class="grid-2" style="gap:8px;">
+            <div class="field"><label>Audio Codec</label><select id="ex-ac">${["aac","libopus","flac","pcm_s16le","libmp3lame"].map((c) => `<option value="${c}" ${r.audio_codec === c ? "selected" : ""}>${c.toUpperCase()}</option>`).join("")}</select></div>
+            <div class="field"><label>Bitrate</label><select id="ex-ab">${["128k","192k","256k","320k"].map((b) => `<option value="${b}" ${r.audio_bitrate === b ? "selected" : ""}>${b}</option>`).join("")}</select></div>
+          </div>
+          <div class="meta-kv"><span>Sample Rate</span><strong>${state.settings?.audio_sample_rate || 24000} Hz</strong></div>
+          <div class="meta-kv"><span>Burn-in Subtitles</span><strong>${p.subtitles?.burn_into_video ? "Enabled" : "Soft / External"}</strong></div>
+        </div>
+
+        <!-- GROUP D: Output Location & Render -->
+        <div class="studio-card export-cta-card" style="margin-bottom:0;">
+          <div>
+            <div class="section-heading"><span>D. Output Location &amp; Render</span><button class="btn btn-xs" id="ex-open">📂 Open Folder</button></div>
+            <div class="field">
+              <label>Destination Folder</label>
+              <div class="input-row">
+                <input type="text" id="ex-dir" value="${esc(r.output_dir)}" placeholder="Default project exports folder" />
+                <button class="btn btn-sm" id="ex-pdir">Browse</button>
+              </div>
+            </div>
+            ${
+              job && ["queued", "running"].includes(job.status)
+                ? `<div style="margin:8px 0;">
+                     <div class="meta-kv"><span>${esc(job.message || "Rendering...")}</span><strong>${Math.round(job.progress || 0)}% ${job.speed ? `· ${esc(job.speed)}` : ""}</strong></div>
+                     <div class="progress-rail"><div class="progress-bar" style="width:${Math.round(job.progress || 0)}%"></div></div>
+                     ${job.eta_seconds > 0 ? `<div class="small muted" style="margin-top:4px;">Estimated remaining: ~${Math.ceil(job.eta_seconds)}s</div>` : ""}
+                   </div>`
+                : `<div class="small muted" style="margin:6px 0;">Ready to render with GPU hardware acceleration when supported.</div>`
+            }
+          </div>
+          <button class="btn btn-lg btn-primary" id="ex-go" style="width:100%;margin-top:10px;">🚀 Start Rendering &amp; Export</button>
+        </div>
+      </div>
+    `;
+
+    const collectMix = () => ({
+      ...p.audio_mix,
+      original_vocals_enabled: document.getElementById("ex-ov").checked,
+      sfx_enabled: document.getElementById("ex-sfx").checked,
+      bgm_enabled: document.getElementById("ex-bgm").checked,
+      dub_voice_enabled: document.getElementById("ex-dub").checked,
+    });
+
+    document.getElementById("ex-pdir").onclick = async () => { const d = await A().api("/api/dialogs/pick-folder"); if (d.path) document.getElementById("ex-dir").value = d.path; };
+    document.getElementById("ex-open").onclick = () => A().api(`/api/projects/${p.id}/open-folder?subfolder=exports`, { method: "POST" });
+    document.getElementById("ex-pmix").onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        await A().saveProjectConfig({ audio_mix: collectMix() });
+        const res = await A().api(`/api/projects/${p.id}/audio/preview-mix`, { method: "POST", body: { start_sec: 0, end_sec: 15 } });
+        document.getElementById("ex-slot").innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
+      } catch (err) { A().toast(err.message, "err"); }
+      finally { e.target.disabled = false; }
+    };
+    document.getElementById("ex-go").onclick = async () => {
+      const renderCfg = {
+        ...p.render,
+        export_format: document.getElementById("ex-fmt").value,
+        profile: document.getElementById("ex-prof").value,
+        resolution: document.getElementById("ex-res").value,
+        fps: document.getElementById("ex-fps").value,
+        video_codec: document.getElementById("ex-vc")?.value || r.video_codec || "auto",
+        audio_codec: document.getElementById("ex-ac").value,
+        audio_bitrate: document.getElementById("ex-ab").value,
+        output_dir: document.getElementById("ex-dir").value.trim(),
+      };
+      const j = await A().api(`/api/projects/${p.id}/render`, { method: "POST", body: { render: renderCfg, audio_mix: collectMix(), auto_voice_if_missing: true } });
+      A().trackJob(j);
+    };
+  }
+
+  // ========================================================================
+  // PANEL 11 & 12: PROCESSING MONITOR & SYSTEM PERFORMANCE
+  // ========================================================================
+  function renderProcessingMonitor(el, state) {
+    const j = state.activeJob;
+    const jobs = state.jobs || [];
+    el.innerHTML = `
+      ${
+        j && ["queued", "running"].includes(j.status)
+          ? `<div class="studio-card">
+               <div class="section-heading"><span>⚡ ${esc(j.task_type.toUpperCase())}</span><button class="btn btn-xs btn-danger" id="pm-cancel">Cancel</button></div>
+               <div class="small muted" style="margin-bottom:6px;">${esc(j.message)}</div>
+               <div class="progress-rail"><div class="progress-bar" style="width:${Math.round(j.progress || 0)}%"></div></div>
+               <div class="meta-kv" style="margin-top:6px;"><span>Progress</span><strong>${Math.round(j.progress || 0)}% ${j.speed ? `· ${esc(j.speed)}` : ""}</strong></div>
+             </div>`
+          : `<div class="studio-card"><div class="small muted">No active job running. Queue idle.</div></div>`
+      }
+      <div class="section-heading"><span>Recent Jobs (${jobs.length})</span></div>
+      ${jobs.slice(0, 8).map((item) => `
+        <div class="meta-kv" style="padding:6px 0;border-bottom:1px solid var(--border);">
+          <span>${esc(item.task_type)}</span>
+          <span class="tag ${item.status === "completed" ? "tag-ok" : item.status === "failed" ? "tag-err" : "tag-accent"}">${esc(item.status)}</span>
+        </div>`).join("") || `<div class="small muted">No completed jobs yet.</div>`}
+    `;
+    document.getElementById("pm-cancel")?.addEventListener("click", () => A().api(`/api/jobs/${j.job_id}/cancel`, { method: "POST" }));
+  }
+
+  function renderSystemPerformance(el, state) {
+    const m = state.metrics;
+    if (!m) { el.innerHTML = `<div class="small muted">Collecting telemetry...</div>`; return; }
+    el.innerHTML = `
+      <div class="studio-card">
+        <div class="section-heading"><span>Hardware Telemetry</span><button class="btn btn-xs" id="sp-free">Free VRAM</button></div>
+        <div class="meta-kv"><span>CPU Usage</span><strong>${m.cpu_percent}% (${m.cpu_cores} cores)</strong></div>
+        <div class="meta-kv"><span>RAM</span><strong>${m.ram_used_gb} / ${m.ram_total_gb} GB (${m.ram_percent}%)</strong></div>
+        <div class="meta-kv"><span>GPU</span><strong>${esc((m.gpu?.name || "CPU").slice(0, 26))}</strong></div>
+        <div class="meta-kv"><span>VRAM</span><strong>${m.gpu?.available ? `${Math.round(m.gpu.vram_used_mb)} / ${Math.round(m.gpu.vram_total_mb)} MB` : "N/A"}</strong></div>
+        <div class="meta-kv"><span>Disk Free</span><strong>${m.disk.free_gb} GB</strong></div>
+        <div class="meta-kv"><span>Render Speed</span><strong>${esc(m.render_speed || "Idle")}</strong></div>
+      </div>
+      <div class="studio-card">
+        <div class="section-heading"><span>Loaded AI Models</span></div>
+        <div class="meta-kv"><span>Whisper</span><strong>${m.models?.whisper?.loaded ? `${esc(m.models.whisper.model)} (${esc(m.models.whisper.device)})` : "Idle"}</strong></div>
+        <div class="meta-kv"><span>VoxCPM2</span><strong>${m.models?.voxcpm2?.loaded ? `Loaded (${esc(m.models.voxcpm2.device)})` : "Idle"}</strong></div>
+      </div>
+    `;
+    document.getElementById("sp-free").onclick = async () => {
+      await A().api("/api/system/models/unload", { method: "POST" });
+      A().toast("AI models unloaded from VRAM!", "ok");
+    };
+  }
+
+  function registerAllPanels() {
+    W().registerPanelRenderer("video_preview", renderVideoPreview);
+    W().registerPanelRenderer("project_browser", renderProjectBrowser);
+    W().registerPanelRenderer("smart_inspector", renderSmartInspector);
+    W().registerPanelRenderer("speaker_manager", renderSpeakerManager);
+    W().registerPanelRenderer("transcription", renderTranscription);
+    W().registerPanelRenderer("translation", renderTranslation);
+    W().registerPanelRenderer("voice_library", (c, st) => window.StudioVoiceLibrary.renderPanel(c, st));
+    W().registerPanelRenderer("audio_editor", renderAudioEditor);
+    W().registerPanelRenderer("subtitle_editor", renderSubtitleEditor);
+    W().registerPanelRenderer("export_settings", renderExportSettings);
+    W().registerPanelRenderer("processing_monitor", renderProcessingMonitor);
+    W().registerPanelRenderer("system_performance", renderSystemPerformance);
+  }
+
+  function runCurrentStepAction() {
+    const step = A().state.activeStep;
+    if (step === "import") document.getElementById("pb-browse")?.click();
+    else if (step === "transcribe") document.getElementById("tr-go")?.click();
+    else if (step === "translate") document.getElementById("tl-all")?.click();
+    else if (step === "voice") document.getElementById("sm-gen-all")?.click();
+    else if (step === "subtitles") document.getElementById("sb-save")?.click();
+    else if (step === "export") document.getElementById("ex-go")?.click();
+  }
+
+  // ========================================================================
+  // MODALS: New Project, Open Project, Settings/Diagnostics/Models/Logs
+  // ========================================================================
+  function openNewProjectModal() {
+    const st = A().state;
+    A().openModal("Create New Project", (body) => {
+      body.innerHTML = `
+        <div class="grid-2">
+          <div class="field"><label>Project Name</label><input type="text" id="m-np-name" placeholder="My Video Project" /></div>
+          <div class="field"><label>Whisper Model</label><select id="m-np-wh">${whisperOptions(st.settings?.whisper_model || "large-v3-turbo")}</select></div>
+          <div class="field"><label>Source Language</label><select id="m-np-src">${langOptions("auto", true)}</select></div>
+          <div class="field"><label>Target Language</label><select id="m-np-tgt">${langOptions("km", false)}</select></div>
+          <div class="field"><label>Translation Style</label><select id="m-np-style">${styleOptions("movie_dubbing")}</select></div>
+          <div class="field"><label>Output Folder</label><div class="input-row"><input type="text" id="m-np-out" value="${esc(st.settings?.default_output_dir || "")}" /><button class="btn btn-sm" id="m-np-pdir">Browse</button></div></div>
+        </div>
+        <div class="field"><label>Source Video (optional)</label><div class="input-row"><input type="text" id="m-np-vid" /><button class="btn btn-sm" id="m-np-pvid">Browse Video</button></div></div>
+        <div class="toolbar" style="justify-content:flex-end;margin:14px 0 0;">
+          <button class="btn" onclick="StudioApp.closeModal()">Cancel</button>
+          <button class="btn btn-primary" id="m-np-create">Create Project</button>
+        </div>
+      `;
+      document.getElementById("m-np-pdir").onclick = async () => { const r = await A().api("/api/dialogs/pick-folder"); if (r.path) document.getElementById("m-np-out").value = r.path; };
+      document.getElementById("m-np-pvid").onclick = async () => {
+        const r = await A().api("/api/dialogs/pick-video");
+        if (r.path) {
+          document.getElementById("m-np-vid").value = r.path;
+          const nm = document.getElementById("m-np-name");
+          if (!nm.value.trim()) nm.value = r.path.split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+        }
+      };
+      document.getElementById("m-np-create").onclick = async () => {
+        const proj = await A().api("/api/projects", {
+          method: "POST",
+          body: {
+            name: document.getElementById("m-np-name").value.trim() || "Untitled Project",
+            source_language: document.getElementById("m-np-src").value,
+            target_language: document.getElementById("m-np-tgt").value,
+            whisper_model: document.getElementById("m-np-wh").value,
+            translation_style: document.getElementById("m-np-style").value,
+            output_dir: document.getElementById("m-np-out").value.trim(),
+            video_path: document.getElementById("m-np-vid").value.trim(),
+          },
+        });
+        A().closeModal();
+        await A().loadProject(proj.id);
+      };
+    });
+  }
+
+  async function openProjectsModal() {
+    await A().refreshLists();
+    const list = A().state.projectsList || [];
+    A().openModal(`Projects (${list.length})`, (body) => {
+      body.innerHTML = `
+        <div class="toolbar" style="margin-bottom:12px;">
+          <span class="muted">Select a project to open or create a new one.</span>
+          <button class="btn btn-sm btn-primary" id="mp-new">＋ New Project</button>
+        </div>
+        ${list.length === 0
+          ? `<div class="muted" style="text-align:center;padding:28px;">No saved projects yet.</div>`
+          : `<table class="seg-table"><thead><tr><th>Project</th><th>Video</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+              ${list.map((p) => `
+                <tr>
+                  <td><strong>${esc(p.name)}</strong><div class="small muted">${p.segment_count} lines · ${p.speaker_count} speakers</div></td>
+                  <td>${esc(p.video_filename || "—")}</td>
+                  <td><span class="tag tag-accent">${esc(p.status)}</span></td>
+                  <td><div class="toolbar-group">
+                    <button class="btn btn-xs btn-primary" data-mp-o="${esc(p.id)}">Open</button>
+                    <button class="btn btn-xs" data-mp-f="${esc(p.id)}">Folder</button>
+                    <button class="btn btn-xs btn-danger" data-mp-d="${esc(p.id)}">Delete</button>
+                  </div></td>
+                </tr>`).join("")}
+            </tbody></table>`}
+      `;
+      document.getElementById("mp-new").onclick = () => openNewProjectModal();
+      body.querySelectorAll("[data-mp-o]").forEach((b) => { b.onclick = async () => { A().closeModal(); await A().loadProject(b.dataset.mpO); }; });
+      body.querySelectorAll("[data-mp-f]").forEach((b) => { b.onclick = () => A().api(`/api/projects/${b.dataset.mpF}/open-folder`, { method: "POST" }); });
+      body.querySelectorAll("[data-mp-d]").forEach((b) => {
+        b.onclick = async () => {
+          if (!confirm("Delete this project folder?")) return;
+          await A().api(`/api/projects/${b.dataset.mpD}`, { method: "DELETE" });
+          if (A().state.project?.id === b.dataset.mpD) A().state.project = null;
+          await A().refreshLists();
+          A().renderAll();
+          openProjectsModal();
+        };
+      });
+    });
+  }
+
+  async function openSettingsModal(initialTab = null) {
+    const st = A().state;
+    if (initialTab) st.settingsTab = initialTab;
+    st.settings = await A().api("/api/settings");
+    if (["diagnostics", "models"].includes(st.settingsTab)) st.diagnostics = await A().api("/api/system/diagnostics");
+    if (st.settingsTab === "logs") st.logs = (await A().api("/api/system/logs")).logs || [];
+
+    A().openModal("Settings, Diagnostics & AI Models", (body) => {
+      const cfg = st.settings;
+      const tab = st.settingsTab;
+      const tabs = [["ai", "🤖 AI & VoxCPM2"], ["diagnostics", "🩺 Diagnostics"], ["models", "📦 Model Manager"], ["logs", "📜 Logs"]];
+      let content = "";
+
+      if (tab === "ai") {
+        content = `
+          <div class="grid-2">
+            <div>
+              <div class="field"><label>Whisper Model</label><select id="ms-wh">${whisperOptions(cfg.whisper_model)}</select></div>
+              <div class="field"><label>AI Device</label><select id="ms-dev"><option value="auto" ${cfg.ai_device === "auto" ? "selected" : ""}>Auto</option><option value="cuda" ${cfg.ai_device === "cuda" ? "selected" : ""}>CUDA GPU</option><option value="cpu" ${cfg.ai_device === "cpu" ? "selected" : ""}>CPU</option></select></div>
+              <div class="field"><label>Translation Provider</label><select id="ms-tr"><option value="smart_free" ${cfg.translation_provider === "smart_free" ? "selected" : ""}>Smart Free Natural v2 (No API Key)</option><option value="openai_compatible" ${cfg.translation_provider === "openai_compatible" ? "selected" : ""}>AI LLM API (Gemini / Groq / DeepSeek / OpenAI)</option><option value="ollama" ${cfg.translation_provider === "ollama" ? "selected" : ""}>Local Ollama LLM</option></select></div>
+              <div class="field">
+                <label>Quick LLM Presets (Optional Cinema-Grade Dubbing)</label>
+                <div class="toolbar-group" style="flex-wrap:wrap;gap:4px;">
+                  <button type="button" class="btn btn-xs" data-lpre="gemini" title="Free Google Gemini API key">✨ Gemini</button>
+                  <button type="button" class="btn btn-xs" data-lpre="groq" title="Free ultra-fast Groq Llama-3.3">⚡ Groq</button>
+                  <button type="button" class="btn btn-xs" data-lpre="deepseek">🧠 DeepSeek</button>
+                  <button type="button" class="btn btn-xs" data-lpre="openai">🤖 OpenAI</button>
+                  <button type="button" class="btn btn-xs" data-lpre="ollama">🖥 Ollama</button>
+                </div>
+              </div>
+              <div class="field"><label>LLM Base URL / Model</label><div class="input-row"><input type="text" id="ms-lurl" value="${esc(cfg.llm_base_url)}" /><input type="text" id="ms-lmdl" value="${esc(cfg.llm_model)}" style="width:155px;" /></div></div>
+              <div class="field"><label>LLM API Key (only for Gemini / Groq / OpenAI / DeepSeek)</label><input type="password" id="ms-lkey" value="${esc(cfg.llm_api_key || "")}" placeholder="Optional — leave empty for Smart Free or Ollama" /></div>
+            </div>
+            <div>
+              <div class="field"><label>VoxCPM2 Model ID</label><input type="text" id="ms-vid" value="${esc(cfg.voxcpm2_model_id)}" /></div>
+              <div class="grid-2">
+                <div class="field"><label>Preferred Engine</label><select id="ms-vp"><option value="voxcpm2" ${cfg.voxcpm2_prefer_engine === "voxcpm2" ? "selected" : ""}>VoxCPM2</option><option value="edge_tts" ${cfg.voxcpm2_prefer_engine === "edge_tts" ? "selected" : ""}>Edge-TTS Fast</option></select></div>
+                <div class="field"><label>VoxCPM2 Device</label><select id="ms-vd"><option value="auto" ${cfg.voxcpm2_device === "auto" ? "selected" : ""}>Auto</option><option value="cuda" ${cfg.voxcpm2_device === "cuda" ? "selected" : ""}>CUDA</option><option value="cpu" ${cfg.voxcpm2_device === "cpu" ? "selected" : ""}>CPU</option></select></div>
+                <div class="field"><label>CFG</label><input type="number" step="0.1" id="ms-cfg" value="${cfg.voxcpm2_cfg_value}" /></div>
+                <div class="field"><label>Steps (4=Fast, 6=Balanced)</label><input type="number" id="ms-stp" value="${cfg.voxcpm2_inference_timesteps}" /></div>
+              </div>
+              <label class="small"><input type="checkbox" id="ms-fb" ${cfg.voxcpm2_allow_fallback ? "checked" : ""} /> Allow Edge-TTS fallback if VoxCPM2 fails</label>
+            </div>
+          </div>
+          <div class="toolbar" style="margin:14px 0 0;">
+            <button class="btn btn-sm" id="ms-hw">⚡ Auto-Optimize Hardware</button>
+            <button class="btn btn-primary" id="ms-save">💾 Save Settings</button>
+          </div>
+        `;
+      } else if (tab === "diagnostics") {
+        const d = st.diagnostics;
+        content = `<table class="seg-table"><thead><tr><th>Component</th><th>Status</th><th>Detail</th></tr></thead><tbody>
+          ${d.checks.map((c) => `<tr><td><strong>${esc(c.name)}</strong></td><td><span class="tag ${c.status === "ok" ? "tag-ok" : "tag-warn"}">${esc(c.status.toUpperCase())}</span></td><td>${esc(c.detail)}</td></tr>`).join("")}
+        </tbody></table>`;
+      } else if (tab === "models") {
+        const d = st.diagnostics;
+        content = `<table class="seg-table"><thead><tr><th>Model</th><th>Status</th><th>Size</th><th>Action</th></tr></thead><tbody>
+          ${d.models.map((m) => `<tr><td><strong>${esc(m.name)}</strong></td><td><span class="tag ${m.cached ? "tag-ok" : "tag-warn"}">${m.cached ? "Cached Ready" : "Not Downloaded"}</span></td><td>${m.size_mb > 0 ? `${m.size_mb} MB` : "—"}</td><td><button class="btn btn-xs btn-primary" data-dl="${esc(m.id)}">${m.cached ? "Verify" : "⬇ Download"}</button></td></tr>`).join("")}
+        </tbody></table>`;
+      } else {
+        content = `<div class="log-pre">${esc((st.logs || []).map((l) => `[${l.time}] ${l.level}: ${l.message}`).join("\n"))}</div>`;
+      }
+
+      body.innerHTML = `<div class="tab-strip">${tabs.map(([k, l]) => `<button class="btn btn-sm ${tab === k ? "btn-primary" : "btn-ghost"}" data-st="${k}">${l}</button>`).join("")}</div>${content}`;
+      body.querySelectorAll("[data-st]").forEach((b) => { b.onclick = () => openSettingsModal(b.dataset.st); });
+
+      if (tab === "ai") {
+        const LLM_PRESETS = {
+          gemini: { provider: "openai_compatible", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
+          groq: { provider: "openai_compatible", url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile" },
+          deepseek: { provider: "openai_compatible", url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+          openai: { provider: "openai_compatible", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+          ollama: { provider: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" },
+        };
+        body.querySelectorAll("[data-lpre]").forEach((b) => {
+          b.onclick = () => {
+            const p = LLM_PRESETS[b.dataset.lpre];
+            if (!p) return;
+            document.getElementById("ms-tr").value = p.provider;
+            document.getElementById("ms-lurl").value = p.url;
+            document.getElementById("ms-lmdl").value = p.model;
+            A().toast(`Preset applied: ${b.textContent.trim()} — enter your API key (if required) and Save.`, "info");
+          };
+        });
+        document.getElementById("ms-hw").onclick = async () => { const r = await A().api("/api/settings/auto-hardware", { method: "POST" }); st.settings = r.settings; A().toast(`Optimized: ${r.recommendation.tier}`, "ok"); openSettingsModal("ai"); };
+        document.getElementById("ms-save").onclick = async () => {
+          const next = {
+            ...cfg,
+            whisper_model: document.getElementById("ms-wh").value,
+            ai_device: document.getElementById("ms-dev").value,
+            translation_provider: document.getElementById("ms-tr").value,
+            llm_base_url: document.getElementById("ms-lurl").value.trim(),
+            llm_model: document.getElementById("ms-lmdl").value.trim(),
+            llm_api_key: document.getElementById("ms-lkey").value.trim(),
+            voxcpm2_model_id: document.getElementById("ms-vid").value.trim(),
+            voxcpm2_prefer_engine: document.getElementById("ms-vp").value,
+            voxcpm2_device: document.getElementById("ms-vd").value,
+            voxcpm2_cfg_value: parseFloat(document.getElementById("ms-cfg").value) || 2.0,
+            voxcpm2_inference_timesteps: parseInt(document.getElementById("ms-stp").value, 10) || 4,
+            voxcpm2_allow_fallback: document.getElementById("ms-fb").checked,
+          };
+          st.settings = await A().api("/api/settings", { method: "PUT", body: next });
+          A().toast("Settings saved!", "ok");
+        };
+      } else if (tab === "models") {
+        body.querySelectorAll("[data-dl]").forEach((b) => {
+          b.onclick = async () => { const j = await A().api("/api/system/models/download", { method: "POST", body: { repo_id: b.dataset.dl } }); A().closeModal(); A().trackJob(j); };
+        });
+      }
+    });
+  }
+
+  async function openReviewSummaryModal() {
+    const p = A().state.project;
+    if (!p) { A().toast("Open or import a project first.", "warn"); return; }
+    const sum = await A().api(`/api/projects/${p.id}/review-summary`);
+    A().openModal("Character Detection & Dubbing Review", (body) => {
+      body.innerHTML = `
+        <div class="grid-3" style="margin-bottom:14px;">
+          <div class="studio-card" style="margin:0;text-align:center;">
+            <div class="small muted">Original Speakers</div>
+            <div style="font-size:24px;font-weight:800;">${sum.original_speakers}</div>
+            <div class="small muted">♀ ${sum.female_speakers} Female · ♂ ${sum.male_speakers} Male · ❓ ${sum.uncertain_speakers} Uncertain</div>
+          </div>
+          <div class="studio-card" style="margin:0;text-align:center;">
+            <div class="small muted">Translated Segments</div>
+            <div style="font-size:24px;font-weight:800;">${sum.translated_segments} / ${sum.total_segments}</div>
+            <div class="small muted">${sum.voiced_segments} voiced · ${sum.overlapping_segments} overlaps</div>
+          </div>
+          <div class="studio-card" style="margin:0;text-align:center;">
+            <div class="small muted">Assigned Voice Characters</div>
+            <div style="font-size:24px;font-weight:800;color:${sum.ready_for_dub ? "var(--ok)" : "var(--warn)"};">${sum.assigned_voices} / ${sum.original_speakers}</div>
+            <div class="small muted">Confidence: ${sum.confidence_breakdown.high} High · ${sum.confidence_breakdown.medium} Med · ${sum.confidence_breakdown.low} Low</div>
+          </div>
+        </div>
+
+        ${
+          sum.uncertain_speakers > 0 || sum.incompatible_speakers > 0 || sum.unassigned_speakers > 0
+            ? `<div class="compat-warning" style="margin-bottom:14px;">
+                 <strong>⚠ Review Required Before Final Dubbing:</strong>
+                 ${sum.uncertain_speakers ? `${sum.uncertain_speakers} uncertain gender speaker(s). ` : ""}
+                 ${sum.unassigned_speakers ? `${sum.unassigned_speakers} unassigned speaker(s). ` : ""}
+                 ${sum.incompatible_speakers ? `${sum.incompatible_speakers} incompatible voice assignment(s). ` : ""}
+                 Confirm or adjust them in Speaker Manager before generating final audio.
+               </div>`
+            : `<div class="studio-card" style="border-color:var(--ok);margin-bottom:14px;">
+                 <strong style="color:var(--ok);">✓ All Detected Speakers Verified &amp; Matched</strong> — Consistent AI voice characters are assigned and ready.
+               </div>`
+        }
+
+        <table class="seg-table" style="margin-bottom:14px;">
+          <thead><tr><th>Speaker</th><th>Presentation &amp; Conf</th><th>Timeline</th><th>Assigned AI Voice</th><th>Status</th></tr></thead>
+          <tbody>
+            ${(sum.speakers || []).map((s) => `
+              <tr>
+                <td><strong>${esc(s.display_name)}</strong><div class="small muted">${esc(s.voice_characteristics?.tone_summary || "")} · ${s.avg_pitch_hz || 0}Hz</div></td>
+                <td>
+                  <span class="tag ${s.gender === "female" ? "tag-female" : s.gender === "male" ? "tag-male" : "tag-warn"}">${esc(s.gender)}</span>
+                  <span class="tag ${s.confidence_level === "high" ? "tag-ok" : s.confidence_level === "medium" ? "tag-accent" : "tag-warn"}">${esc(s.confidence_level)} ${Math.round((s.gender_confidence || 0) * 100)}%</span>
+                </td>
+                <td class="small mono">${A().formatDuration(s.first_appearance)} → ${A().formatDuration(s.last_appearance)}<div class="muted">${s.segment_count} lines (${Math.round(s.total_duration)}s)</div></td>
+                <td><strong>${esc(s.assigned_character_name || (s.reference_audio_path ? "VoxCPM2 Original Clone" : "Unassigned"))}</strong><div class="small muted">${esc(s.voice_engine)}</div></td>
+                <td><span class="tag ${s.assignment_status === "assigned" && !s.needs_review ? "tag-ok" : "tag-warn"}">${esc(s.assignment_status)}</span></td>
+              </tr>`).join("")}
+          </tbody>
+        </table>
+
+        <div class="toolbar" style="justify-content:flex-end;margin:0;">
+          <button class="btn" id="rv-edit-spk">🗣 Edit Speakers</button>
+          <button class="btn btn-primary" id="rv-gen-voices">✨ Approve &amp; Generate Voices</button>
+          <button class="btn btn-primary" id="rv-go-export">🚀 Proceed to Export</button>
+        </div>
+      `;
+      document.getElementById("rv-edit-spk").onclick = () => { A().closeModal(); A().activateStep("voice"); };
+      document.getElementById("rv-gen-voices").onclick = async () => {
+        await A().saveProjectConfig({ review_approved: true });
+        A().closeModal();
+        const job = await A().api(`/api/projects/${p.id}/generate-voices`, { method: "POST", body: { only_missing: false } });
+        A().trackJob(job);
+      };
+      document.getElementById("rv-go-export").onclick = () => { A().closeModal(); A().activateStep("export"); };
+    });
+  }
+
+  function openClearWorkspaceDialog() {
+    const p = A().state.project;
+    A().openModal("Clear Current Workspace?", (body) => {
+      body.innerHTML = `
+        <p style="font-size:14px;margin:0 0 12px;">
+          This will clear the current editing session and remove the loaded video and temporary editing content from the workspace.
+        </p>
+        <div class="studio-card" style="border-color:var(--ok);margin-bottom:16px;">
+          <strong style="color:var(--ok);">Safe — Will NOT Be Deleted:</strong>
+          <div class="small muted" style="margin-top:4px;">
+            Saved projects, Voice Character Library, cloned voice profiles, templates, application settings, workspace layouts, original video files, and exported videos remain untouched.
+          </div>
+        </div>
+        <div class="toolbar" style="justify-content:flex-end;margin:0;gap:8px;">
+          <button class="btn" id="cw-cancel">Cancel</button>
+          ${p ? `<button class="btn btn-primary" id="cw-save-clear">💾 Save &amp; Clear</button>` : ""}
+          <button class="btn btn-danger" id="cw-nosave-clear">🧹 Clear Without Saving</button>
+        </div>
+      `;
+      document.getElementById("cw-cancel").onclick = () => A().closeModal();
+      document.getElementById("cw-save-clear")?.addEventListener("click", async (e) => {
+        e.target.disabled = true;
+        try {
+          await A().clearWorkspaceSession(true);
+          A().closeModal();
+          A().toast("Project saved and workspace cleared — ready for a new video!", "ok");
+        } catch (err) { A().toast(`Clear failed: ${err.message}`, "err"); e.target.disabled = false; }
+      });
+      document.getElementById("cw-nosave-clear").onclick = async (e) => {
+        e.target.disabled = true;
+        try {
+          await A().clearWorkspaceSession(false);
+          A().closeModal();
+          A().toast("Workspace cleared — ready for a new video!", "ok");
+        } catch (err) { A().toast(`Clear failed: ${err.message}`, "err"); e.target.disabled = false; }
+      };
+    });
+  }
+
+  return {
+    registerAllPanels,
+    runCurrentStepAction,
+    openNewProjectModal,
+    openProjectsModal,
+    openSettingsModal,
+    openReviewSummaryModal,
+    openClearWorkspaceDialog,
+    splitSegment,
+    mergeSegments,
+    addSegmentAfter,
+    deleteSegment,
+    regenerateSingleSegment,
+  };
+})();

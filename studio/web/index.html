@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-mode="advanced">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zack AI Video Translator Studio v2.0</title>
+  <link rel="stylesheet" href="/static/css/studio.css" />
+</head>
+<body>
+  <div class="app-root">
+    <!-- ================================================================
+         CLEAN TOP NAVIGATION HEADER (Essential Global Actions Only)
+         ================================================================ -->
+    <header class="top-header">
+      <div class="header-left">
+        <div class="brand-lockup" title="Zack AI Video Translator Studio v2.0">
+          <span class="brand-mark">Z</span>
+          <div class="brand-text">
+            <span class="brand-name">Zack AI Studio</span>
+            <span class="brand-ver">v2.0</span>
+          </div>
+        </div>
+        <span class="header-sep"></span>
+        <button class="project-pill" id="hdr-project-name" title="Click to Open or Switch Project (Ctrl+O)">
+          <span class="proj-dot"></span>
+          <span id="hdr-project-label">No Project</span>
+        </button>
+        <span class="save-indicator" id="hdr-save-status"></span>
+      </div>
+
+      <div class="header-center">
+        <div class="btn-group-inline">
+          <button class="hbtn" id="hdr-undo" title="Undo (Ctrl+Z)" disabled>↩ Undo</button>
+          <button class="hbtn" id="hdr-redo" title="Redo (Ctrl+Y)" disabled>↪ Redo</button>
+          <button class="hbtn" id="hdr-clear-ws" title="Clear the current editing workspace for a new project (preserves saved projects, voice library &amp; settings)">🧹 Clear</button>
+        </div>
+
+        <span class="header-sep"></span>
+
+        <!-- Easy Mode / Advanced Mode Switcher -->
+        <div class="mode-switch" id="hdr-mode-switch" role="group" aria-label="Interface Mode">
+          <button class="mode-switch-btn" id="mode-btn-easy" data-ui-mode="easy" title="Beginner-friendly streamlined studio">Easy</button>
+          <button class="mode-switch-btn active" id="mode-btn-adv" data-ui-mode="advanced" title="Full multi-track timeline, docking, and pro controls">Advanced</button>
+        </div>
+
+        <span class="header-sep adv-only"></span>
+
+        <!-- Workspace Selector & Layout Customization -->
+        <select class="compact-select ws-switcher adv-only" id="hdr-workspace-select" title="Switch Workspace Layout"></select>
+        <button class="hbtn adv-only" id="hdr-ws-menu" title="Customize, Save, Reset, Import or Export Layout">⊞ Layout</button>
+        <button class="hbtn adv-only" id="hdr-panels-menu" title="Show or Hide Studio Panels">◫ Panels</button>
+      </div>
+
+      <div class="header-right">
+        <button class="sys-status-pill" id="btn-sys-status" title="Live System &amp; GPU Telemetry">
+          <span class="status-dot ok" id="sys-dot"></span>
+          <span id="sys-pill-text">CPU --% · GPU --</span>
+        </button>
+        <button class="hbtn" id="hdr-settings" title="Settings, Diagnostics &amp; AI Models">⚙ Settings</button>
+        <button class="icon-btn" id="hdr-theme" title="Switch Dark / Light Theme">☀️</button>
+      </div>
+    </header>
+
+    <!-- ================================================================
+         SINGLE HORIZONTAL 6-STEP WORKFLOW STEPPER
+         1. Import -> 2. Transcribe -> 3. Translate -> 4. Voice -> 5. Subtitles -> 6. Export
+         ================================================================ -->
+    <nav class="workflow-bar" id="workflow-ribbon" aria-label="Translation Workflow">
+      <div class="workflow-stepper" id="workflow-steps"></div>
+      <div class="workflow-cta">
+        <select class="compact-select" id="wf-mode-select" title="Dubbing Workflow Mode">
+          <option value="auto_review">Auto + Review</option>
+          <option value="auto">Full Auto</option>
+          <option value="manual">Manual</option>
+        </select>
+        <button class="btn btn-sm btn-primary" id="btn-run-auto" title="Automatically detect speakers, translate dialogue &amp; match AI voices">⚡ Auto Run</button>
+        <button class="btn btn-sm" id="btn-open-review" title="Open Pre-Render Speaker &amp; Voice Review Summary">📋 Review</button>
+        <button class="btn btn-sm" id="btn-open-vl-drawer" title="Open Voice Character Library Drawer">🎭 Voices</button>
+        <button class="btn btn-sm" id="btn-next-step" title="Advance to Next Step">Next →</button>
+      </div>
+    </nav>
+
+    <!-- Active Background Processing Banner -->
+    <div class="job-strip hidden" id="job-strip">
+      <div class="job-strip-row">
+        <div class="job-strip-left">
+          <span class="pulse-dot"></span>
+          <strong id="job-title">Processing</strong>
+          <span id="job-msg" class="muted"></span>
+        </div>
+        <div class="job-strip-right">
+          <span class="tag tag-accent" id="job-speed"></span>
+          <span class="muted small" id="job-eta"></span>
+          <strong id="job-pct">0%</strong>
+          <button class="btn btn-danger btn-xs" id="btn-cancel-job">Cancel</button>
+        </div>
+      </div>
+      <div class="progress-rail"><div class="progress-bar" id="job-bar" style="width:0%"></div></div>
+    </div>
+
+    <!-- ================================================================
+         DYNAMIC 5-ZONE DOCKABLE STUDIO WORKSPACE (Default 18% / 57% / 25%)
+         ================================================================ -->
+    <div class="dock-root" id="dock-root">
+      <!-- LEFT DOCK: Project & Media Management -->
+      <section class="dock-zone dock-left" id="dock-left" data-zone="left"></section>
+      <div class="resizer resizer-v" id="resizer-left" title="Drag to resize left panel"></div>
+
+      <!-- CENTER COLUMN: Video Stage + Multi-Track Timeline + Expandable Bottom Editor -->
+      <div class="dock-middle-col" id="dock-middle-col">
+        <section class="dock-zone dock-top" id="dock-top" data-zone="top"></section>
+        <div class="resizer resizer-h" id="resizer-top" title="Drag to resize top panel"></div>
+
+        <section class="dock-zone dock-center" id="dock-center" data-zone="center"></section>
+
+        <div class="resizer resizer-h" id="resizer-bottom" title="Drag to resize bottom workspace"></div>
+        <section class="dock-zone dock-bottom" id="dock-bottom" data-zone="bottom"></section>
+      </div>
+
+      <div class="resizer resizer-v" id="resizer-right" title="Drag to resize right panel"></div>
+      <!-- RIGHT DOCK: Contextual AI Inspector & Speaker Manager -->
+      <section class="dock-zone dock-right" id="dock-right" data-zone="right"></section>
+
+      <!-- VISUAL DOCKING DROP-ZONE GUIDES -->
+      <div class="dock-drop-overlay hidden" id="dock-drop-overlay">
+        <div class="drop-target dt-left" data-drop-zone="left"><span>◧ Dock Left</span></div>
+        <div class="drop-target dt-right" data-drop-zone="right"><span>◨ Dock Right</span></div>
+        <div class="drop-target dt-top" data-drop-zone="top"><span>⬆ Dock Top</span></div>
+        <div class="drop-target dt-bottom" data-drop-zone="bottom"><span>⬇ Dock Bottom</span></div>
+        <div class="drop-target dt-center" data-drop-zone="center"><span>▣ Dock Center</span></div>
+        <div class="drop-target dt-float" data-drop-zone="float"><span>❐ Float Window</span></div>
+      </div>
+
+      <!-- FLOATING PANELS LAYER -->
+      <div class="floating-layer" id="floating-layer"></div>
+
+      <!-- MAXIMIZED PANEL OVERLAY -->
+      <div class="maximized-layer hidden" id="maximized-layer"></div>
+
+      <!-- DEDICATED EXPANDABLE VOICE CHARACTER LIBRARY DRAWER -->
+      <div class="vl-drawer-backdrop hidden" id="vl-drawer-backdrop">
+        <aside class="vl-drawer" id="vl-drawer">
+          <div class="vl-drawer-header">
+            <div class="toolbar-group">
+              <strong style="font-size:15px;">🎭 Voice Character Library</strong>
+              <span class="tag tag-accent">VoxCPM2 + Neural</span>
+            </div>
+            <div class="toolbar-group">
+              <button class="btn btn-sm" id="vl-drawer-dock" title="Dock Voice Library into main workspace">◧ Dock in Workspace</button>
+              <button class="icon-btn" id="vl-drawer-close" title="Close Drawer (Esc)">✕</button>
+            </div>
+          </div>
+          <div class="vl-drawer-body" id="vl-drawer-body"></div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- Popovers, Floating Audio Preview Dock, Context Menu, Clean Modal & Toasts -->
+  <div class="popover-menu hidden" id="ws-popover"></div>
+  <div class="popover-menu hidden" id="panels-popover"></div>
+  <div class="sys-popover hidden" id="sys-popover"></div>
+
+  <div class="audio-dock hidden" id="audio-dock">
+    <div class="audio-dock-title">
+      <span class="tag tag-accent">🔊 Preview</span>
+      <span id="audio-dock-label">Voice Preview</span>
+    </div>
+    <audio id="global-audio-player" controls></audio>
+    <button class="icon-btn" id="btn-close-audio-dock" title="Close preview">✕</button>
+  </div>
+
+  <div class="context-menu hidden" id="context-menu"></div>
+
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal-dialog" id="modal-dialog">
+      <div class="modal-header">
+        <h2 id="modal-title">Dialog</h2>
+        <button class="icon-btn" id="modal-close" title="Close (Esc)">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/static/js/waveform.js"></script>
+  <script src="/static/js/workspace.js"></script>
+  <script src="/static/js/voice_library_ui.js"></script>
+  <script src="/static/js/app.js"></script>
+  <script src="/static/js/views.js"></script>
+</body>
+</html>
