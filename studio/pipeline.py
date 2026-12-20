@@ -51,6 +51,14 @@ from studio.voice_engine import build_speaker_from_character, synthesize_all_seg
 log = get_logger("pipeline")
 
 
+def _build_story_context(project: Project) -> str:
+    """Build clean story/scene topic context from project title, notes, and glossary terms."""
+    parts = [project.name or "", project.notes or ""]
+    if project.glossary:
+        parts.append(" ".join(f"{k}" for k in list(project.glossary.keys())[:20]))
+    return " ".join(p.strip() for p in parts if p and p.strip())[:320]
+
+
 class PipelineManager:
     def __init__(self, max_workers: int = 2):
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="studio_job")
@@ -233,12 +241,14 @@ class PipelineManager:
             tr_mode = project.transcription_mode or project.processing_profile or "balanced"
 
             self._update_job(job_id, stage="transcribing", progress=15.0, message=f"Running Whisper ({project.whisper_model}, {tr_mode})...")
+            story_ctx = _build_story_context(project)
             segments, detected_lang, device_used = transcribe_audio(
                 transcribe_src,
                 source_language=project.source_language,
                 model_id=project.whisper_model,
                 settings=settings,
                 mode=tr_mode,
+                story_context=story_ctx,
                 progress_cb=lambda p, m: self._update_job(
                     job_id,
                     stage="transcribing",
@@ -294,6 +304,7 @@ class PipelineManager:
                     glossary=project.glossary,
                     settings=settings,
                     respect_user_edits=True,
+                    story_context=story_ctx,
                     progress_cb=lambda p, m: self._update_job(
                         job_id,
                         stage="translating",
@@ -339,6 +350,7 @@ class PipelineManager:
 
             settings = load_settings()
             folders = ensure_project_folders(Path(project.project_dir))
+            story_ctx = _build_story_context(project)
 
             if segment_ids:
                 id_set = set(segment_ids)
@@ -354,6 +366,7 @@ class PipelineManager:
                     glossary=project.glossary,
                     settings=settings,
                     respect_user_edits=not force_overwrite_edited,
+                    story_context=story_ctx,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=p, message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -367,6 +380,7 @@ class PipelineManager:
                     glossary=project.glossary,
                     settings=settings,
                     respect_user_edits=not force_overwrite_edited,
+                    story_context=story_ctx,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=p, message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -663,6 +677,7 @@ class PipelineManager:
                 # Feed clean original_16k.wav to Whisper so HDEMUCS artifacts never degrade speech accuracy
                 transcribe_src = str(wav_16k)
                 tr_mode = project.transcription_mode or project.processing_profile or "balanced"
+                story_ctx = _build_story_context(project)
                 self._update_job(job_id, stage="transcribing", progress=14.0, message=f"Transcribing dialogue ({project.whisper_model}, {tr_mode})...")
                 segments, detected_lang, _ = transcribe_audio(
                     transcribe_src,
@@ -670,6 +685,7 @@ class PipelineManager:
                     model_id=project.whisper_model,
                     settings=settings,
                     mode=tr_mode,
+                    story_context=story_ctx,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="transcribing", progress=round(14.0 + p * 0.28, 1), message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -725,6 +741,7 @@ class PipelineManager:
                     glossary=project.glossary,
                     settings=settings,
                     respect_user_edits=True,
+                    story_context=_build_story_context(project),
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=round(60.0 + p * 0.16, 1), message=m),
                     cancel_check=cancel_ev.is_set,
                 )

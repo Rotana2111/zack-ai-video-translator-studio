@@ -34,7 +34,7 @@ log = get_logger("translation")
 # Circuit breaker timestamp: if GTX ever returns 429, pause GTX for 60s instead of wasting time per line
 _GTX_COOLDOWN_UNTIL = 0.0
 _HTTP_CLIENT: httpx.Client | None = None
-_TM_VERSION = "v2"
+_TM_VERSION = "v3"
 
 _CASUAL_STYLES = {"movie_dubbing", "natural", "casual"}
 _TERMINAL_PUNCT = re.compile(r"[.!?។៕。！？…\"'”’)\]]\s*$")
@@ -238,12 +238,28 @@ _ZH_IDIOM_SUBS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"出局"), "输了"),
     (re.compile(r"早安"), "早上好"),
     (re.compile(r"幸运快乐"), "新年快乐"),
-    # Documentary / story narration idioms & ASR homophones
+    # Documentary / story narration idioms & Whisper Chinese ASR homophones
     (re.compile(r"临门变了脸|临门变脸"), "突然变卦反悔了"),
     (re.compile(r"风吹日晒"), "日晒雨淋辛苦劳作"),
     (re.compile(r"核荡|荷荡"), "荷塘"),
     (re.compile(r"贴进去"), "亏本赔进去"),
     (re.compile(r"翻了船"), "出了大岔子"),
+    (re.compile(r"卡咱们脖子|卡我们脖子|卡脖子"), "故意刁难不让我们出货"),
+    (re.compile(r"捏着我们"), "控制着我们"),
+    (re.compile(r"放话"), "放出狠话说"),
+    (re.compile(r"块把钱"), "一两块钱"),
+    (re.compile(r"纹丝不动"), "一点都没动过"),
+    (re.compile(r"压价"), "故意压低价格"),
+    # Common Chinese story ASR homophone repairs (prevents absurd literal MT like "perfume" / "fuel tank"!)
+    (re.compile(r"网香水"), "网箱水"),
+    (re.compile(r"石口网箱"), "十口网箱"),
+    (re.compile(r"洪峰条"), "红封条"),
+    (re.compile(r"这果螺丝炒出油箱|螺丝炒出油箱"), "这锅螺蛳炒出油香"),
+    (re.compile(r"河部头"), "河埠头"),
+    (re.compile(r"按弯"), "暗湾"),
+    (re.compile(r"按闸"), "暗闸"),
+    (re.compile(r"动品货源"), "冻品货源"),
+    (re.compile(r"运费现节"), "运费现结"),
 ]
 
 _KHMER_SURNAMES: dict[str, str] = {
@@ -253,6 +269,9 @@ _KHMER_SURNAMES: dict[str, str] = {
     "wang": "វ៉ាង",
     "zhang": "ចាង",
     "chen": "ចេន",
+    "cheng": "ឆឹង",
+    "du": "ឌូ",
+    "wansan": "វ៉ាន់សាន",
     "lin": "លីន",
     "huang": "ហួង",
     "qiang": "ឈាង",
@@ -327,9 +346,16 @@ def _naturalize_khmer_dialogue(
     t = re.sub(r"\bMr\.?\s+([A-Za-z]+)\b", lambda m: f"លោក{_KHMER_SURNAMES.get(m.group(1).lower(), m.group(1))}", t, flags=re.I)
     t = re.sub(r"\b(?:Mama|Mom)\b", "ម៉ាក់", t, flags=re.IGNORECASE)
     t = re.sub(r"\b(?:Papa|Dad)\b", "ប៉ា", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bSeafood\b", "គ្រឿងសមុទ្រ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bWansan\b", "វ៉ាន់សាន", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bCheng\b", "ឆឹង", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bDu\b", "ឌូ", t)
+    t = re.sub(r"\bWang\b", "វ៉ាង", t, flags=re.IGNORECASE)
     t = re.sub(r"\bQiang\b", "ឈាង", t, flags=re.IGNORECASE)
     t = re.sub(r"\bLi\b", "លី", t)
     t = re.sub(r"\bLiu\b", "លីវ", t)
+    t = re.sub(r"ថៅកែ\s*([A-Za-z]+)", lambda m: f"ថៅកែ{_KHMER_SURNAMES.get(m.group(1).lower(), m.group(1))}", t)
+    t = re.sub(r"លោក\s+([A-Za-z]+)", lambda m: f"លោក {_KHMER_SURNAMES.get(m.group(1).lower(), m.group(1))}", t)
     t = re.sub(r"លោកលីវ\s*ចៅហ្វាយនាយ|លោក\s*លីវ\s*ចៅហ្វាយនាយ|ចៅហ្វាយ\s*លីវ", "ថៅកែលីវ", t)
     t = re.sub(r"លោកលី\s*ចៅហ្វាយនាយ|លោក\s*លី\s*ចៅហ្វាយនាយ|ចៅហ្វាយ\s*លី", "ថៅកែលី", t)
     t = re.sub(r"លោកថៅកែ|ចៅហ្វាយនាយ", "ថៅកែ", t)
@@ -523,9 +549,12 @@ def refine_translated_dialogue(
 
             if tgt_code == "km":
                 orig = seg.original_text or ""
-                # Chinese weight unit 斤 (500g) gets mistranslated as "ផោន" (pound) by MT
-                if "斤" in orig and "ផោន" in t:
-                    t = t.replace("ផោន", "កន្លះគីឡូ")
+                # Chinese weight unit 斤 (500g) gets mistranslated as "ផោន" (pound) or "គីឡូក្រាម" (1kg) by MT
+                if "斤" in orig:
+                    if "ផោន" in t:
+                        t = t.replace("ផោន", "កន្លះគីឡូ")
+                    elif "គីឡូក្រាម" in t and "公斤" not in orig:
+                        t = t.replace("គីឡូក្រាម", "កន្លះគីឡូ")
                 # Clean spoken currency & punctuation for crisp Khmer TTS pronunciation
                 t = re.sub(r"\bRMB\b", "យ័ន", t, flags=re.I)
                 t = re.sub(r"\bUSD\b", "ដុល្លារ", t, flags=re.I)
@@ -620,12 +649,18 @@ def _translate_batch_via_llm(
     glossary: dict[str, str],
     settings: AppSettings,
     prev_context: list[Segment],
+    next_context: list[Segment] | None = None,
+    story_context: str = "",
 ) -> dict[int, str]:
     style_info = TRANSLATION_STYLES.get(style_key, TRANSLATION_STYLES["movie_dubbing"])
     glossary_txt = "\n".join(f"- {k} => {v}" for k, v in glossary.items() if k.strip() and v.strip()) or "None"
     prev_txt = "\n".join(
         f"[{s.speaker_id}] {s.original_text} -> {s.translated_text}" for s in prev_context[-6:] if s.translated_text
     ) or "None (start of conversation)"
+    next_txt = "\n".join(
+        f"[{s.speaker_id}] {s.original_text}" for s in (next_context or [])[:3] if s.original_text
+    ) or "None"
+    story_txt = (story_context or "").strip()[:320] or "Infer from dialogue context."
 
     lines_payload = []
     for s in batch:
@@ -657,18 +692,21 @@ def _translate_batch_via_llm(
         f"into ultra-natural, idiomatic spoken {tgt_lang_label}.\n"
         f"Style: {style_info['label']} — {style_info['guidance']}\n"
         "Core Rules:\n"
-        "1. Understand the WHOLE scene, character relationships, humor, sarcasm, and emotion before translating.\n"
-        "2. Translate MEANING and FEELING, NEVER word-for-word literal idioms (e.g. 'Screw it' -> natural 'forget it', not a metal screw!).\n"
-        "3. If a sentence is split across 2 consecutive segments, translate the full thought naturally across those segments.\n"
-        "4. Match spoken pacing to duration_sec — concise, punchy spoken lines that sound awesome when dubbed aloud.\n"
-        "5. Preserve character names and glossary terms consistently.\n"
-        "6. Output ONLY a valid JSON object mapping each segment id (as string) to its translated text string."
+        "1. Understand the WHOLE story, scene, character relationships, humor, sarcasm, and emotion before translating.\n"
+        "2. Silently repair obvious speech-recognition homophone typos using the story context before translating (e.g. 网香水 -> 网箱水 in a crab-farming story).\n"
+        "3. Translate MEANING and FEELING for the scene, NEVER word-for-word literal idioms.\n"
+        "4. Keep EVERY translated line strictly aligned to its own segment id — never bleed words into the next segment.\n"
+        "5. Match spoken pacing to duration_sec — concise, punchy spoken lines that sound awesome when dubbed aloud.\n"
+        "6. Preserve character names and glossary terms consistently.\n"
+        "7. Output ONLY a valid JSON object mapping each segment id (as string) to its translated text string."
         f"{khmer_extra}"
     )
 
     user_prompt = (
+        f"Story / Video Topic:\n{story_txt}\n\n"
         f"Glossary / Character Names:\n{glossary_txt}\n\n"
         f"Previous dialogue context:\n{prev_txt}\n\n"
+        f"Upcoming scene lookahead (for context only, do NOT include in output JSON):\n{next_txt}\n\n"
         f"Translate these segments into natural spoken {tgt_lang_label} as JSON {{\"<id>\": \"<translation>\"}}:\n"
         f"{json.dumps(lines_payload, ensure_ascii=False)}"
     )
@@ -709,8 +747,9 @@ def _translate_batch_via_llm(
 # ---------------------------------------------------------------------------
 def _group_split_utterances(items: list[tuple[Segment, str, dict[str, str]]]) -> list[list[tuple[Segment, str, dict[str, str]]]]:
     """
-    Group consecutive segments that form ONE split sentence (same speaker, gap <= 0.30s,
-    no terminal punctuation on first part) so MT translates them together with full grammar context!
+    Only group genuinely tiny orphaned fragment lines (<= 10 chars, gap <= 0.22s, no punctuation).
+    Larger clauses stay 1:1 per line inside the multi-line scene batch so Google's encoder sees
+    full multi-line context WITHOUT slicing words/names across segment boundaries!
     """
     groups: list[list[tuple[Segment, str, dict[str, str]]]] = []
     for item in items:
@@ -719,12 +758,14 @@ def _group_split_utterances(items: list[tuple[Segment, str, dict[str, str]]]) ->
             prev_group = groups[-1]
             prev_seg, prev_txt, _ = prev_group[-1]
             gap = seg.start - prev_seg.end
+            prev_is_tiny = len(prev_txt.strip()) <= 10
             if (
                 len(prev_group) < 2
+                and prev_is_tiny
                 and seg.speaker_id == prev_seg.speaker_id
-                and 0.0 <= gap <= 0.30
+                and 0.0 <= gap <= 0.22
                 and not _TERMINAL_PUNCT.search(prev_txt.strip())
-                and len(prev_txt) + len(p_txt) <= 130
+                and len(prev_txt) + len(p_txt) <= 45
                 and "EXPR" not in prev_txt
                 and "EXPR" not in p_txt
             ):
@@ -943,6 +984,7 @@ def translate_segments(
     settings: AppSettings,
     respect_user_edits: bool = True,
     use_tm: bool = True,
+    story_context: str = "",
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[Segment], dict[str, Any]]:
@@ -1007,14 +1049,26 @@ def translate_segments(
 
         batch = to_translate[start_idx : start_idx + batch_size]
         first_id = batch[0].id
+        last_id = batch[-1].id
         prev_ctx = [s for s in segments if s.id < first_id and s.translated_text][-6:]
+        next_ctx = [s for s in segments if s.id > last_id and s.original_text][:3]
 
         mapped: dict[int, str] = {}
         succeeded_ids: set[int] = set()
         if provider_used in ("openai_compatible", "ollama"):
             try:
                 mapped = _translate_batch_via_llm(
-                    batch, speakers_map, src_label, tgt_label, tgt_code, style_key, glossary, settings, prev_ctx
+                    batch,
+                    speakers_map,
+                    src_label,
+                    tgt_label,
+                    tgt_code,
+                    style_key,
+                    glossary,
+                    settings,
+                    prev_ctx,
+                    next_context=next_ctx,
+                    story_context=story_context,
                 )
                 succeeded_ids = set(mapped.keys())
             except Exception as exc:

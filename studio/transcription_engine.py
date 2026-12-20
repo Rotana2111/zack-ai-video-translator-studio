@@ -843,12 +843,26 @@ def _pass2_refine_segments(
 # ---------------------------------------------------------------------------
 # Main Two-Pass Transcription API & Range Re-Transcription
 # ---------------------------------------------------------------------------
+def _clean_story_prompt(story_context: str) -> str:
+    """Extract clean story title / character names / glossary terms for Whisper initial_prompt."""
+    raw = (story_context or "").strip()
+    if not raw:
+        return ""
+    # Strip hashtags, resolution/codec tags, file extensions & noise
+    t = re.sub(r"#\S+", " ", raw)
+    t = re.sub(r"\b(?:1080p|720p|480p|2160p|4k|h264|h265|hevc|mp4|mkv|avi|mov|webm)\b", " ", t, flags=re.I)
+    t = re.sub(r"[_\-\[\]\(\)|]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:140]
+
+
 def transcribe_audio(
     audio_wav_path: str | Path,
     source_language: str,
     model_id: str,
     settings: AppSettings,
     mode: str = "balanced",  # fast | balanced | high_accuracy
+    story_context: str = "",
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[Segment], str, str]:
@@ -886,6 +900,9 @@ def transcribe_audio(
     all_segments: list[Segment] = []
     detected_lang = whisper_lang or "en"
     explicit_lang = whisper_lang is not None
+    story_prompt = _clean_story_prompt(story_context)
+    story_has_cjk = bool(re.search(r"[\u4e00-\u9fff]", story_prompt))
+    story_has_khmer = bool(re.search(r"[\u1780-\u17FF]", story_prompt))
 
     try:
         for c_idx, (c_start, c_end) in enumerate(chunks):
@@ -897,8 +914,20 @@ def transcribe_audio(
             # In auto-detect mode on multi-chunk videos, allow per-chunk language detection
             # so bilingual/code-switched videos aren't locked to the wrong language!
             chunk_lang_arg = whisper_lang if explicit_lang else None
+            # Only inject story vocabulary prompt when its script matches the video language
+            # (prevents biasing English videos with CJK prompt or vice versa!)
+            eff_prompt = ""
+            if story_prompt:
+                if explicit_lang:
+                    if (whisper_lang == "zh" and story_has_cjk) or (whisper_lang == "km" and story_has_khmer) or (whisper_lang not in ("zh", "km") and not story_has_cjk and not story_has_khmer):
+                        eff_prompt = story_prompt
+                elif c_idx > 0:
+                    if (detected_lang == "zh" and story_has_cjk) or (detected_lang == "km" and story_has_khmer) or (detected_lang not in ("zh", "km") and not story_has_cjk and not story_has_khmer):
+                        eff_prompt = story_prompt
+                elif story_has_cjk or story_has_khmer:
+                    eff_prompt = story_prompt
             try:
-                seg_gen, info = _decode_window(model, clip, chunk_lang_arg, eff_mode, use_vad=use_vad, initial_prompt="")
+                seg_gen, info = _decode_window(model, clip, chunk_lang_arg, eff_mode, use_vad=use_vad, initial_prompt=eff_prompt)
                 raw_list = []
                 for raw in seg_gen:
                     if cancel_check and cancel_check():
