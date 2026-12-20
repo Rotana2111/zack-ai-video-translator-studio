@@ -975,6 +975,8 @@ def api_update_speakers(project_id: str, req: UpdateSpeakersReq):
         char_changed = old is not None and old.voice_character_id != spk.voice_character_id
         if gender_changed and not char_changed:
             # Gender changed by user without picking a new character -> auto-match a compatible character!
+            if "(Uncertain)" in (spk.display_name or "") and spk.gender in ("female", "male"):
+                spk.display_name = spk.display_name.replace("(Uncertain)", f"({spk.gender.title()})")
             spk.voice_character_id = None
             spk.assigned_character_name = ""
             spk.fallback_voice_id = ""
@@ -1243,6 +1245,8 @@ def api_apply_character_to_speaker(project_id: str, speaker_id: str, req: ApplyC
     # If speaker was uncertain, confirm gender from chosen character; otherwise preserve detected presentation so mismatch warnings stay visible!
     if spk.gender == "uncertain" and char.get("gender") in ("female", "male"):
         spk.gender = str(char["gender"])
+        if "(Uncertain)" in (spk.display_name or ""):
+            spk.display_name = spk.display_name.replace("(Uncertain)", f"({spk.gender.title()})")
     spk.manual_override = True
     spk.fallback_voice_id = str(char.get("edge_voice_id") or spk.fallback_voice_id)
     spk.pitch_shift_hz = int(char.get("pitch_hz", 0))

@@ -860,7 +860,12 @@ window.StudioViews = (function () {
                           s.gender === "uncertain"
                             ? `<div class="compat-warning">
                                  <strong>❓ Uncertain Voice Presentation</strong><br/>
-                                 ${esc(s.recommendation || "Confirm Female or Male presentation below, or clone original voice with VoxCPM2.")}
+                                 ${esc(s.recommendation || "Confirm Female or Male presentation below, or switch TTS Engine to VoxCPM2 to clone original audio.")}
+                                 <div class="toolbar-group" style="margin-top:8px;gap:6px;">
+                                   <button class="btn btn-xs btn-primary" data-sma="confirm-male">♂ Confirm Male</button>
+                                   <button class="btn btn-xs btn-primary" data-sma="confirm-female">♀ Confirm Female</button>
+                                   <button class="btn btn-xs" data-sma="use-vox-clone" title="Clone original voice directly using VoxCPM2">🧬 Clone Audio</button>
+                                 </div>
                                </div>`
                             : !compat.ok
                             ? `<div class="compat-warning">
@@ -882,7 +887,7 @@ window.StudioViews = (function () {
                         <div class="field">
                           <label>Assigned AI Voice Character</label>
                           <select class="sm-char">
-                            <option value="">🧬 Clone Original Speaker Audio (VoxCPM2)</option>
+                            <option value="">${(s.voice_engine || "edge_tts") === "voxcpm2" ? "🧬 Clone Original Speaker Audio (VoxCPM2)" : "⚠ Select a Voice Character (Required for Standard TTS)"}</option>
                             ${allChars.map((c) => `<option value="${esc(c.id)}" ${s.voice_character_id === c.id ? "selected" : ""}>${c.gender === "female" ? "♀" : "♂"} ${esc(c.name)} (${esc(c.language.toUpperCase())})</option>`).join("")}
                           </select>
                         </div>
@@ -954,6 +959,14 @@ window.StudioViews = (function () {
 
     document.getElementById("sm-open-lib").onclick = () => W().openVoiceLibraryDrawer();
     document.getElementById("sm-gen-all").onclick = async () => {
+      // Pre-validate speaker assignments so users get an instant clear message instead of 1000 blocked errors
+      try {
+        const rep = await A().api(`/api/projects/${p.id}/assignments/validate`);
+        if (!rep.valid && rep.invalid_segments > 0) {
+          A().toast(`Cannot generate voices yet: ${rep.issues[0]?.error || "Confirm Uncertain/Unassigned speaker first."}`, "err");
+          return;
+        }
+      } catch (_) {}
       const job = await A().api(`/api/projects/${p.id}/generate-voices`, { method: "POST", body: { only_missing: false } });
       A().trackJob(job);
     };
@@ -1124,7 +1137,35 @@ window.StudioViews = (function () {
       card.querySelector(".sm-e").onchange = async (e) => {
         spk.voice_engine = e.target.value;
         A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+        renderSpeakerManager(el, state);
       };
+      const confirmGender = async (g) => {
+        spk.gender = g;
+        if ((spk.display_name || "").includes("(Uncertain)")) {
+          spk.display_name = spk.display_name.replace("(Uncertain)", g === "female" ? "(Female)" : "(Male)");
+        }
+        const usedIds = new Set(spks.filter((x) => x.speaker_id !== spkId).map((x) => x.voice_character_id));
+        const match = pickCompatibleCharacter(g, p.target_language, usedIds);
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+        if (match) {
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spkId}/apply-character`, { method: "POST", body: { character_id: match.id } });
+          A().toast(`Confirmed ${g} & assigned "${match.name}"! Ready to generate voices.`, "ok");
+        } else {
+          A().toast(`Confirmed ${g} presentation!`, "ok");
+        }
+        renderSpeakerManager(el, state);
+        W().refreshVisiblePanels(["smart_inspector"]);
+      };
+      card.querySelector("[data-sma='confirm-male']")?.addEventListener("click", () => confirmGender("male"));
+      card.querySelector("[data-sma='confirm-female']")?.addEventListener("click", () => confirmGender("female"));
+      card.querySelector("[data-sma='use-vox-clone']")?.addEventListener("click", async () => {
+        spk.voice_engine = "voxcpm2";
+        spk.voxcpm_mode = "clone";
+        spk.voice_character_id = null;
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
+        A().toast(`Switched ${spk.display_name} to VoxCPM2 original voice cloning!`, "ok");
+        renderSpeakerManager(el, state);
+      });
       card.querySelector(".sm-char").onchange = async (e) => {
         if (!e.target.value) return;
         const chosen = allChars.find((c) => c.id === e.target.value);

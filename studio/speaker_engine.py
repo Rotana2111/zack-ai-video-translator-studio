@@ -196,8 +196,8 @@ def classify_gender_from_acoustics(
 
     # Clear Female register (>= 180 Hz)
     if med_f0 >= 180.0:
-        # Guard against shouting tenor male (high pitch but deep male vocal-tract formants!)
-        if med_f0 < 205.0 and vtl_male_hint and avg_cent < 1350.0:
+        # Guard against shouting tenor male (high pitch with strongly male VTL formant ratio & dark centroid)
+        if med_f0 < 200.0 and (0.0 < avg_vtl <= 0.90) and avg_cent < 1250.0:
             return "uncertain", 0.54, "low", round(med_f0, 1)
         conf = max(0.58, min(0.98, 0.78 + (med_f0 - 180.0) / 130.0 + dur_bonus))
         level = "high" if conf >= 0.78 else "medium"
