@@ -238,6 +238,12 @@ _ZH_IDIOM_SUBS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"出局"), "输了"),
     (re.compile(r"早安"), "早上好"),
     (re.compile(r"幸运快乐"), "新年快乐"),
+    # Documentary / story narration idioms & ASR homophones
+    (re.compile(r"临门变了脸|临门变脸"), "突然变卦反悔了"),
+    (re.compile(r"风吹日晒"), "日晒雨淋辛苦劳作"),
+    (re.compile(r"核荡|荷荡"), "荷塘"),
+    (re.compile(r"贴进去"), "亏本赔进去"),
+    (re.compile(r"翻了船"), "出了大岔子"),
 ]
 
 _KHMER_SURNAMES: dict[str, str] = {
@@ -461,7 +467,107 @@ def _naturalize_translation(
         t = re.sub(r"\bwe are\b", "we're", t, flags=re.I)
         t = re.sub(r"\byou are\b", "you're", t, flags=re.I)
 
+    # Light polish for natural spoken Chinese dubbing
+    if tgt_code in ("zh-CN", "zh-TW"):
+        t = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", t)
+        t = re.sub(r"[，,]{2,}", "，", t)
+        t = re.sub(r"[。\.]{2,}", "。", t)
+
     return t
+
+
+def _norm_for_dup_check(text: str) -> str:
+    s = re.sub(r"[\u200b\u200c\u200d\ufeff\s.,!?;:។៕،、。！？「」\"'()\[\]—–-]+", "", (text or "").lower())
+    return s
+
+
+def refine_translated_dialogue(
+    segments: list[Segment],
+    target_language: str,
+    style_key: str = "movie_dubbing",
+    respect_user_edits: bool = True,
+) -> dict[str, Any]:
+    """
+    Phase 2 Translation Refinement Stage:
+    Reviews all translated segments for spoken naturalness, pronunciation clarity,
+    consistent punctuation/units, stutter cleanup, and suspected duplicate lines.
+    - Never deletes dialogue automatically (characters may legitimately repeat words);
+      instead marks suspected unintended duplicates with `duplicate_suspect=True`.
+    - Never removes meaning just to shorten text.
+    - Respects `user_edited_trans` when `respect_user_edits=True`.
+    """
+    tgt_info = LANGUAGES.get(target_language, LANGUAGES["km"])
+    tgt_code = str(tgt_info["translator"])
+    refined_count = 0
+    dup_suspects: list[int] = []
+
+    ordered = sorted(segments, key=lambda s: (s.start, s.id))
+    prev_seg: Segment | None = None
+
+    for seg in ordered:
+        seg.duplicate_suspect = False
+        raw_t = seg.translated_text or ""
+        if not raw_t.strip():
+            prev_seg = seg
+            continue
+
+        if not (respect_user_edits and seg.user_edited_trans):
+            t = raw_t
+            # Strip invisible zero-width chars, stray translator bracket artifacts
+            t = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", t)
+            t = re.sub(r"^\s*\[\d+\]\s*", "", t)
+            t = re.sub(r"\s+", " ", t).strip()
+
+            # Remove accidental word stutter ("the the ", "ខ្ញុំ ខ្ញុំ")
+            t = re.sub(r"\b(\w{2,})\s+\1\b", r"\1", t, flags=re.IGNORECASE)
+
+            if tgt_code == "km":
+                orig = seg.original_text or ""
+                # Chinese weight unit 斤 (500g) gets mistranslated as "ផោន" (pound) by MT
+                if "斤" in orig and "ផោន" in t:
+                    t = t.replace("ផោន", "កន្លះគីឡូ")
+                # Clean spoken currency & punctuation for crisp Khmer TTS pronunciation
+                t = re.sub(r"\bRMB\b", "យ័ន", t, flags=re.I)
+                t = re.sub(r"\bUSD\b", "ដុល្លារ", t, flags=re.I)
+                t = t.replace("ទោះបីជាយ៉ាងណាក៏ដោយ", "ទោះយ៉ាងណា")
+                t = t.replace("ជាពិសេសគឺ", "ពិសេសគឺ")
+                t = t.replace("នៅក្នុងករណីនេះ", "ក្នុងករណីនេះ")
+                t = re.sub(r"\s*,\s*", ", ", t)
+                t = re.sub(r"([!?]){2,}", r"\1", t)
+                t = re.sub(r"។\s*។+", "។", t)
+                # Remove hanging leading comma/period
+                t = re.sub(r"^[,،.។\s]+", "", t)
+            elif tgt_code == "en":
+                t = re.sub(r"\s+([,.!?;:])", r"\1", t)
+                t = re.sub(r"([,.!?;:])([^\s\"'\d])", r"\1 \2", t)
+                t = re.sub(r"([!?]){2,}", r"\1", t)
+            elif tgt_code in ("zh-CN", "zh-TW"):
+                t = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", t)
+                t = re.sub(r"[，,]{2,}", "，", t)
+                t = re.sub(r"[。\.]{2,}", "。", t)
+
+            t = re.sub(r"\s+", " ", t).strip()
+            if t != raw_t:
+                seg.translated_text = t
+                refined_count += 1
+
+        # Flag suspected unintended duplicate consecutive segments (NEVER auto-delete!)
+        if prev_seg is not None and (prev_seg.translated_text or "").strip():
+            gap = seg.start - prev_seg.end
+            if seg.speaker_id == prev_seg.speaker_id and gap <= 3.5:
+                a = _norm_for_dup_check(prev_seg.translated_text)
+                b = _norm_for_dup_check(seg.translated_text)
+                if len(a) >= 6 and len(b) >= 6 and (a == b or (min(len(a), len(b)) >= 12 and (a in b or b in a))):
+                    seg.duplicate_suspect = True
+                    seg.needs_review = True
+                    dup_suspects.append(seg.id)
+
+        prev_seg = seg
+
+    return {
+        "refined_count": refined_count,
+        "duplicate_suspects": dup_suspects,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -935,9 +1041,25 @@ def translate_segments(
             pct = min(98.0, (done_count / total) * 100.0)
             progress_cb(round(pct, 1), f"Translated {done_count}/{len(to_translate)} segments ({provider_used})")
 
+    # Phase 2 Refinement pass: spoken naturalness, pronunciation clarity & duplicate flagging
+    refine_stats = refine_translated_dialogue(
+        segments,
+        target_language=target_language,
+        style_key=style_key,
+        respect_user_edits=respect_user_edits,
+    )
+
     _TM.save()
     elapsed = round(time.time() - t0, 2)
-    log.info("Translated %d segments (%d TM hits) in %.2fs via %s", done_count, tm_hits, elapsed, provider_used)
+    log.info(
+        "Translated %d segments (%d TM hits, %d refined, %d dup suspects) in %.2fs via %s",
+        done_count,
+        tm_hits,
+        refine_stats["refined_count"],
+        len(refine_stats["duplicate_suspects"]),
+        elapsed,
+        provider_used,
+    )
 
     if progress_cb:
         progress_cb(100.0, f"Translation complete in {elapsed}s ({done_count} new, {tm_hits} TM hits).")
@@ -947,5 +1069,7 @@ def translate_segments(
         "translated": done_count,
         "skipped_edited": skipped_edited,
         "tm_hits": tm_hits,
+        "refined": refine_stats["refined_count"],
+        "duplicate_suspects": refine_stats["duplicate_suspects"],
         "elapsed_sec": elapsed,
     }

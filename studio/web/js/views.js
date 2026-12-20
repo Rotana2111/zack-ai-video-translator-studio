@@ -1061,7 +1061,7 @@ window.StudioViews = (function () {
         e.target.disabled = true;
         try {
           const res = await A().api(`/api/voice-characters/${cid}/preview`, { method: "POST", body: { engine: document.getElementById("sm-single-eng").value, sample_text: "" } });
-          document.getElementById("sm-single-slot").innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
+          document.getElementById("sm-single-slot").innerHTML = `<div class="inline-player-wrap"><audio controls src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
           A().playAudioUrl(res.audio_url, `Single Voice (${res.engine_used})`);
         } catch (err) { A().toast(err.message, "err"); }
         finally { e.target.disabled = false; }
@@ -1150,14 +1150,15 @@ window.StudioViews = (function () {
         A().toast(`Manual gender override kept for ${spk.display_name}.`, "info");
       });
       card.querySelector("[data-sma='orig']")?.addEventListener("click", () => {
-        const u = `/api/projects/${p.id}/speakers/${spkId}/preview-original?_t=${Date.now()}`;
-        slot.innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${u}"></audio></div>`;
+        const u = `/api/projects/${p.id}/speakers/${spkId}/preview-original`;
+        slot.innerHTML = `<div class="inline-player-wrap"><audio controls src="${u}?_t=${Date.now()}"></audio></div>`;
+        A().playAudioUrl(u, `${spk.display_name} (Original Voice)`);
       });
       card.querySelector("[data-sma='prev']").onclick = async (e) => {
         e.target.disabled = true;
         try {
           const res = await A().api(`/api/projects/${p.id}/speakers/${spkId}/preview-target`, { method: "POST", body: { sample_text: "" } });
-          slot.innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
+          slot.innerHTML = `<div class="inline-player-wrap"><audio controls src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
           A().playAudioUrl(res.audio_url, `${spk.display_name} (${res.engine_used})`);
         } catch (err) { A().toast(err.message, "err"); }
         finally { e.target.disabled = false; }
@@ -1491,6 +1492,8 @@ window.StudioViews = (function () {
                       <span class="small mono muted">${A().formatDuration(s.start, true)} → ${A().formatDuration(s.end, true)}</span>
                       <span class="tag">${esc(s.speaker_id)}</span>
                       ${s.user_edited_trans ? `<span class="tag tag-ok">🔒 Edited</span>` : ""}
+                      ${s.duplicate_suspect ? `<span class="tag tag-warn" title="Adjacent identical line — flagged for review (never auto-deleted)">⚠ Dup?</span>` : ""}
+                      ${s.sync_overflow ? `<span class="tag tag-warn" title="Longer than original slot (shifted +${s.sync_drift_ms || 0}ms to avoid overlap)">⚠ Sync</span>` : ""}
                     </div>
                     <div class="script-row-actions">
                       <button class="btn btn-xs" data-tla="play" data-id="${s.id}">▶ Orig</button>
@@ -1593,13 +1596,19 @@ window.StudioViews = (function () {
     const tracksRep = rep.tracks || {};
     const stats = state.lastMixStats;
 
+    const dlgMode = (m.original_dialogue_mode || "removed").toLowerCase();
+
     el.innerHTML = `
-      <!-- Top Mixer Control Bar: Auto/Manual Mix, Master Volume, Peak/Clip Meter & A/B Compare -->
+      <!-- Top Mixer Control Bar: Auto/Manual Mix, Original Dialogue Mode, Master Volume, Peak/Clip Meter & A/B Compare -->
       <div class="toolbar" style="margin-bottom:10px;">
         <div class="toolbar-group">
           <select id="ae-mmode" class="compact-select" title="Smart Auto Mixing vs Manual">
             <option value="auto" ${(m.mixing_mode || "auto") === "auto" ? "selected" : ""}>✨ Smart Auto Mix</option>
             <option value="manual" ${m.mixing_mode === "manual" ? "selected" : ""}>🎛 Manual Mix</option>
+          </select>
+          <select id="ae-dlg-mode" class="compact-select" title="Choose whether original dialogue is cleanly removed or kept softly in the background">
+            <option value="removed" ${dlgMode === "removed" ? "selected" : ""}>🔇 Mode A: Original Voice Removed</option>
+            <option value="background" ${dlgMode === "background" ? "selected" : ""}>🔉 Mode B: Original Voice Background</option>
           </select>
           <span class="small muted">Master:</span>
           <input type="range" id="ae-master" min="0" max="1.8" step="0.05" value="${m.master_volume ?? 1.0}" style="width:90px;" />
@@ -1614,6 +1623,7 @@ window.StudioViews = (function () {
         </div>
         <div class="toolbar-group">
           <span class="tag ${rep.method === "hdemucs_neural" ? "tag-ok" : "tag-warn"}" title="Current 3-Stem Separation Engine">${rep.method === "hdemucs_neural" ? "🧠 HDemucs Neural" : rep.method ? `⚡ ${esc(rep.method)}` : "Stems Not Separated"}</span>
+          <button class="btn btn-sm" id="ae-qc" title="Run pre-export Audio Quality Control report">🩺 Audio QC</button>
           <button class="btn btn-sm" id="ae-quick-sep" title="Separate Original Dialogue, Background Music & SFX cleanly using HDemucs Neural GPU">🎛 Separate Stems</button>
           <button class="btn btn-sm" id="ae-ab-orig" title="Play untouched Original video audio">▶ A: Original</button>
           <button class="btn btn-sm btn-primary" id="ae-prev" title="Preview 20s Dubbed Mix from current video playhead">🎧 B: Dubbed Mix</button>
@@ -1653,7 +1663,7 @@ window.StudioViews = (function () {
             <div class="toolbar-group" style="gap:4px;">
               <button class="btn btn-xs ${m.dub_voice_muted ? "btn-danger" : ""}" data-mute="dub_voice" title="Mute">M</button>
               <button class="btn btn-xs ${m.solo_track === "dub_voice" ? "btn-warn" : ""}" data-solo="dub_voice" title="Solo">S</button>
-              <span class="tag tag-accent">VoxCPM2</span>
+              <span class="tag tag-accent">${p.default_tts_engine === "voxcpm2" ? "VoxCPM2" : "Standard TTS"}</span>
             </div>
           </div>
           <div class="input-row" style="margin-bottom:8px;">
@@ -1768,10 +1778,11 @@ window.StudioViews = (function () {
     const readMix = () => ({
       ...p.audio_mix,
       mixing_mode: document.getElementById("ae-mmode").value,
+      original_dialogue_mode: document.getElementById("ae-dlg-mode").value,
       master_volume: parseFloat(document.getElementById("ae-master").value) || 1.0,
       original_audio_enabled: document.getElementById("ae-orig").checked,
       original_audio_volume: parseFloat(document.getElementById("ae-orig-v").value) || 0.0,
-      original_vocals_enabled: document.getElementById("ae-voc").checked,
+      original_vocals_enabled: document.getElementById("ae-dlg-mode").value === "background" ? true : document.getElementById("ae-voc").checked,
       original_vocals_volume: parseFloat(document.getElementById("ae-voc-v").value),
       original_voice_denoise: document.getElementById("ae-voc-dn").checked,
       bgm_enabled: document.getElementById("ae-bgm").checked,
@@ -1815,6 +1826,20 @@ window.StudioViews = (function () {
       const node = document.getElementById(id);
       if (node) node.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
     });
+    document.getElementById("ae-dlg-mode").onchange = async (e) => {
+      const next = readMix();
+      next.original_dialogue_mode = e.target.value;
+      if (e.target.value === "removed") {
+        next.original_vocals_enabled = false;
+        next.original_audio_enabled = false;
+      } else {
+        next.original_vocals_enabled = true;
+        next.original_vocals_volume = Math.min(Math.max(next.original_vocals_volume || 0.15, 0.10), 0.22);
+      }
+      await A().saveProjectConfig({ audio_mix: next });
+      renderAudioEditor(el, state);
+    };
+    document.getElementById("ae-qc").onclick = () => openAudioQcModal();
 
     el.querySelectorAll("[data-mute]").forEach((b) => {
       b.onclick = async () => {
@@ -1952,7 +1977,17 @@ window.StudioViews = (function () {
         <div class="studio-card" style="margin-bottom:0;">
           <div class="section-heading">
             <span>A. Audio Tracks</span>
-            <button class="btn btn-xs btn-primary" id="ex-pmix">🎧 Preview 15s Mix</button>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs" id="ex-qc">🩺 Audio QC</button>
+              <button class="btn btn-xs btn-primary" id="ex-pmix">🎧 Preview 15s</button>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:8px;">
+            <label>Original Dialogue Mode</label>
+            <select id="ex-dlg-mode">
+              <option value="removed" ${(m.original_dialogue_mode || "removed") === "removed" ? "selected" : ""}>Mode A: Original Voice Removed (Clean Dub)</option>
+              <option value="background" ${m.original_dialogue_mode === "background" ? "selected" : ""}>Mode B: Original Voice Soft Background</option>
+            </select>
           </div>
           <label class="toggle-line"><span>Original Voice</span><input type="checkbox" id="ex-ov" ${m.original_vocals_enabled ? "checked" : ""} /></label>
           <label class="toggle-line"><span>Translated AI Voice</span><input type="checkbox" id="ex-dub" ${m.dub_voice_enabled ? "checked" : ""} /></label>
@@ -2010,17 +2045,22 @@ window.StudioViews = (function () {
       </div>
     `;
 
-    const collectMix = () => ({
-      ...p.audio_mix,
-      original_vocals_enabled: document.getElementById("ex-ov").checked,
-      sfx_enabled: document.getElementById("ex-sfx").checked,
-      bgm_enabled: document.getElementById("ex-bgm").checked,
-      dub_voice_enabled: document.getElementById("ex-dub").checked,
-    });
-    ["ex-ov", "ex-dub", "ex-bgm", "ex-sfx"].forEach((id) => {
+    const collectMix = () => {
+      const dm = document.getElementById("ex-dlg-mode").value;
+      return {
+        ...p.audio_mix,
+        original_dialogue_mode: dm,
+        original_vocals_enabled: dm === "background" ? true : document.getElementById("ex-ov").checked,
+        sfx_enabled: document.getElementById("ex-sfx").checked,
+        bgm_enabled: document.getElementById("ex-bgm").checked,
+        dub_voice_enabled: document.getElementById("ex-dub").checked,
+      };
+    };
+    ["ex-dlg-mode", "ex-ov", "ex-dub", "ex-bgm", "ex-sfx"].forEach((id) => {
       const cb = document.getElementById(id);
       if (cb) cb.onchange = () => A().saveProjectConfig({ audio_mix: collectMix() });
     });
+    document.getElementById("ex-qc").onclick = () => openAudioQcModal();
 
     document.getElementById("ex-pdir").onclick = async () => { const d = await A().api("/api/dialogs/pick-folder"); if (d.path) document.getElementById("ex-dir").value = d.path; };
     document.getElementById("ex-open").onclick = () => A().api(`/api/projects/${p.id}/open-folder?subfolder=exports`, { method: "POST" });
@@ -2480,6 +2520,86 @@ window.StudioViews = (function () {
     });
   }
 
+  async function openAudioQcModal() {
+    const p = A().state.project;
+    if (!p) { A().toast("Open a project first.", "warn"); return; }
+    A().openModal("🩺 Pre-Export Audio Quality Control (QC) Report", async (body) => {
+      body.innerHTML = `<div class="muted" style="padding:16px;">Analyzing peaks, clipping, loudness, overlaps, sync drift, duplicates &amp; stem isolation...</div>`;
+      try {
+        const rep = await A().api(`/api/projects/${p.id}/audio/qc-report`);
+        const s = rep.summary || {};
+        const gradeCls = rep.grade === "PASS" ? "tag-ok" : rep.grade === "WARN" ? "tag-warn" : "tag-err";
+        body.innerHTML = `
+          <div class="studio-card" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <div>
+              <div style="font-size:15px;font-weight:700;">Overall Audio QC: <span class="tag ${gradeCls}">${esc(rep.grade)} (${rep.score}/100)</span></div>
+              <div class="small muted" style="margin-top:4px;">
+                Mode: <strong>${s.original_dialogue_mode === "background" ? "Mode B (Original Voice Background)" : "Mode A (Original Voice Removed)"}</strong> ·
+                Separation: <strong>${esc(s.separation_method || "pending")}</strong>
+              </div>
+            </div>
+            <button class="btn btn-sm" id="qc-refresh">🔄 Re-Check</button>
+          </div>
+
+          <div class="grid-4" style="gap:8px;margin-bottom:12px;">
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Voiced Clips</div><strong>${s.voiced_segments || 0} / ${s.total_segments || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Peak / Est. LUFS</div><strong>${s.peak_db ?? "--"} dB / ${s.est_lufs ?? "--"} LUFS</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Sync Overflows</div><strong style="color:${(s.sync_overflows || 0) > 0 ? "var(--warn)" : "var(--ok)"}">${s.sync_overflows || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Dup Files / Text</div><strong>${s.duplicate_files || 0} / ${s.duplicate_text_suspects || 0}</strong></div>
+          </div>
+
+          <div class="section-heading"><span>Diagnostic Findings (${(rep.issues || []).length})</span></div>
+          ${
+            (rep.issues || []).length === 0
+              ? `<div class="studio-card" style="border-color:var(--ok);color:var(--ok);">✅ No audio quality, overlap, clipping, or routing issues detected! Ready for professional export.</div>`
+              : (rep.issues || []).map((it) => `
+                  <div class="studio-card" style="margin-bottom:8px;border-left:3px solid ${it.severity === "error" ? "var(--err)" : it.severity === "warning" ? "var(--warn)" : "var(--accent)"};">
+                    <div style="display:flex;justify-content:space-between;align-items:center;">
+                      <strong>${esc(it.title)}</strong>
+                      <span class="tag ${it.severity === "error" ? "tag-err" : it.severity === "warning" ? "tag-warn" : "tag-accent"}">${esc(it.severity.toUpperCase())}</span>
+                    </div>
+                    <div class="small" style="margin-top:4px;">${esc(it.detail)}</div>
+                    ${it.recommendation ? `<div class="small muted" style="margin-top:4px;">💡 ${esc(it.recommendation)}</div>` : ""}
+                  </div>`).join("")
+          }
+
+          ${
+            (rep.flagged_segments || []).length
+              ? `<div class="section-heading" style="margin-top:12px;"><span>Flagged Segments (${rep.flagged_segments.length}) — Preview &amp; Verify</span></div>
+                 <div style="max-height:240px;overflow:auto;">
+                   <table class="seg-table">
+                     <thead><tr><th>#</th><th>Time</th><th>Dialogue</th><th>QC Notes</th><th>Preview</th></tr></thead>
+                     <tbody>
+                       ${rep.flagged_segments.map((f) => `
+                         <tr>
+                           <td><strong>#${f.segment_id}</strong></td>
+                           <td class="mono small">${A().formatDuration(f.start, true)}</td>
+                           <td class="small">${esc(f.text)}</td>
+                           <td class="small">${f.reasons.map((r) => `<span class="tag tag-warn">${esc(r)}</span>`).join(" ")}</td>
+                           <td style="white-space:nowrap;">
+                             <button class="btn btn-xs" data-qc-orig="${f.segment_id}">▶ Orig</button>
+                             ${f.has_audio ? `<button class="btn btn-xs btn-primary" data-qc-dub="${f.segment_id}">🔊 Dub</button>` : ""}
+                           </td>
+                         </tr>`).join("")}
+                     </tbody>
+                   </table>
+                 </div>`
+              : ""
+          }
+        `;
+        document.getElementById("qc-refresh")?.addEventListener("click", () => openAudioQcModal());
+        body.querySelectorAll("[data-qc-orig]").forEach((b) => {
+          b.onclick = () => A().playAudioUrl(`/api/projects/${p.id}/segments/${b.dataset.qcOrig}/orig-audio`, `QC Original #${b.dataset.qcOrig}`);
+        });
+        body.querySelectorAll("[data-qc-dub]").forEach((b) => {
+          b.onclick = () => A().playAudioUrl(`/api/projects/${p.id}/segments/${b.dataset.qcDub}/voice-audio`, `QC Dubbed #${b.dataset.qcDub}`);
+        });
+      } catch (err) {
+        body.innerHTML = `<div class="compat-warning">Failed to load Audio QC Report: ${esc(err.message)}</div>`;
+      }
+    });
+  }
+
   return {
     registerAllPanels,
     runCurrentStepAction,
@@ -2488,6 +2608,7 @@ window.StudioViews = (function () {
     openSettingsModal,
     openReviewSummaryModal,
     openClearWorkspaceDialog,
+    openAudioQcModal,
     splitSegment,
     mergeSegments,
     addSegmentAfter,

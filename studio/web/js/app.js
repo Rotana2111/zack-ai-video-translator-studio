@@ -108,11 +108,25 @@ window.StudioApp = (function () {
     }, 3600);
   }
 
+  function stopAllAudioPlayers(exceptEl = null) {
+    // Prevent double-voice playback: never play two preview/video audio streams at once!
+    const vid = document.getElementById("studio-video");
+    if (vid && vid !== exceptEl && !vid.paused) {
+      try { vid.pause(); } catch (_) {}
+    }
+    document.querySelectorAll("audio").forEach((aud) => {
+      if (aud !== exceptEl && !aud.paused) {
+        try { aud.pause(); } catch (_) {}
+      }
+    });
+  }
+
   function playAudioUrl(url, label = "Voice Preview") {
     const dock = document.getElementById("audio-dock");
     const player = document.getElementById("global-audio-player");
     const lbl = document.getElementById("audio-dock-label");
     if (!player) return;
+    stopAllAudioPlayers(player);
     if (dock) dock.classList.remove("hidden");
     if (lbl) lbl.textContent = label;
     const sep = url.includes("?") ? "&" : "?";
@@ -811,6 +825,14 @@ window.StudioApp = (function () {
       }
     });
 
+    // Global single-source playback mutex: never play video + preview audio or two previews at once!
+    document.addEventListener("play", (e) => {
+      const target = e.target;
+      if (target && (target.tagName === "AUDIO" || target.tagName === "VIDEO")) {
+        stopAllAudioPlayers(target);
+      }
+    }, true);
+
     setupKeyboardShortcuts();
     pollSystemMetrics();
     setInterval(pollSystemMetrics, 3000);
@@ -826,6 +848,7 @@ window.StudioApp = (function () {
     toast,
     formatDuration,
     formatBytes,
+    stopAllAudioPlayers,
     playAudioUrl,
     applyTheme,
     setSelectionContext,

@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
+from studio.audio_qc import build_audio_qc_report
 from studio.config import WHISPER_MODELS
 from studio.logging_utils import get_logger
 from studio.media_engine import (
@@ -535,6 +536,14 @@ class PipelineManager:
                 sample_rate=int(settings.audio_sample_rate or 24000),
                 target_duration_sec=project.video.duration,
             )
+            qc_report = build_audio_qc_report(
+                project,
+                stems=stems,
+                mixed_wav_path=mixed_wav,
+                mix_stats=sync_stats,
+                expected_sample_rate=int(settings.audio_sample_rate or 24000),
+            )
+            save_project(project)
 
             # 4. Render final video/audio
             self._update_job(job_id, stage="rendering", progress=58.0, message=f"Encoding {fmt.upper()} ({project.render.profile})...")
@@ -585,6 +594,7 @@ class PipelineManager:
                 "export": rec.model_dump(),
                 "subtitle_exports": sub_exports,
                 "sync_stats": sync_stats,
+                "qc_report": qc_report,
                 "elapsed_sec": elapsed,
             }
 

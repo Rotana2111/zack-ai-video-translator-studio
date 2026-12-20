@@ -65,6 +65,10 @@ class Segment(BaseModel):
     validation_status: str = ""  # ok | unassigned | incompatible_gender | missing_speaker | missing_reference | engine_unavailable | model_missing
     generation_time_ms: Optional[int] = None
     selection_reason: str = ""
+    applied_tts_rate_pct: int = 0
+    sync_overflow: bool = False
+    sync_drift_ms: int = 0
+    duplicate_suspect: bool = False
     error_message: Optional[str] = None
 
 
@@ -135,6 +139,7 @@ class AudioMixSettings(BaseModel):
     fade_in_sec: float = 0.0
     fade_out_sec: float = 0.0
     mixing_mode: str = "auto"  # auto | manual
+    original_dialogue_mode: str = "removed"  # removed (A: Original Voice Removed) | background (B: Original Voice Background)
     master_volume: float = 1.0
     original_vocals_muted: bool = False
     dub_voice_muted: bool = False
@@ -147,7 +152,7 @@ class AudioMixSettings(BaseModel):
     bgm_loop_enabled: bool = False
     separation_model: str = "auto"  # auto | hdemucs_neural | spectral_hpss
     sync_mode: str = "auto"  # auto | manual | none
-    max_speed_factor: float = 1.22
+    max_speed_factor: float = 1.18
     min_speed_factor: float = 0.90
     global_offset_ms: int = 0
     preserve_silence: bool = True

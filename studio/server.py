@@ -30,6 +30,7 @@ from studio.assignment_manager import (
     sync_speaker_character_fields,
     validate_project_assignments,
 )
+from studio.audio_qc import build_audio_qc_report
 from studio.config import (
     BUNDLE_DIR,
     FALLBACK_VOICE_POOLS,
@@ -1582,6 +1583,29 @@ def api_preview_audio_mix(project_id: str, req: PreviewMixReq):
     )
     save_project(proj)
     return {"audio_url": f"/api/media/stream?path={preview_wav}", "stats": stats}
+
+
+@app.get("/api/projects/{project_id}/audio/qc-report")
+def api_audio_qc_report(project_id: str):
+    """Run Phase 7 Pre-Export Audio Quality Control analysis and return full report."""
+    proj = _require_project(project_id)
+    folders = ensure_project_folders(Path(proj.project_dir))
+    settings = load_settings()
+    stems = {
+        "original": str(folders["audio"] / "original_24k.wav"),
+        "vocals": str(folders["audio"] / "vocals.wav"),
+        "bgm": str(folders["audio"] / "bgm.wav"),
+        "sfx": str(folders["audio"] / "sfx.wav"),
+    }
+    mixed_candidate = folders["audio"] / "mixed_master.wav"
+    if not mixed_candidate.exists():
+        mixed_candidate = folders["preview"] / "synced_mix_preview.wav"
+    return build_audio_qc_report(
+        proj,
+        stems=stems,
+        mixed_wav_path=mixed_candidate if mixed_candidate.exists() else None,
+        expected_sample_rate=int(settings.audio_sample_rate or 24000),
+    )
 
 
 # ---------------------------------------------------------------------------

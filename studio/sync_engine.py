@@ -35,8 +35,8 @@ def _rubberband_available() -> bool:
     return _USE_RUBBERBAND
 
 
-def trim_clip_edges(y: np.ndarray, sr: int, threshold_db: float = -36.0, pad_ms: int = 45) -> np.ndarray:
-    """Trim dead air from generated speech while keeping natural breath onset/release."""
+def trim_clip_edges(y: np.ndarray, sr: int, threshold_db: float = -44.0, pad_ms: int = 75) -> np.ndarray:
+    """Trim dead air from generated speech while preserving soft word endings & breath release."""
     if len(y) == 0:
         return y
     peak = float(np.max(np.abs(y)))
@@ -63,9 +63,11 @@ def polish_vocal_clip(y: np.ndarray, sr: int, normalize_loudness: bool = True, t
         return y
     out = y.astype(np.float32)
 
-    # Gentle 75Hz high-pass to remove sub-bass rumble
+    # Gentle 80Hz high-pass to remove sub-bass rumble & clean voice articulation
+    # Pre-fade edges 6ms before IIR filtering to eliminate step-response Gibbs ringing
     try:
-        sos = butter(2, 75.0 / (sr * 0.5), btype="highpass", output="sos")
+        out = _apply_short_edge_fades(out, sr, fade_ms=6)
+        sos = butter(2, 80.0 / (sr * 0.5), btype="highpass", output="sos")
         out = sosfiltfilt(sos, out).astype(np.float32)
     except Exception:
         pass
@@ -90,22 +92,28 @@ def polish_vocal_clip(y: np.ndarray, sr: int, normalize_loudness: bool = True, t
 def time_stretch_audio(y: np.ndarray, sr: int, speed_factor: float) -> np.ndarray:
     """
     Stretch or compress speech duration naturally with formant preservation so voices
-    never sound chipmunked, metallic, or robotic.
+    never sound chipmunked, metallic, or robotic — with pre-fade & overshoot guard so
+    librubberband never injects full-scale transient spikes/clicks at clip edges.
     """
     if abs(speed_factor - 1.0) <= 0.025 or len(y) < int(sr * 0.15):
         return y
 
     speed = max(0.80, min(1.38, float(speed_factor)))
+    in_peak = float(np.max(np.abs(y))) if len(y) else 0.5
+    # Pre-fade edges gently & add 15ms zero-padding so rubberband sees smooth onset/release
+    y_in = _apply_short_edge_fades(y.astype(np.float32), sr, fade_ms=10)
+    pad_n = int(sr * 0.015)
+    y_in = np.pad(y_in, (pad_n, pad_n))
 
     with tempfile.TemporaryDirectory(prefix="sync_stretch_") as tmpd:
         in_wav = Path(tmpd) / "in.wav"
         out_wav = Path(tmpd) / "out.wav"
-        sf.write(str(in_wav), y.astype(np.float32), sr)
+        sf.write(str(in_wav), y_in, sr)
 
         if _rubberband_available():
             af = (
                 f"rubberband=tempo={speed:.4f}:pitch=1.0:"
-                "formant=preserved:transients=crisp:pitchq=quality:smoothing=on"
+                "formant=preserved:transients=smooth:pitchq=quality:smoothing=on"
             )
         else:
             af = f"atempo={speed:.4f}"
@@ -118,6 +126,19 @@ def time_stretch_audio(y: np.ndarray, sr: int, speed_factor: float) -> np.ndarra
             y_out, _ = sf.read(str(out_wav), dtype="float32")
             if y_out.ndim > 1:
                 y_out = y_out.mean(axis=1)
+            # Trim padded edges proportionally
+            trim_n = max(0, int(round(pad_n / speed)))
+            if len(y_out) > trim_n * 3:
+                y_out = y_out[trim_n:-trim_n]
+            # Softly clamp any rubberband phase-reconstruction transient spike above original peak * 1.15
+            ceil_pk = min(0.92, max(0.30, in_peak * 1.15))
+            over = np.abs(y_out) > ceil_pk
+            if np.any(over):
+                y_out = np.where(
+                    over,
+                    np.sign(y_out) * (ceil_pk + 0.04 * np.tanh((np.abs(y_out) - ceil_pk) * 6.0)),
+                    y_out,
+                )
             return y_out.astype(np.float32)
         except Exception as exc:
             log.warning("Time-stretch fallback (returning unstretched clip): %s", exc)
@@ -259,20 +280,44 @@ def build_synchronized_mix(
 
     dub_track = np.zeros(total_samples, dtype=np.float32)
     global_off = mix_settings.global_offset_ms / 1000.0
-    max_spd = max(1.05, min(1.38, float(mix_settings.max_speed_factor)))
-    min_spd = max(0.80, min(0.98, float(mix_settings.min_speed_factor)))
+    max_spd = max(1.05, min(1.30, float(mix_settings.max_speed_factor)))
+    min_spd = max(0.84, min(0.98, float(mix_settings.min_speed_factor)))
 
     sorted_segs = sorted(segments, key=lambda s: (s.start, s.id))
     placed_count = 0
     stretched_count = 0
     overlap_warnings = 0
+    duplicate_files_skipped = 0
+    overflow_segment_ids: list[int] = []
+    max_drift_ms = 0
     last_dub_end_sample = 0
+    prev_speaker_id = ""
+    prev_orig_end = 0.0
 
-    # Step A: Compute each segment's natural window (skip out-of-window segments in preview mode!)
+    # Step A: Validate & deduplicate segment IDs / file references BEFORE placing on dub track
+    seen_seg_ids: set[int] = set()
+    seen_file_paths: set[str] = set()
     prep_jobs: list[tuple[int, Segment, float, float, float, float]] = []
     for i, seg in enumerate(sorted_segs):
+        seg.sync_overflow = False
+        seg.sync_drift_ms = 0
+        if seg.id in seen_seg_ids:
+            duplicate_files_skipped += 1
+            log.warning("Duplicate segment ID #%d skipped during mix", seg.id)
+            continue
+        seen_seg_ids.add(seg.id)
         if not seg.voice_audio_path or not os.path.exists(seg.voice_audio_path):
             continue
+        try:
+            norm_path = str(Path(seg.voice_audio_path).resolve())
+        except Exception:
+            norm_path = str(seg.voice_audio_path)
+        if norm_path in seen_file_paths:
+            duplicate_files_skipped += 1
+            log.warning("Duplicate audio file reference skipped for segment #%d (%s)", seg.id, norm_path)
+            continue
+        seen_file_paths.add(norm_path)
+
         seg_start = max(0.0, seg.start + global_off + (seg.timing_offset_ms / 1000.0))
         seg_end = max(seg_start + 0.25, seg.end + global_off + (seg.timing_offset_ms / 1000.0))
         if is_windowed and (seg_end < win_start - 0.5 or seg_start > win_end + 0.5):
@@ -285,17 +330,17 @@ def build_synchronized_mix(
         if i + 1 < len(sorted_segs):
             nxt = sorted_segs[i + 1]
             nxt_start = max(0.0, nxt.start + global_off + (nxt.timing_offset_ms / 1000.0))
-            available_window = max(orig_slot, nxt_start - seg_start - 0.08)
+            available_window = max(orig_slot, nxt_start - seg_start - 0.07)
         else:
             available_window = orig_slot + 1.5
 
         prep_jobs.append((i, seg, seg_start, orig_slot, available_window, lead_slack))
 
-    def _prepare_clip(job: tuple[int, Segment, float, float, float, float]) -> tuple[int, float, np.ndarray, bool]:
+    def _prepare_clip(job: tuple[int, Segment, float, float, float, float]) -> tuple[int, Segment, float, float, np.ndarray, bool]:
         idx_i, seg, seg_start, orig_slot, available_window, lead_slack = job
         y_clip = _read_mono_resampled(seg.voice_audio_path, sample_rate)
         if len(y_clip) == 0:
-            return idx_i, seg_start, y_clip, False
+            return idx_i, seg, seg_start, orig_slot, y_clip, False
 
         if mix_settings.preserve_silence:
             y_clip = trim_clip_edges(y_clip, sample_rate)
@@ -311,20 +356,22 @@ def build_synchronized_mix(
             effective_start = max(0.0, seg_start - shift)
             effective_window = available_window + shift
 
+        # Prevent compounded speed distortion: account for native TTS rate already baked into WAV!
+        already_rate = 1.0 + (float(getattr(seg, "applied_tts_rate_pct", 0) or 0) / 100.0)
+        safe_remaining_max = max(1.0, min(max_spd, 1.24 / max(0.85, already_rate)))
+
         speed = 1.0
         if seg.speed_override is not None and abs(seg.speed_override - 1.0) > 0.01:
-            speed = float(seg.speed_override)
+            speed = max(0.80, min(1.30, float(seg.speed_override)))
         elif mix_settings.sync_mode == "auto":
             if clip_dur > effective_window and effective_window > 0.25:
-                # Only speed up as much as strictly needed, gently clamped to max_spd (1.22x default)
-                speed = min(max_spd, clip_dur / effective_window)
+                # Only speed up within natural compounded cap (never chipmunk/distort!)
+                speed = min(safe_remaining_max, clip_dur / effective_window)
             elif clip_dur > orig_slot * 1.25 and effective_window > orig_slot * 1.35:
-                # Slight gentle pacing (max 1.12x) if clip overflows well into a long quiet scene
                 target = orig_slot + (effective_window - orig_slot) * 0.55
                 if clip_dur > target:
-                    speed = min(min(1.12, max_spd), clip_dur / max(0.35, target))
+                    speed = min(min(1.10, safe_remaining_max), clip_dur / max(0.35, target))
             elif clip_dur < orig_slot * 0.45 and orig_slot > 2.4:
-                # Gently relax very brief lines so they don't feel clipped
                 speed = max(min_spd, clip_dur / (orig_slot * 0.60))
 
         was_stretched = False
@@ -333,16 +380,19 @@ def build_synchronized_mix(
             was_stretched = True
 
         y_clip = _apply_short_edge_fades(y_clip, sample_rate, fade_ms=14)
-        return idx_i, effective_start, y_clip, was_stretched
+        return idx_i, seg, effective_start, orig_slot, y_clip, was_stretched
 
-    prepared_clips: list[tuple[int, float, np.ndarray, bool]] = []
+    prepared_clips: list[tuple[int, Segment, float, float, np.ndarray, bool]] = []
     if prep_jobs:
         with ThreadPoolExecutor(max_workers=min(6, len(prep_jobs))) as pool:
             prepared_clips = list(pool.map(_prepare_clip, prep_jobs))
         prepared_clips.sort(key=lambda x: x[0])
 
-    # Step B: Place clips chronologically on the master dub track (shifted by -win_start when windowed)
-    for _, seg_start, y_clip, was_stretched in prepared_clips:
+    # Step B: STRICT NON-OVERLAPPING CHRONOLOGICAL PLACEMENT (Zero accidental double-voice!)
+    # Two voices are ONLY permitted to overlap when original dialogue genuinely overlapped
+    # between TWO DIFFERENT speakers (seg.overlap_detected and speaker_id != prev_speaker_id).
+    gap_samples = int(0.06 * sample_rate)  # 60ms clean breath pause between sequential lines
+    for _, seg, seg_start, orig_slot, y_clip, was_stretched in prepared_clips:
         if len(y_clip) == 0:
             continue
         if was_stretched:
@@ -358,19 +408,56 @@ def build_synchronized_mix(
             rel_start = 0.0
 
         start_sample = int(rel_start * sample_rate)
+        is_true_multi_overlap = bool(
+            seg.overlap_detected
+            and prev_speaker_id
+            and seg.speaker_id != prev_speaker_id
+            and (seg_start < prev_orig_end - 0.10)
+        )
+
         if start_sample < last_dub_end_sample:
-            gap_samples = int(0.05 * sample_rate)
-            shifted = last_dub_end_sample + gap_samples
-            if shifted - start_sample < int(0.55 * sample_rate):
-                start_sample = shifted
+            if is_true_multi_overlap:
+                # Genuine multi-speaker crosstalk: permit overlap with gentle headroom attenuation
+                y_clip = y_clip * 0.88
             else:
-                overlap_warnings += 1
+                # NEVER stack sequential or same-speaker lines on top of each other!
+                start_sample = last_dub_end_sample + gap_samples
+                placed_sec = (start_sample / float(sample_rate)) + win_start
+                drift_ms = int(round((placed_sec - seg_start) * 1000.0))
+                seg.sync_drift_ms = drift_ms
+                if drift_ms > max_drift_ms:
+                    max_drift_ms = drift_ms
+                if drift_ms > 450:
+                    seg.sync_overflow = True
+                    overlap_warnings += 1
+                    overflow_segment_ids.append(seg.id)
+
+        # Also flag if clip itself is significantly longer than its original slot (> 1.45x)
+        final_clip_dur = len(y_clip) / float(sample_rate)
+        if final_clip_dur > max(orig_slot * 1.45, orig_slot + 1.2) and not seg.sync_overflow:
+            seg.sync_overflow = True
+            if seg.id not in overflow_segment_ids:
+                overflow_segment_ids.append(seg.id)
+
+        # Never silently truncate speech mid-sentence: if full render needs extra tail, extend buffer gently up to +4s
+        needed_end = start_sample + len(y_clip)
+        if not is_windowed and needed_end > total_samples and (needed_end - total_samples) <= int(4.0 * sample_rate):
+            pad_n = needed_end - total_samples
+            dub_track = np.pad(dub_track, (0, pad_n))
+            orig_arr = np.pad(orig_arr, (0, pad_n))
+            vocals_arr = np.pad(vocals_arr, (0, pad_n))
+            bgm_arr = np.pad(bgm_arr, (0, pad_n))
+            sfx_arr = np.pad(sfx_arr, (0, pad_n))
+            total_samples = needed_end
 
         end_sample = min(total_samples, start_sample + len(y_clip))
         if start_sample < total_samples and end_sample > start_sample:
             dub_track[start_sample:end_sample] += y_clip[: end_sample - start_sample]
             last_dub_end_sample = max(last_dub_end_sample, end_sample)
             placed_count += 1
+
+        prev_speaker_id = seg.speaker_id
+        prev_orig_end = max(prev_orig_end, seg.end + global_off)
 
     # Optional Original Dialogue gentle noise reduction
     if mix_settings.original_voice_denoise and len(vocals_arr) >= 2048:
@@ -404,8 +491,12 @@ def build_synchronized_mix(
         if fn > 1:
             bgm_arr[-fn:] *= np.linspace(1.0, 0.0, fn, dtype=np.float32)
 
-    # Smart Auto Mixing vs Manual Mixing + Mute / Solo Controls
+    # Smart Auto Mixing vs Manual Mixing + Original Dialogue Modes + Mutually-Exclusive Routing
     solo = (mix_settings.solo_track or "").strip()
+    dialogue_mode = (getattr(mix_settings, "original_dialogue_mode", "removed") or "removed").strip().lower()
+    if dialogue_mode not in ("removed", "background"):
+        dialogue_mode = "removed"
+    routing_notes: list[str] = []
 
     def _track_active(name: str, enabled: bool, muted: bool, vol: float) -> bool:
         if solo:
@@ -417,6 +508,33 @@ def build_synchronized_mix(
     use_bgm = _track_active("bgm", mix_settings.bgm_enabled, mix_settings.bgm_muted, mix_settings.bgm_volume)
     use_sfx = _track_active("sfx", mix_settings.sfx_enabled, mix_settings.sfx_muted, mix_settings.sfx_volume)
     use_dub = _track_active("dub_voice", mix_settings.dub_voice_enabled, mix_settings.dub_voice_muted, mix_settings.dub_voice_volume)
+
+    # Guard 1: Never double-mix raw full original audio alongside separated stems!
+    if not solo and use_orig and (use_voc or use_bgm or use_sfx):
+        use_orig = False
+        routing_notes.append("Suppressed raw full-mix track to prevent double-mixing with separated stems.")
+
+    # Guard 2: Enforce Original Dialogue Modes when translated voice track is active
+    voc_gain = float(mix_settings.original_vocals_volume)
+    if not solo and use_dub and placed_count > 0:
+        if dialogue_mode == "removed":
+            # Mode A: Original Voice Removed — never bleed original dialogue underneath translated speech
+            if use_voc or use_orig:
+                routing_notes.append("Original Dialogue Mode = Removed: muted original dialogue track during dubbing.")
+            use_voc = False
+            use_orig = False
+        else:
+            # Mode B: Original Voice Background — keep subtle low-level original dialogue underneath dub
+            use_orig = False
+            if mix_settings.original_vocals_muted:
+                use_voc = False
+            else:
+                use_voc = True
+                if (mix_settings.mixing_mode or "auto") == "auto":
+                    # Never mix full-volume original + translated dialogue together!
+                    voc_gain = min(max(0.08, voc_gain), 0.22)
+                else:
+                    voc_gain = min(max(0.0, voc_gain), 0.45)
 
     # Smooth background ducking while translated voice speaks (always active in Auto Smart Mixing!)
     auto_mix = (mix_settings.mixing_mode or "auto") == "auto"
@@ -432,14 +550,14 @@ def build_synchronized_mix(
         dub_rms = float(np.sqrt(np.mean(dub_track[np.abs(dub_track) > 0.01] ** 2))) if np.any(np.abs(dub_track) > 0.01) else 0.14
         if use_bgm:
             bgm_rms = float(np.sqrt(np.mean(bgm_arr**2) + 1e-12))
-            if bgm_rms * bgm_gain > dub_rms * 0.78:
-                bgm_gain = min(bgm_gain, (dub_rms * 0.78) / max(bgm_rms, 1e-5))
+            if bgm_rms * bgm_gain > dub_rms * 0.72:
+                bgm_gain = min(bgm_gain, (dub_rms * 0.72) / max(bgm_rms, 1e-5))
         if use_sfx:
             sfx_rms = float(np.sqrt(np.mean(sfx_arr**2) + 1e-12))
-            if sfx_rms * sfx_gain > dub_rms * 0.90:
-                sfx_gain = min(sfx_gain, (dub_rms * 0.90) / max(sfx_rms, 1e-5))
+            if sfx_rms * sfx_gain > dub_rms * 0.85:
+                sfx_gain = min(sfx_gain, (dub_rms * 0.85) / max(sfx_rms, 1e-5))
 
-    t_voc = (vocals_arr * float(mix_settings.original_vocals_volume) * duck_env) if use_voc else np.zeros(total_samples, dtype=np.float32)
+    t_voc = (vocals_arr * voc_gain * duck_env) if use_voc else np.zeros(total_samples, dtype=np.float32)
     t_bgm = (bgm_arr * bgm_gain * duck_env) if use_bgm else np.zeros(total_samples, dtype=np.float32)
     sfx_env = 1.0 - (1.0 - duck_env) * 0.35
     t_sfx = (sfx_arr * sfx_gain * sfx_env) if use_sfx else np.zeros(total_samples, dtype=np.float32)
@@ -482,6 +600,12 @@ def build_synchronized_mix(
         "placed_segments": placed_count,
         "stretched_segments": stretched_count,
         "overlap_warnings": overlap_warnings,
+        "overflow_count": len(overflow_segment_ids),
+        "overflow_segments": overflow_segment_ids[:50],
+        "duplicate_files_skipped": duplicate_files_skipped,
+        "max_drift_ms": max_drift_ms,
+        "original_dialogue_mode": dialogue_mode,
+        "track_routing_notes": routing_notes,
         "duration_sec": round(len(mixed) / float(sample_rate), 2),
         "peak_db": _pk_db(mixed),
         "raw_peak_db": round(float(20.0 * np.log10(max(raw_peak, 1e-6))), 1),

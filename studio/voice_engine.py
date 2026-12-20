@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 import os
 import re
 import threading
@@ -332,35 +333,119 @@ _DEFAULT_STYLE_PROMPTS = {
     "natural clear male voice, expressive conversational tone",
 }
 
+# Language-specific natural TTS pacing & pronunciation caps
+# Prevents slurred/rushed neural voices (especially Khmer & Chinese above +12%)
+_LANGUAGE_TTS_PROFILES: dict[str, dict[str, float | int]] = {
+    "km": {"min_rate": -4, "max_rate": 12, "chars_per_sec": 13.5},
+    "en": {"min_rate": -6, "max_rate": 14, "chars_per_sec": 14.8},
+    "zh": {"min_rate": -5, "max_rate": 12, "chars_per_sec": 4.6},
+    "zh-cn": {"min_rate": -5, "max_rate": 12, "chars_per_sec": 4.6},
+    "zh-tw": {"min_rate": -5, "max_rate": 12, "chars_per_sec": 4.6},
+    "th": {"min_rate": -4, "max_rate": 12, "chars_per_sec": 13.5},
+    "vi": {"min_rate": -5, "max_rate": 13, "chars_per_sec": 14.0},
+    "ja": {"min_rate": -5, "max_rate": 12, "chars_per_sec": 5.5},
+    "ko": {"min_rate": -5, "max_rate": 12, "chars_per_sec": 6.0},
+}
 
-def _compute_adaptive_edge_rate(text: str, seg: Segment | None, base_rate: int = 0) -> int:
+
+def _prepare_tts_text(text: str, lang: str = "km") -> str:
     """
-    Gently adapt native neural speaking rate (+0% to +16% or -6%) so translated dialogue
-    fits the script duration organically before any post time-stretching is needed.
+    Language-aware pronunciation cleanup right before TTS synthesis.
+    Ensures smooth pauses, clean consonants/vowels, and no markup/invisible-char glitches.
     """
+    t = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", text or "")
+    t = re.sub(r"[<>\"&|]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return ""
+
+    base = (lang or "km").lower().split("-")[0]
+    if base == "km":
+        # Clean punctuation spacing so Khmer neural TTS takes natural micro-pauses
+        t = t.replace("...", ", ")
+        t = re.sub(r"\s*[/;]\s*", ", ", t)
+        t = re.sub(r"\s*,\s*", ", ", t)
+        t = re.sub(r"([!?])\s*។", r"\1", t)
+        t = re.sub(r"។\s*។+", "។", t)
+    elif base == "en":
+        t = re.sub(r"\s*—\s*|\s*--\s*", ", ", t)
+        t = re.sub(r"\.{3,}", "...", t)
+    elif base == "zh":
+        t = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _build_segment_wav_path(
+    voices_dir: Path,
+    seg: Segment,
+    resolution: AssignmentResolution,
+    text: str,
+    rate_pct: int,
+) -> Path:
+    """
+    Generate a unique content-keyed WAV filename per segment so splitting, deleting,
+    reordering, or regenerating can NEVER collide with or reuse stale audio from prior runs.
+    """
+    spk_safe = re.sub(r"[^A-Za-z0-9_-]", "", resolution.speaker_id or "SPK")[:18] or "SPK"
+    sig_raw = "|".join(
+        [
+            str(seg.id),
+            resolution.speaker_id,
+            resolution.selected_engine,
+            resolution.character_id or "",
+            resolution.edge_voice_id or "",
+            resolution.voice_reference_path or "",
+            str(rate_pct),
+            str(resolution.pitch_shift_hz),
+            text.strip(),
+        ]
+    )
+    h8 = hashlib.sha1(sig_raw.encode("utf-8", errors="ignore")).hexdigest()[:8]
+    return voices_dir / f"seg_{seg.id:04d}_{spk_safe}_{h8}.wav"
+
+
+def _compute_adaptive_edge_rate(
+    text: str,
+    seg: Segment | None,
+    base_rate: int = 0,
+    target_language: str = "km",
+) -> int:
+    """
+    Gently adapt native neural speaking rate within language-specific natural limits
+    (e.g. Khmer [-4%, +12%], English [-6%, +14%], Chinese [-5%, +12%]) so speech stays
+    clear and expressive without ever sounding rushed or slurred.
+    """
+    prof = _LANGUAGE_TTS_PROFILES.get((target_language or "km").lower()) or _LANGUAGE_TTS_PROFILES.get(
+        (target_language or "km").lower().split("-")[0],
+        {"min_rate": -5, "max_rate": 13, "chars_per_sec": 14.0},
+    )
+    min_r = int(prof["min_rate"])
+    max_r = int(prof["max_rate"])
+
     if seg is None or seg.end <= seg.start:
-        return int(base_rate)
-    slot = max(0.4, seg.end - seg.start)
-    # Estimate natural spoken duration based on script density (CJK/Khmer/Latin)
+        return max(min_r, min(max_r, int(base_rate)))
+    slot = max(0.5, seg.end - seg.start)
     clean = re.sub(r"\s+", " ", (text or "").strip())
     if not clean:
-        return int(base_rate)
+        return max(min_r, min(max_r, int(base_rate)))
+
     cjk_count = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", clean))
     khmer_count = len(re.findall(r"[\u1780-\u17FF]", clean))
     if cjk_count > len(clean) * 0.4:
-        est_sec = max(0.45, len(clean) / 4.8)
+        est_sec = max(0.45, len(clean) / 4.6)
     elif khmer_count > len(clean) * 0.4:
-        est_sec = max(0.55, len(clean) / 14.5)
+        est_sec = max(0.55, len(clean) / 13.5)
     else:
-        est_sec = max(0.5, len(clean) / 15.0)
+        est_sec = max(0.5, len(clean) / float(prof["chars_per_sec"]))
 
     ratio = est_sec / slot
     delta = 0
-    if ratio > 1.18:
-        delta = min(16, int(round((ratio - 1.05) * 28)))
-    elif ratio < 0.65 and slot > 2.2:
-        delta = -5
-    return max(-15, min(22, int(base_rate) + delta))
+    if ratio > 1.15:
+        # Gentle ramp capped at language natural limit (never +22% slurring!)
+        delta = min(max_r, int(round((ratio - 1.08) * 18)))
+    elif ratio < 0.62 and slot > 2.4:
+        delta = max(min_r, -4)
+    return max(min_r, min(max_r, int(base_rate) + delta))
 
 
 def _synthesize_with_voxcpm2(
@@ -400,7 +485,8 @@ def _synthesize_with_voxcpm2(
         eff_gender = speaker.gender
 
     has_ref = bool(ref_wav and os.path.exists(ref_wav))
-    chunks = split_long_speech_text(text, max_chars=180)
+    cleaned_text = _prepare_tts_text(text, "en")
+    chunks = split_long_speech_text(cleaned_text, max_chars=180)
     if not chunks:
         set_engine_runtime_state("voxcpm2", "ready")
         raise ValueError("Empty text for VoxCPM2 synthesis")
@@ -491,7 +577,12 @@ def _synthesize_with_voxcpm2(
         full_audio = _crossfade_concat(generated_arrays, sample_rate, fade_ms=30)
         peak = float(np.max(np.abs(full_audio))) if len(full_audio) else 0.0
         if peak > 0.01:
-            full_audio = (full_audio / peak) * 0.92
+            full_audio = (full_audio / peak) * 0.88
+        # Gentle 6ms edge fade to eliminate start/end clicks
+        f_edge = min(int(sample_rate * 0.006), len(full_audio) // 6)
+        if f_edge > 4:
+            full_audio[:f_edge] *= np.linspace(0.0, 1.0, f_edge, dtype=np.float32)
+            full_audio[-f_edge:] *= np.linspace(1.0, 0.0, f_edge, dtype=np.float32)
 
         target_sr = int(settings.audio_sample_rate or 24000)
         if sample_rate != target_sr and len(full_audio) > 0:
@@ -589,12 +680,15 @@ def _synthesize_with_edge_tts(
             pitch_hz = int(speaker.pitch_shift_hz or 0)
             base_rate = int(speaker.rate_percent or 0)
 
-        voice_id = _resolve_script_safe_edge_voice(text, str(base_voice_id), eff_gender)
-        adaptive_rate = _compute_adaptive_edge_rate(text, seg, base_rate)
+        clean_text = _prepare_tts_text(text, target_language)
+        if not clean_text:
+            raise ValueError("Empty text after TTS pronunciation cleanup")
+        voice_id = _resolve_script_safe_edge_voice(clean_text, str(base_voice_id), eff_gender)
+        adaptive_rate = _compute_adaptive_edge_rate(clean_text, seg, base_rate, target_language)
 
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         tmp_mp3 = out_wav.with_suffix(".edge.mp3")
-        ok = _run_async(_edge_tts_save(text, voice_id, adaptive_rate, pitch_hz, tmp_mp3))
+        ok = _run_async(_edge_tts_save(clean_text, voice_id, adaptive_rate, pitch_hz, tmp_mp3))
         if not ok:
             raise RuntimeError(f"Standard TTS (Edge-TTS) failed synthesizing with voice {voice_id}")
 
@@ -604,6 +698,8 @@ def _synthesize_with_edge_tts(
             "Standard TTS wav decode failed",
         )
         tmp_mp3.unlink(missing_ok=True)
+        if seg is not None:
+            seg.applied_tts_rate_pct = int(adaptive_rate)
         set_engine_runtime_state("edge_tts", "ready")
         return out_wav, f"edge_tts ({voice_id})"
     except Exception as exc:
@@ -664,10 +760,18 @@ def synthesize_segment_voice(
             )
         raise RuntimeError(resolution.error_message)
 
-    out_wav = voices_dir / f"seg_{seg.id:04d}.wav"
+    old_wav_path = seg.voice_audio_path
+    clean_preview = _prepare_tts_text(text, target_language)
+    est_rate = (
+        0
+        if resolution.selected_engine == "voxcpm2"
+        else _compute_adaptive_edge_rate(clean_preview, seg, resolution.rate_percent, target_language)
+    )
+    out_wav = _build_segment_wav_path(voices_dir, seg, resolution, clean_preview, est_rate)
     try:
         if resolution.selected_engine == "voxcpm2":
             _, engine_used = _synthesize_with_voxcpm2(text, speaker, out_wav, settings, template, resolution=resolution)
+            seg.applied_tts_rate_pct = 0
         else:
             _, engine_used = _synthesize_with_edge_tts(text, speaker, target_language, out_wav, settings, template, seg=seg, resolution=resolution)
     except Exception as exc:
@@ -702,6 +806,15 @@ def synthesize_segment_voice(
     seg.status = "voiced"
     seg.error_message = None
 
+    # Clean up stale previous WAV for this segment if filename changed
+    if old_wav_path and old_wav_path != str(out_wav):
+        try:
+            old_p = Path(old_wav_path)
+            if old_p.exists() and old_p.parent.resolve() == voices_dir.resolve():
+                old_p.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     if project is not None:
         record_generation_log(
             project.project_dir,
@@ -734,30 +847,30 @@ def synthesize_speaker_preview(
 
 
 async def _edge_tts_batch_parallel(
-    tasks: list[tuple[Segment, AssignmentResolution, Path]],
+    tasks: list[tuple[Segment, AssignmentResolution, Path, int, str]],
     target_sr: int,
     max_concurrent: int = 8,
     on_one_done: Callable[[int], None] | None = None,
-) -> dict[int, tuple[Path, float, str, int] | Exception]:
+) -> dict[int, tuple[Path, float, str, int, int] | Exception]:
     """
     Synthesize up to 8 PRIMARY Standard TTS (Edge-TTS) segments concurrently.
     Each task receives its own immutable speaker-specific AssignmentResolution so
     concurrent workers can NEVER overwrite another speaker's voice settings!
     """
     sem = asyncio.Semaphore(max_concurrent)
-    results: dict[int, tuple[Path, float, str, int] | Exception] = {}
+    results: dict[int, tuple[Path, float, str, int, int] | Exception] = {}
     set_engine_runtime_state("edge_tts", "processing")
 
-    async def _run_one(seg: Segment, res: AssignmentResolution, out_wav: Path):
+    async def _run_one(seg: Segment, res: AssignmentResolution, out_wav: Path, adaptive_rate: int, clean_text: str):
         async with sem:
             t0 = time.time()
             try:
-                text = (seg.translated_text or seg.original_text or "").strip()
-                voice_id = _resolve_script_safe_edge_voice(text, res.edge_voice_id, res.speaker_gender)
-                adaptive_rate = _compute_adaptive_edge_rate(text, seg, res.rate_percent)
+                if not clean_text:
+                    raise ValueError(f"Segment {seg.id} has empty text after cleanup")
+                voice_id = _resolve_script_safe_edge_voice(clean_text, res.edge_voice_id, res.speaker_gender)
                 out_wav.parent.mkdir(parents=True, exist_ok=True)
                 tmp_mp3 = out_wav.with_suffix(".edge.mp3")
-                ok = await _edge_tts_save(text, voice_id, adaptive_rate, res.pitch_shift_hz, tmp_mp3)
+                ok = await _edge_tts_save(clean_text, voice_id, adaptive_rate, res.pitch_shift_hz, tmp_mp3)
                 if not ok:
                     raise RuntimeError(f"Standard TTS failed synthesizing with voice {voice_id}")
                 await asyncio.to_thread(
@@ -768,14 +881,14 @@ async def _edge_tts_batch_parallel(
                 tmp_mp3.unlink(missing_ok=True)
                 dur = round(float(sf.info(str(out_wav)).duration), 3)
                 ms = int((time.time() - t0) * 1000)
-                results[seg.id] = (out_wav, dur, f"edge_tts ({voice_id}) [primary]", ms)
+                results[seg.id] = (out_wav, dur, f"edge_tts ({voice_id}) [primary]", ms, adaptive_rate)
             except Exception as exc:
                 results[seg.id] = exc
             finally:
                 if on_one_done:
                     on_one_done(seg.id)
 
-    await asyncio.gather(*(_run_one(seg, res, wav) for seg, res, wav in tasks))
+    await asyncio.gather(*(_run_one(seg, res, wav, rt, txt) for seg, res, wav, rt, txt in tasks))
     set_engine_runtime_state("edge_tts", "ready")
     return results
 
@@ -900,10 +1013,16 @@ def synthesize_all_segments(
     err_count = 0
     blocked_count = 0
 
-    pending_edge: list[tuple[Segment, AssignmentResolution, Path]] = []
+    pending_edge: list[tuple[Segment, AssignmentResolution, Path, int, str]] = []
     pending_vox: list[tuple[Segment, SpeakerProfile, VoiceTemplate | None, AssignmentResolution]] = []
+    seen_seg_ids: set[int] = set()
 
     for seg in segments:
+        # Guard against accidentally duplicating the same segment ID in a single generation batch
+        if seg.id in seen_seg_ids:
+            log.warning("Skipping duplicate segment ID #%d during voice synthesis", seg.id)
+            continue
+        seen_seg_ids.add(seg.id)
         if only_missing and seg.voice_audio_path and os.path.exists(seg.voice_audio_path) and seg.status == "voiced":
             continue
         res = resolve_and_validate_segment(
@@ -935,7 +1054,11 @@ def synthesize_all_segments(
             tpl = templates_map.get(spk.voice_template_id) if spk.voice_template_id else None
             pending_vox.append((seg, spk, tpl, res))
         else:
-            pending_edge.append((seg, res, voices_dir / f"seg_{seg.id:04d}.wav"))
+            raw_txt = (seg.translated_text or seg.original_text or "").strip()
+            clean_txt = _prepare_tts_text(raw_txt, target_language)
+            adaptive_rate = _compute_adaptive_edge_rate(clean_txt, seg, res.rate_percent, target_language)
+            out_wav = _build_segment_wav_path(voices_dir, seg, res, clean_txt, adaptive_rate)
+            pending_edge.append((seg, res, out_wav, adaptive_rate, clean_txt))
 
     total = max(1, len(pending_edge) + len(pending_vox))
     done = 0
@@ -953,7 +1076,7 @@ def synthesize_all_segments(
                 progress_cb(round((done / total) * 100.0, 1), f"Standard TTS (Primary): {done}/{total} clips ready")
 
         edge_res = _run_async(_edge_tts_batch_parallel(pending_edge, target_sr, 8, _on_edge_done))
-        for seg, res, _ in pending_edge:
+        for seg, res, _, _, _ in pending_edge:
             outcome = edge_res.get(seg.id)
             if isinstance(outcome, Exception) or outcome is None:
                 err_msg = f"edge_tts failed: {outcome}"
@@ -970,7 +1093,7 @@ def synthesize_all_segments(
                     error_message=err_msg,
                 )
             else:
-                wav_path, dur, engine_tag, elapsed_ms = outcome
+                wav_path, dur, engine_tag, elapsed_ms, applied_rate = outcome
                 seg.voice_audio_path = str(wav_path)
                 seg.voice_duration = dur
                 seg.voice_engine_used = engine_tag
@@ -978,6 +1101,7 @@ def synthesize_all_segments(
                 seg.voice_assignment = f"edge_tts:{res.character_id or res.speaker_id}"
                 seg.validation_status = "ok"
                 seg.generation_time_ms = elapsed_ms
+                seg.applied_tts_rate_pct = int(applied_rate)
                 seg.selection_reason = res.selection_reason
                 seg.status = "voiced"
                 seg.error_message = None
@@ -1017,6 +1141,20 @@ def synthesize_all_segments(
                 err_count += 1
                 log.error("Segment #%d VoxCPM2 synthesis error: %s", seg.id, exc)
             done += 1
+
+    # Prune stale/orphaned segment WAVs when regenerating full project so no old clips linger
+    if not only_missing and voices_dir.exists():
+        active_paths = {
+            str(Path(s.voice_audio_path).resolve())
+            for s in segments
+            if s.voice_audio_path and os.path.exists(s.voice_audio_path)
+        }
+        for stale in voices_dir.glob("seg_*.wav"):
+            try:
+                if str(stale.resolve()) not in active_paths:
+                    stale.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     if progress_cb:
         progress_cb(

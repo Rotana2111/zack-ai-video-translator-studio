@@ -489,13 +489,13 @@ def _extract_raw_to_segment(
         if wp < 0.42 and len(unclear) < 8:
             unclear.append(wt)
 
-    # Tighten start/end using word timestamps so silence drift (e.g. 17s for 2 chars!) is eliminated
+    # Tighten start/end using word timestamps cleanly (zero artificial -0.04/+0.06 overlap drift!)
     if words_out:
         w_first = words_out[0]["start"]
         w_last = words_out[-1]["end"]
         if w_last > w_first:
-            start = round(max(0.0, w_first - 0.04), 2)
-            end = round(max(start + 0.18, w_last + 0.06), 2)
+            start = round(max(0.0, w_first), 2)
+            end = round(max(start + 0.16, w_last + 0.02), 2)
 
     # Guard against runaway silence duration on tiny 1-2 word segments
     dur = end - start
@@ -595,16 +595,16 @@ def _consolidate_broken_fragments(
     noise_floor_db: float,
 ) -> list[Segment]:
     """
-    Merge obviously broken mid-sentence fragments (e.g. 'But I don't know how to say' +
-    'Give me them dumps in Mandarin' with 0.00s gap) so sentences translate naturally!
-    Carefully avoids merging across speaker turns (checks gap & short clause continuity).
+    Reconstruct complete natural sentences from chopped rapid-speech micro-fragments
+    (e.g. 1.3s Chinese narration pieces with 0.00s gap and no punctuation), and clamp
+    adjacent timestamps so segments never artificially overlap by 0.10s!
     """
     if len(segments) < 2:
         return segments
 
     _CONTINUATION_TAIL = re.compile(
         r"(?:\b(?:to|the|a|an|of|in|on|at|for|with|and|but|or|that|say|know|when|if|because|so)|"
-        r"的时候|如果|因为|但是|所以|就是|而且|然后|或者|还要|不知道)$",
+        r"的时候|如果|因为|但是|所以|就是|而且|然后|或者|还要|不知道|把这|要把|结果|居然|竟然|反而)$",
         re.IGNORECASE,
     )
 
@@ -617,30 +617,38 @@ def _consolidate_broken_fragments(
         comb_dur = seg.end - prev.start
         comb_len = len(prev_txt) + len(cur_txt)
 
-        # Never merge across a language/script switch (e.g. English speaker -> Mandarin speaker)
         prev_cjk = bool(re.search(r"[\u4e00-\u9fff]", prev_txt))
         cur_cjk = bool(re.search(r"[\u4e00-\u9fff]", cur_txt))
         same_script = (prev_cjk == cur_cjk)
+        prev_dur = max(0.0, prev.end - prev.start)
+        cur_dur = max(0.0, seg.end - seg.start)
 
         prev_has_end = bool(_TERMINAL_PUNCT.search(prev_txt))
+        # Merge chopped continuous-narration micro-fragments (<2.2s each, tiny gap <=0.22s, no terminal punct)
+        is_chopped_narration = (
+            same_script
+            and prev_cjk
+            and gap <= 0.22
+            and not prev_has_end
+            and prev_dur <= 2.3
+            and cur_dur <= 2.5
+            and comb_dur <= 5.8
+            and comb_len <= 42
+        )
         is_obvious_continuation = (
             same_script
-            and gap <= 0.14
+            and gap <= 0.16
             and not prev_has_end
             and comb_dur <= 6.2
-            and comb_len <= 110
+            and comb_len <= 115
             and (
                 bool(_CONTINUATION_TAIL.search(prev_txt))
                 or (cur_txt and cur_txt[0].islower())
-                or (
-                    len(prev_txt) <= 18
-                    and len(cur_txt) <= 22
-                    and prev_txt.endswith((",", "，"))
-                )
+                or (len(prev_txt) <= 18 and len(cur_txt) <= 22 and prev_txt.endswith((",", "，")))
             )
         )
 
-        if is_obvious_continuation:
+        if is_obvious_continuation or is_chopped_narration:
             joiner = " " if (prev_txt[-1].isascii() and cur_txt[0].isascii()) else "，"
             if prev_txt.endswith((",", "，")):
                 joiner = " " if cur_txt[0].isascii() else ""
@@ -653,6 +661,13 @@ def _consolidate_broken_fragments(
             prev.audio_quality = _local_audio_quality(y_16k, sr, prev.start, prev.end, noise_floor_db)
             _assign_confidence_indicators(prev)
         else:
+            # Strictly prevent artificial 0.02-0.12s timestamp overlap on sequential single-stream turns
+            if prev.end > seg.start and (prev.end - seg.start) <= 0.15:
+                mid_t = round((prev.end + seg.start) * 0.5, 2)
+                prev.end = max(prev.start + 0.15, mid_t)
+                seg.start = max(prev.end, seg.start)
+                if seg.end <= seg.start + 0.12:
+                    seg.end = round(seg.start + 0.16, 2)
             merged.append(seg)
 
     for i, s in enumerate(merged, start=1):
