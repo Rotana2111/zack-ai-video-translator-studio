@@ -955,9 +955,110 @@ window.StudioViews = (function () {
                     .join("")}`
             }`
       }
+
+      <!-- Collapsible Scene-Aware Character Detection & Scene Timeline -->
+      <details class="studio-card" style="padding:10px 12px;margin-top:10px;" ${(p.scenes || []).length ? "open" : ""}>
+        <summary style="cursor:pointer;font-weight:700;font-size:13px;">
+          🎬 Scene-Aware Characters &amp; Scene Timeline (${(p.characters || []).length} char · ${(p.scenes || []).length} scenes)
+        </summary>
+        <div style="margin-top:10px;">
+          <div class="toolbar" style="margin-bottom:8px;">
+            <span class="small muted">Returning speakers keep the same Character ID across scenes. Lock a character to prevent automatic overrides.</span>
+            <div class="toolbar-group" style="gap:5px;">
+              <button class="btn btn-xs btn-primary" id="sc-analyze">🎬 Analyze Scenes</button>
+              <button class="btn btn-xs" id="sc-merge-ch" ${(p.characters || []).length < 2 ? "disabled" : ""}>🔗 Merge Characters</button>
+            </div>
+          </div>
+
+          ${
+            (p.characters || []).length
+              ? `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">
+                  ${(p.characters || []).map((ch) => `
+                    <div class="studio-card" style="margin:0;padding:8px 10px;border-left:3px solid ${esc(ch.color || "#6366f1")};">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                        <div>
+                          <strong>${esc(ch.display_name)}</strong>
+                          <span class="tag">${esc(ch.character_id)}</span>
+                          <span class="tag">${ch.gender === "female" ? "♀ Female" : ch.gender === "male" ? "♂ Male" : "❓ Uncertain"}</span>
+                          ${ch.locked ? `<span class="tag tag-ok">🔒 Locked</span>` : ""}
+                        </div>
+                        <button class="btn btn-xs ${ch.locked ? "btn-primary" : ""}" data-ch-lock="${esc(ch.character_id)}" title="Lock or unlock character identity">${ch.locked ? "🔒 Unlock" : "🔓 Lock"}</button>
+                      </div>
+                      <div class="small muted" style="margin-top:4px;">
+                        Speaker: <strong>${esc((ch.speaker_ids || []).join(", "))}</strong> ·
+                        Voice: <strong>${esc(ch.voice_profile_name || (ch.voice_engine === "voxcpm2" ? "VoxCPM2 Clone" : "Unassigned"))}</strong> ·
+                        Scenes: <strong>${(ch.scene_ids || []).length ? esc(ch.scene_ids.join(", ")) : "None"}</strong> (${(ch.segment_ids || []).length} lines)
+                      </div>
+                    </div>`).join("")}
+                </div>`
+              : `<div class="small muted" style="margin-bottom:8px;">Click <strong>🎬 Analyze Scenes</strong> to map visual scenes and recurring characters.</div>`
+          }
+
+          ${
+            (p.scenes || []).length
+              ? `<div style="max-height:200px;overflow:auto;">
+                  <table class="seg-table">
+                    <thead><tr><th>Scene</th><th>Time</th><th>Shots</th><th>Mapping</th></tr></thead>
+                    <tbody>
+                      ${(p.scenes || []).map((sc) => `
+                        <tr data-sc-seek="${sc.start}" style="cursor:pointer;" title="Click to seek video to ${A().formatDuration(sc.start, true)}">
+                          <td><strong>${esc(sc.scene_id)}</strong></td>
+                          <td class="mono small">${A().formatDuration(sc.start)}–${A().formatDuration(sc.end)}</td>
+                          <td class="small">${sc.shot_count}</td>
+                          <td class="small">${esc(sc.summary)}</td>
+                        </tr>`).join("")}
+                    </tbody>
+                  </table>
+                </div>`
+              : ""
+          }
+        </div>
+      </details>
     `;
 
     document.getElementById("sm-open-lib").onclick = () => W().openVoiceLibraryDrawer();
+    document.getElementById("sc-analyze")?.addEventListener("click", async () => {
+      const job = await A().api(`/api/projects/${p.id}/scenes/analyze`, { method: "POST" });
+      A().trackJob(job);
+    });
+    document.getElementById("sc-merge-ch")?.addEventListener("click", () => {
+      const chs = p.characters || [];
+      if (chs.length < 2) return;
+      A().openModal("Merge Duplicate Characters", (mb) => {
+        mb.innerHTML = `
+          <p class="muted">Merge two duplicate character identities into one persistent character across all scenes.</p>
+          <div class="grid-2">
+            <div class="field"><label>Duplicate Character (removed)</label><select id="mch-src">${chs.map((c) => `<option value="${esc(c.character_id)}">${esc(c.display_name)} (${c.character_id})</option>`).join("")}</select></div>
+            <div class="field"><label>Keep Character</label><select id="mch-tgt">${chs.map((c, i) => `<option value="${esc(c.character_id)}" ${i === 1 ? "selected" : ""}>${esc(c.display_name)} (${c.character_id})</option>`).join("")}</select></div>
+          </div>
+          <div class="toolbar" style="justify-content:flex-end;margin:12px 0 0;">
+            <button class="btn" onclick="StudioApp.closeModal()">Cancel</button>
+            <button class="btn btn-primary" id="mch-go">🔗 Merge</button>
+          </div>`;
+        document.getElementById("mch-go").onclick = async () => {
+          const src = document.getElementById("mch-src").value;
+          const tgt = document.getElementById("mch-tgt").value;
+          if (src === tgt) { A().toast("Choose two different characters.", "warn"); return; }
+          A().state.project = await A().api(`/api/projects/${p.id}/characters/merge`, { method: "POST", body: { source_character_id: src, target_character_id: tgt } });
+          A().closeModal();
+          A().toast(`Merged ${src} into ${tgt}!`, "ok");
+          W().refreshVisiblePanels(["speaker_manager", "transcription", "translation"]);
+        };
+      });
+    });
+    el.querySelectorAll("[data-ch-lock]").forEach((btn) => {
+      btn.onclick = async () => {
+        const cid = btn.dataset.chLock;
+        const ch = (p.characters || []).find((c) => c.character_id === cid);
+        if (!ch) return;
+        A().state.project = await A().api(`/api/projects/${p.id}/characters/${cid}`, { method: "PUT", body: { locked: !ch.locked } });
+        A().toast(`${ch.display_name} ${!ch.locked ? "LOCKED — automatic passes will not alter it." : "unlocked."}`, "ok");
+        renderSpeakerManager(el, state);
+      };
+    });
+    el.querySelectorAll("[data-sc-seek]").forEach((row) => {
+      row.onclick = () => A().seekVideo(parseFloat(row.dataset.scSeek) || 0);
+    });
     document.getElementById("sm-gen-all").onclick = async () => {
       // Pre-validate speaker assignments so users get an instant clear message instead of 1000 blocked errors
       try {
@@ -1290,6 +1391,7 @@ window.StudioViews = (function () {
           <select id="tr-model" class="compact-select">${whisperOptions(p.whisper_model)}</select>
           <select id="tr-src" class="compact-select" title="Source Language (Auto or Manual)">${langOptions(p.source_language, true)}</select>
           <button class="btn btn-sm btn-primary" id="tr-go">${p.segments.length ? "🔄 Re-Transcribe" : "🎙 Transcribe"}</button>
+          ${p.segments.length ? `<button class="btn btn-sm" id="tr-recheck" title="Recheck unclear &amp; low-confidence segments in High Accuracy mode (preserves manual edits)">🔍 Recheck Unclear</button>` : ""}
           <button class="btn btn-sm" id="tr-add">＋ Add</button>
           <input type="text" id="tr-find" placeholder="Search script..." value="${esc(state.searchQuery)}" style="width:155px;height:32px;" />
           ${p.segments.length ? `<span class="tag ${reviewCnt === 0 ? "tag-ok" : "tag-warn"}">${reviewCnt === 0 ? "✓ All Clear" : `⚠ ${reviewCnt} Review`}</span>` : ""}
@@ -1354,6 +1456,8 @@ window.StudioViews = (function () {
                       ${seg.audio_quality === "noisy" ? `<span class="tag tag-warn">Noisy</span>` : ""}
                       ${seg.missing_speech_warning ? `<span class="tag tag-err" title="Active speech detected in nearby gap — review!">⚠ Missed Speech?</span>` : ""}
                       ${seg.refined_pass2 ? `<span class="tag tag-ok" title="Refined by Pass 2">P2</span>` : ""}
+                      ${seg.scene_id ? `<span class="tag">${esc(seg.scene_id)}</span>` : ""}
+                      ${seg.unclear_flag ? `<span class="tag tag-err" title="Low-confidence or unclear speech — review manually or click Recheck Unclear">⚠ Unclear</span>` : ""}
                       ${seg.unclear_words?.length ? `<span class="tag tag-warn" title="Unclear words: ${esc(seg.unclear_words.join(", "))}">? ${seg.unclear_words.length} unclear</span>` : ""}
                     </div>
                     <div class="script-row-actions">
@@ -1387,6 +1491,9 @@ window.StudioViews = (function () {
     `;
 
     document.getElementById("tr-go").onclick = async () => {
+      if (p.segments.some((s) => s.user_edited_orig) && !confirm("Some segments have manually edited transcripts. Re-transcribing the full video will replace them. Continue?")) {
+        return;
+      }
       const n = document.getElementById("tr-nspk")?.value || "";
       const job = await A().api(`/api/projects/${p.id}/transcribe`, {
         method: "POST",
@@ -1405,6 +1512,13 @@ window.StudioViews = (function () {
     document.getElementById("tr-profile").onchange = async (e) => {
       await A().saveProjectConfig({ transcription_mode: e.target.value, processing_profile: e.target.value });
     };
+    document.getElementById("tr-recheck")?.addEventListener("click", async () => {
+      const job = await A().api(`/api/projects/${p.id}/transcription/recheck-unclear`, {
+        method: "POST",
+        body: { segment_ids: null, respect_user_edits: true },
+      });
+      A().trackJob(job);
+    });
     document.getElementById("tr-add").onclick = () => addSegmentAfter(state.selectedSegmentId);
     document.getElementById("tr-find").oninput = (e) => { state.searchQuery = e.target.value; renderTranscription(el, state); };
     document.getElementById("tr-rplay")?.addEventListener("click", () => {
@@ -2641,6 +2755,95 @@ window.StudioViews = (function () {
     });
   }
 
+  async function openCacheManagerModal() {
+    const p = A().state.project;
+    A().openModal("🗄 Cache & Project Data Manager", async (body) => {
+      body.innerHTML = `<div class="muted" style="padding:16px;">Calculating safe-to-clear cache storage...</div>`;
+      const loadInfo = async () => {
+        const q = p ? `?project_id=${encodeURIComponent(p.id)}` : "";
+        const info = await A().api(`/api/cache/info${q}`);
+        body.innerHTML = `
+          <div class="studio-card" style="border-color:var(--ok);margin-bottom:12px;">
+            <strong style="color:var(--ok);">Safe Storage Isolation</strong>
+            <div class="small muted" style="margin-top:4px;">${esc(info.safe_note)}</div>
+          </div>
+
+          <div class="grid-2" style="gap:10px;margin-bottom:12px;">
+            <div class="studio-card" style="margin:0;">
+              <div class="small muted">Selected Project Cache ${p ? `(${esc(p.name)})` : ""}</div>
+              <div style="font-size:18px;font-weight:700;margin:4px 0;">${esc(info.project_cache_human || "0 B")}</div>
+              <div class="small muted">${info.project_cache_files || 0} cache/temp file(s)</div>
+            </div>
+            <div class="studio-card" style="margin:0;">
+              <div class="small muted">All Application Cache</div>
+              <div style="font-size:18px;font-weight:700;margin:4px 0;">${esc(info.app_cache_human || "0 B")}</div>
+              <div class="small muted">${info.app_cache_files || 0} cache/temp file(s)</div>
+            </div>
+          </div>
+
+          <div class="studio-card" style="margin-bottom:10px;">
+            <div class="section-heading"><span>A. Clear Cache</span></div>
+            <label class="small" style="display:block;margin-bottom:8px;">
+              <input type="checkbox" id="cm-stems" /> Also clear cached separated audio stems (vocals/BGM/SFX) for selected project
+            </label>
+            <div class="toolbar-group" style="gap:8px;">
+              <button class="btn btn-sm btn-primary" id="cm-clr-proj" ${p ? "" : "disabled"}>🧹 Clear Project Cache (${esc(info.project_cache_human || "0 B")})</button>
+              <button class="btn btn-sm btn-danger" id="cm-clr-all">🗑 Clear All App Cache (${esc(info.app_cache_human || "0 B")})</button>
+            </div>
+          </div>
+
+          <div class="studio-card" style="margin-bottom:10px;">
+            <div class="section-heading"><span>B. Clear Current Project Data</span></div>
+            <div class="small muted" style="margin-bottom:8px;">
+              Clears this project's transcription, translation, speakers, characters, scenes, and generated voice WAVs. Keeps original video, saved projects, Voice Library, templates, settings, and exports intact.
+            </div>
+            <button class="btn btn-sm btn-danger" id="cm-clr-data" ${p ? "" : "disabled"}>♻ Clear Current Project Data</button>
+          </div>
+
+          <div class="studio-card" style="margin-bottom:0;">
+            <div class="section-heading"><span>C. Refresh &amp; Revalidate Project</span></div>
+            <div class="small muted" style="margin-bottom:8px;">
+              Reloads saved project data from disk, verifies source video/audio fingerprints, and strips any missing or foreign audio references.
+            </div>
+            <button class="btn btn-sm" id="cm-refresh" ${p ? "" : "disabled"}>🔄 Refresh Project Now</button>
+          </div>
+          <div id="cm-result" class="small" style="margin-top:10px;"></div>
+        `;
+
+        document.getElementById("cm-clr-proj")?.addEventListener("click", async () => {
+          if (!confirm(`Clear ${info.project_cache_human} of cache & temporary files for "${p.name}"?`)) return;
+          const res = await A().api("/api/cache/clear", {
+            method: "POST",
+            body: { scope: "project", project_id: p.id, clear_stems: document.getElementById("cm-stems")?.checked || false },
+          });
+          A().toast(`Cleared ${res.removed_files} file(s) (${res.freed_human})!`, "ok");
+          await loadInfo();
+        });
+        document.getElementById("cm-clr-all")?.addEventListener("click", async () => {
+          if (!confirm(`Clear ALL application cache (${info.app_cache_human}) across temporary & cache directories? Saved projects and Voice Library will NOT be deleted.`)) return;
+          const res = await A().api("/api/cache/clear", { method: "POST", body: { scope: "all", project_id: p?.id || null } });
+          A().toast(`Cleared all app cache: ${res.removed_files} file(s) (${res.freed_human})!`, "ok");
+          await loadInfo();
+        });
+        document.getElementById("cm-clr-data")?.addEventListener("click", async () => {
+          if (!confirm(`Clear current transcription, translation, voices, scenes & characters for "${p.name}"?\n\nYour original video, Voice Library, settings, and exports will NOT be deleted.`)) return;
+          const res = await A().api(`/api/projects/${p.id}/clear-data`, { method: "POST" });
+          A().state.project = res.project;
+          A().state.lastMixStats = null;
+          A().renderAll();
+          A().toast(`Cleared project data (${res.result.removed_files} files, ${res.result.freed_human})! Ready to transcribe fresh.`, "ok");
+          await loadInfo();
+        });
+        document.getElementById("cm-refresh")?.addEventListener("click", async () => {
+          await A().refreshAndRevalidateProject();
+          await loadInfo();
+        });
+      };
+      try { await loadInfo(); }
+      catch (err) { body.innerHTML = `<div class="compat-warning">Failed to inspect cache: ${esc(err.message)}</div>`; }
+    });
+  }
+
   return {
     registerAllPanels,
     runCurrentStepAction,
@@ -2650,6 +2853,7 @@ window.StudioViews = (function () {
     openReviewSummaryModal,
     openClearWorkspaceDialog,
     openAudioQcModal,
+    openCacheManagerModal,
     splitSegment,
     mergeSegments,
     addSegmentAfter,

@@ -232,6 +232,7 @@ def build_synchronized_mix(
     clip_start_sec: float | None = None,
     clip_end_sec: float | None = None,
     target_duration_sec: float = 0.0,
+    expected_voices_dir: str | Path | None = None,
 ) -> tuple[Path, dict[str, float | int]]:
     """
     Build the full synchronized multi-track audio mix combining:
@@ -297,6 +298,8 @@ def build_synchronized_mix(
     # Step A: Validate & deduplicate segment IDs / file references BEFORE placing on dub track
     seen_seg_ids: set[int] = set()
     seen_file_paths: set[str] = set()
+    foreign_files_blocked = 0
+    voices_root_lower = str(Path(expected_voices_dir).resolve()).lower() if expected_voices_dir else ""
     prep_jobs: list[tuple[int, Segment, float, float, float, float]] = []
     for i, seg in enumerate(sorted_segs):
         seg.sync_overflow = False
@@ -312,6 +315,10 @@ def build_synchronized_mix(
             norm_path = str(Path(seg.voice_audio_path).resolve())
         except Exception:
             norm_path = str(seg.voice_audio_path)
+        if voices_root_lower and not norm_path.lower().startswith(voices_root_lower):
+            foreign_files_blocked += 1
+            log.error("ISOLATION BLOCK: Refused foreign-project WAV for seg #%d (%s)", seg.id, norm_path)
+            continue
         if norm_path in seen_file_paths:
             duplicate_files_skipped += 1
             log.warning("Duplicate audio file reference skipped for segment #%d (%s)", seg.id, norm_path)
@@ -603,6 +610,7 @@ def build_synchronized_mix(
         "overflow_count": len(overflow_segment_ids),
         "overflow_segments": overflow_segment_ids[:50],
         "duplicate_files_skipped": duplicate_files_skipped,
+        "foreign_files_blocked": foreign_files_blocked,
         "max_drift_ms": max_drift_ms,
         "original_dialogue_mode": dialogue_mode,
         "track_routing_notes": routing_notes,

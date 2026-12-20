@@ -32,6 +32,12 @@ from studio.assignment_manager import (
     set_engine_runtime_state,
     sync_speaker_character_fields,
 )
+from studio.cache_manager import (
+    CACHE_SCHEMA_VERSION,
+    compute_file_fingerprint,
+    compute_text_hash,
+    make_cache_key,
+)
 from studio.config import CACHE_DIR, FALLBACK_VOICE_POOLS, LANGUAGES, VOICE_CHARACTERS
 from studio.hardware import check_hf_model_cached, recommend_hardware_config, update_model_status
 from studio.logging_utils import get_logger
@@ -89,8 +95,14 @@ def _optimize_voxcpm2_vram(model, device: str, max_kv_len: int = 1024) -> None:
         log.debug("Compact KV-cache optimization skipped: %s", exc)
 
 
+def clear_voxcpm2_prompt_cache() -> None:
+    """Clear in-memory VoxCPM2 reference prompt cache (called on project switch/cache clear)."""
+    with _VOX_LOCK:
+        _VOX_PROMPT_CACHE.clear()
+
+
 def _get_or_build_prompt_cache(model, ref_wav: str | None, prompt_wav: str | None, prompt_text: str | None):
-    """Cache AudioVAE-encoded speaker reference ONCE per speaker so 20+ lines never re-encode the same WAV."""
+    """Cache AudioVAE-encoded speaker reference keyed by cryptographic file fingerprint (no hash collisions!)."""
     tts = getattr(model, "tts_model", None)
     if tts is None or not hasattr(tts, "build_prompt_cache"):
         return None
@@ -98,12 +110,12 @@ def _get_or_build_prompt_cache(model, ref_wav: str | None, prompt_wav: str | Non
         return None
 
     key_wav = ref_wav or prompt_wav or ""
-    mtime = os.path.getmtime(key_wav) if os.path.exists(key_wav) else 0.0
-    cache_key = (str(ref_wav or ""), str(prompt_wav or "") + "|" + str(prompt_text or ""), mtime)
+    fp = compute_file_fingerprint(key_wav) if (key_wav and os.path.exists(key_wav)) else ""
+    cache_key = (str(ref_wav or ""), str(prompt_wav or "") + "|" + str(prompt_text or ""), fp)
     if cache_key in _VOX_PROMPT_CACHE:
         return _VOX_PROMPT_CACHE[cache_key]
 
-    # Trim reference WAV to <= 5.5s for faster attention prefix without hurting clone identity
+    # Trim reference WAV to <= 5.5s inside isolated temp dir keyed by SHA-256 fingerprint
     use_ref = ref_wav
     tmp_trim: Path | None = None
     if ref_wav and os.path.exists(ref_wav):
@@ -111,7 +123,10 @@ def _get_or_build_prompt_cache(model, ref_wav: str | None, prompt_wav: str | Non
             info = sf.info(ref_wav)
             if info.duration > 5.8:
                 y, sr = sf.read(ref_wav, dtype="float32")
-                tmp_trim = CACHE_DIR / f"vox_ref_trim_{abs(hash(ref_wav)) % 100000}.wav"
+                ref_p = Path(ref_wav)
+                # Prefer sibling project temp/ folder over global CACHE_DIR
+                proj_temp = ref_p.parent.parent / "temp" if ref_p.parent.name == "voices" else CACHE_DIR
+                tmp_trim = proj_temp / f"vox_ref_trim_{fp[:16] or 'ref'}.wav"
                 tmp_trim.parent.mkdir(parents=True, exist_ok=True)
                 sf.write(str(tmp_trim), y[: int(sr * 5.5)], sr)
                 use_ref = str(tmp_trim)
@@ -381,27 +396,31 @@ def _build_segment_wav_path(
     resolution: AssignmentResolution,
     text: str,
     rate_pct: int,
-) -> Path:
+    target_language: str = "km",
+    video_fingerprint: str = "",
+    audio_fingerprint: str = "",
+) -> tuple[Path, str]:
     """
-    Generate a unique content-keyed WAV filename per segment so splitting, deleting,
-    reordering, or regenerating can NEVER collide with or reuse stale audio from prior runs.
+    Generate a unique 9-field cache-keyed WAV filename per segment strictly bound to:
+      (project_id, video_fp, audio_fp, segment_id, source_text_hash,
+       target_language, tts_engine, voice_profile_id, model_version).
+    Guarantees old cached audio from another project or stale run can NEVER be inserted!
     """
-    spk_safe = re.sub(r"[^A-Za-z0-9_-]", "", resolution.speaker_id or "SPK")[:18] or "SPK"
-    sig_raw = "|".join(
-        [
-            str(seg.id),
-            resolution.speaker_id,
-            resolution.selected_engine,
-            resolution.character_id or "",
-            resolution.edge_voice_id or "",
-            resolution.voice_reference_path or "",
-            str(rate_pct),
-            str(resolution.pitch_shift_hz),
-            text.strip(),
-        ]
+    spk_safe = re.sub(r"[^A-Za-z0-9_-]", "", resolution.speaker_id or "SPK")[:16] or "SPK"
+    proj_safe = re.sub(r"[^A-Za-z0-9]", "", resolution.project_id or "proj")[:8] or "proj"
+    ck = make_cache_key(
+        project_id=resolution.project_id,
+        video_fingerprint=video_fingerprint,
+        audio_fingerprint=audio_fingerprint,
+        segment_id=seg.id,
+        source_text=text,
+        target_language=target_language,
+        tts_engine=resolution.selected_engine,
+        voice_profile_id=resolution.character_id or resolution.edge_voice_id or resolution.speaker_id,
+        model_version=f"{CACHE_SCHEMA_VERSION}|r{rate_pct}|p{resolution.pitch_shift_hz}|{resolution.voxcpm_mode}",
     )
-    h8 = hashlib.sha1(sig_raw.encode("utf-8", errors="ignore")).hexdigest()[:8]
-    return voices_dir / f"seg_{seg.id:04d}_{spk_safe}_{h8}.wav"
+    key_hash = ck.to_hash()
+    return voices_dir / f"seg_{seg.id:04d}_{proj_safe}_{spk_safe}_{key_hash[:10]}.wav", key_hash
 
 
 def _compute_adaptive_edge_rate(
@@ -767,7 +786,20 @@ def synthesize_segment_voice(
         if resolution.selected_engine == "voxcpm2"
         else _compute_adaptive_edge_rate(clean_preview, seg, resolution.rate_percent, target_language)
     )
-    out_wav = _build_segment_wav_path(voices_dir, seg, resolution, clean_preview, est_rate)
+    vid_fp = project.video_fingerprint if project else ""
+    aud_fp = project.audio_fingerprint if project else ""
+    out_wav, ck_hash = _build_segment_wav_path(
+        voices_dir,
+        seg,
+        resolution,
+        clean_preview,
+        est_rate,
+        target_language=target_language,
+        video_fingerprint=vid_fp,
+        audio_fingerprint=aud_fp,
+    )
+    seg.source_text_hash = compute_text_hash(text)
+    seg.cache_key = ck_hash
     try:
         if resolution.selected_engine == "voxcpm2":
             _, engine_used = _synthesize_with_voxcpm2(text, speaker, out_wav, settings, template, resolution=resolution)
@@ -1057,7 +1089,18 @@ def synthesize_all_segments(
             raw_txt = (seg.translated_text or seg.original_text or "").strip()
             clean_txt = _prepare_tts_text(raw_txt, target_language)
             adaptive_rate = _compute_adaptive_edge_rate(clean_txt, seg, res.rate_percent, target_language)
-            out_wav = _build_segment_wav_path(voices_dir, seg, res, clean_txt, adaptive_rate)
+            out_wav, ck_hash = _build_segment_wav_path(
+                voices_dir,
+                seg,
+                res,
+                clean_txt,
+                adaptive_rate,
+                target_language=target_language,
+                video_fingerprint=eff_proj.video_fingerprint,
+                audio_fingerprint=eff_proj.audio_fingerprint,
+            )
+            seg.source_text_hash = compute_text_hash(raw_txt)
+            seg.cache_key = ck_hash
             pending_edge.append((seg, res, out_wav, adaptive_rate, clean_txt))
 
     total = max(1, len(pending_edge) + len(pending_vox))

@@ -26,6 +26,44 @@ class VideoMetadata(BaseModel):
     audio_channels: int = 0
     file_size_bytes: int = 0
     has_audio: bool = True
+    video_fingerprint: str = ""
+    audio_fingerprint: str = ""
+
+
+class SceneInfo(BaseModel):
+    scene_id: str
+    index: int = 1
+    start: float = 0.0
+    end: float = 0.0
+    duration: float = 0.0
+    visual_change_score: float = 0.0
+    shot_count: int = 1
+    visual_activity_score: float = 0.0
+    estimated_visible_people: int = 0
+    speaker_ids: list[str] = Field(default_factory=list)
+    character_ids: list[str] = Field(default_factory=list)
+    segment_ids: list[int] = Field(default_factory=list)
+    summary: str = ""
+
+
+class CharacterProfile(BaseModel):
+    character_id: str
+    display_name: str
+    primary_speaker_id: str = ""
+    speaker_ids: list[str] = Field(default_factory=list)
+    gender: str = "uncertain"  # female | male | uncertain
+    voice_profile_id: Optional[str] = None
+    voice_profile_name: str = ""
+    voice_engine: str = "edge_tts"  # edge_tts | voxcpm2
+    first_appearance: float = 0.0
+    last_appearance: float = 0.0
+    scene_ids: list[str] = Field(default_factory=list)
+    segment_ids: list[int] = Field(default_factory=list)
+    reference_audio_path: Optional[str] = None
+    confidence: float = 0.5
+    locked: bool = False
+    color: str = "#3b82f6"
+    notes: str = ""
 
 
 class Segment(BaseModel):
@@ -69,6 +107,11 @@ class Segment(BaseModel):
     sync_overflow: bool = False
     sync_drift_ms: int = 0
     duplicate_suspect: bool = False
+    scene_id: str = ""
+    character_id: str = ""
+    source_text_hash: str = ""
+    cache_key: str = ""
+    unclear_flag: bool = False
     error_message: Optional[str] = None
 
 
@@ -103,6 +146,9 @@ class SpeakerProfile(BaseModel):
     pitch_shift_hz: int = 0
     rate_percent: int = 0
     preview_audio_path: Optional[str] = None
+    character_id: str = ""
+    scene_ids: list[str] = Field(default_factory=list)
+    locked: bool = False
 
 
 class VoiceTemplate(BaseModel):
@@ -226,8 +272,13 @@ class Project(BaseModel):
     single_voice_engine: str = "edge_tts"  # edge_tts (PRIMARY) | voxcpm2 (SECONDARY)
     glossary: dict[str, str] = Field(default_factory=dict)
     video: VideoMetadata = Field(default_factory=VideoMetadata)
+    video_fingerprint: str = ""
+    audio_fingerprint: str = ""
+    cache_version: str = "v4"
     segments: list[Segment] = Field(default_factory=list)
     speakers: list[SpeakerProfile] = Field(default_factory=list)
+    scenes: list[SceneInfo] = Field(default_factory=list)
+    characters: list[CharacterProfile] = Field(default_factory=list)
     audio_mix: AudioMixSettings = Field(default_factory=AudioMixSettings)
     subtitles: SubtitleSettings = Field(default_factory=SubtitleSettings)
     render: RenderSettings = Field(default_factory=RenderSettings)

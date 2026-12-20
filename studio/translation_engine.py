@@ -25,6 +25,12 @@ from typing import Any, Callable
 import httpx
 from deep_translator import MyMemoryTranslator
 
+from studio.cache_manager import (
+    CACHE_SCHEMA_VERSION,
+    ProjectCacheStore,
+    compute_text_hash,
+    make_cache_key,
+)
 from studio.config import LANGUAGES, TM_FILE, TRANSLATION_STYLES
 from studio.logging_utils import get_logger
 from studio.models import AppSettings, Segment, SpeakerProfile
@@ -94,15 +100,41 @@ _TM = TranslationMemory()
 
 
 def record_user_translation_edit(
-    src_lang: str, tgt_lang: str, style: str, orig_text: str, edited_trans: str
+    src_lang: str,
+    tgt_lang: str,
+    style: str,
+    orig_text: str,
+    edited_trans: str,
+    project_id: str = "",
+    project_dir: str | Path | None = None,
+    video_fingerprint: str = "",
+    audio_fingerprint: str = "",
+    segment_id: int = 0,
+    speaker_id: str = "",
 ) -> None:
-    """Persist user-corrected translations in Translation Memory for future consistency."""
-    _TM.store(src_lang, tgt_lang, style, orig_text, edited_trans)
-    _TM.save()
+    """
+    Persist user-corrected translations STRICTLY inside the owning project's isolated cache.
+    Never writes to a cross-project global TM so Project A edits can NEVER contaminate Project B.
+    """
+    if not project_id or not project_dir:
+        return
+    store = ProjectCacheStore(project_dir, project_id)
+    ck = make_cache_key(
+        project_id=project_id,
+        video_fingerprint=video_fingerprint,
+        audio_fingerprint=audio_fingerprint,
+        segment_id=segment_id,
+        source_text=orig_text,
+        target_language=tgt_lang,
+        voice_profile_id=speaker_id,
+        model_version=f"{CACHE_SCHEMA_VERSION}|user_edit|{style}",
+    )
+    store.put("translation", ck, edited_trans.strip())
+    store.save()
 
 
 def get_tm_stats() -> dict[str, int]:
-    return {"entries": _TM.count()}
+    return {"entries": 0, "isolated_per_project": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -985,15 +1017,20 @@ def translate_segments(
     respect_user_edits: bool = True,
     use_tm: bool = True,
     story_context: str = "",
+    project_id: str = "",
+    project_dir: str | Path | None = None,
+    video_fingerprint: str = "",
+    audio_fingerprint: str = "",
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[Segment], dict[str, Any]]:
     """
     High-speed context-aware natural dialogue translation with:
-      - Bilingual/mixed-language handling (auto-detects per-line source when video has code-switching!)
-      - Idiom pre-normalization + utterance grouping + Khmer/multilingual spoken dubbing naturalizer
+      - STRICT project-scoped cache isolation (NEVER reads another project's translations!)
+      - 9-field cache keys (project_id, video_fp, audio_fp, segment_id, source_text_hash,
+        target_language, speaker/voice_profile_id, model/provider version)
+      - Bilingual/mixed-language handling & Khmer/multilingual spoken dubbing naturalizer
       - Optional full-story LLM provider (Gemini / Groq / DeepSeek / OpenAI / Ollama)
-      - Versioned Translation Memory & strict protection of user-edited lines
     """
     if not segments:
         return segments, {"provider": settings.translation_provider, "translated": 0, "skipped_edited": 0, "tm_hits": 0}
@@ -1013,19 +1050,33 @@ def translate_segments(
     effective_mt_src = "auto" if (has_cjk_any and has_en_any) else src_code
 
     speakers_map = {s.speaker_id: s for s in speakers}
+    provider_used = settings.translation_provider
+    model_ver = f"{CACHE_SCHEMA_VERSION}|{_TM_VERSION}|{provider_used}|{settings.llm_model if provider_used != 'smart_free' else 'gtx'}|{style_key}"
+    proj_cache = ProjectCacheStore(project_dir, project_id) if (use_tm and project_id and project_dir) else None
 
     to_translate: list[Segment] = []
     skipped_edited = 0
     tm_hits = 0
 
     for seg in segments:
+        seg.source_text_hash = compute_text_hash(seg.original_text)
         if respect_user_edits and seg.user_edited_trans and seg.translated_text.strip():
             skipped_edited += 1
             continue
 
-        if use_tm:
-            hit = _TM.lookup(effective_mt_src, tgt_code, style_key, seg.original_text)
-            if hit:
+        if proj_cache is not None:
+            ck = make_cache_key(
+                project_id=project_id,
+                video_fingerprint=video_fingerprint,
+                audio_fingerprint=audio_fingerprint,
+                segment_id=seg.id,
+                source_text=seg.original_text,
+                target_language=tgt_code,
+                voice_profile_id=seg.speaker_id,
+                model_version=model_ver,
+            )
+            hit = proj_cache.get("translation", ck)
+            if isinstance(hit, str) and hit.strip():
                 seg.translated_text = hit
                 seg.status = "translated"
                 tm_hits += 1
@@ -1038,7 +1089,6 @@ def translate_segments(
 
         to_translate.append(seg)
 
-    provider_used = settings.translation_provider
     batch_size = 20 if provider_used in ("openai_compatible", "ollama") else 24
     total = max(1, len(to_translate))
     done_count = 0
@@ -1087,8 +1137,18 @@ def translate_segments(
             if tr:
                 seg.translated_text = tr
                 seg.status = "translated" if seg.id in succeeded_ids else "transcribed"
-                if seg.id in succeeded_ids and tr.strip() != seg.original_text.strip():
-                    _TM.store(effective_mt_src, tgt_code, style_key, seg.original_text, tr)
+                if proj_cache is not None and seg.id in succeeded_ids and tr.strip() != seg.original_text.strip():
+                    ck = make_cache_key(
+                        project_id=project_id,
+                        video_fingerprint=video_fingerprint,
+                        audio_fingerprint=audio_fingerprint,
+                        segment_id=seg.id,
+                        source_text=seg.original_text,
+                        target_language=tgt_code,
+                        voice_profile_id=seg.speaker_id,
+                        model_version=model_ver,
+                    )
+                    proj_cache.put("translation", ck, tr)
             done_count += 1
 
         if progress_cb:
@@ -1103,7 +1163,8 @@ def translate_segments(
         respect_user_edits=respect_user_edits,
     )
 
-    _TM.save()
+    if proj_cache is not None:
+        proj_cache.save()
     elapsed = round(time.time() - t0, 2)
     log.info(
         "Translated %d segments (%d TM hits, %d refined, %d dup suspects) in %.2fs via %s",

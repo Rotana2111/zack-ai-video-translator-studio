@@ -731,10 +731,25 @@ def separate_stems(
     sfx_wav = audio_dir / "sfx.wav"
     report_json = audio_dir / "separation_report.json"
 
+    from studio.cache_manager import compute_file_fingerprint
+
+    src_video_fp = compute_file_fingerprint(video_path)
+
     cache_valid = False
     if not force_recompute and all(p.exists() and p.stat().st_size > 1000 for p in (orig_wav, vocals_wav, bgm_wav, sfx_wav)):
         cache_valid = True
-        if expected_duration > 2.0:
+        rep_check = {}
+        if report_json.exists():
+            try:
+                rep_check = json.loads(report_json.read_text(encoding="utf-8"))
+            except Exception:
+                rep_check = {}
+        # Strict source video fingerprint validation: NEVER reuse stems from a different video!
+        cached_fp = str(rep_check.get("source_video_fingerprint") or "")
+        if src_video_fp and cached_fp and cached_fp != src_video_fp:
+            log.warning("Stem cache video fingerprint mismatch (%s != %s); regenerating stems cleanly.", cached_fp, src_video_fp)
+            cache_valid = False
+        if cache_valid and expected_duration > 2.0:
             try:
                 cached_dur = float(sf.info(str(orig_wav)).duration)
                 if cached_dur < expected_duration - 1.5:
@@ -812,6 +827,7 @@ def separate_stems(
         sf.write(str(sfx_wav), np.clip(sfx_arr, -0.99, 0.99), sample_rate)
 
         report = _analyze_separation_quality(orig_mono, vocals_arr, bgm_arr, sfx_arr, sample_rate, method, is_stereo)
+        report["source_video_fingerprint"] = src_video_fp
         report_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         log.info("Separated 3 stems using %s (voc=%.1f%%, bgm=%.1f%%, sfx=%.1f%%)", method, report["tracks"]["vocals"]["share_pct"], report["tracks"]["bgm"]["share_pct"], report["tracks"]["sfx"]["share_pct"])
 

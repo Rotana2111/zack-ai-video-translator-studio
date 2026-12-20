@@ -31,6 +31,19 @@ from studio.assignment_manager import (
     validate_project_assignments,
 )
 from studio.audio_qc import build_audio_qc_report
+from studio.cache_manager import (
+    clear_all_app_cache,
+    clear_current_project_data,
+    clear_project_cache,
+    get_cache_storage_info,
+    revalidate_project_integrity,
+)
+from studio.scene_engine import (
+    build_scenes_and_characters,
+    merge_character_profiles,
+    reassign_speaker_to_character,
+    sync_character_to_speakers,
+)
 from studio.config import (
     BUNDLE_DIR,
     FALLBACK_VOICE_POOLS,
@@ -799,7 +812,19 @@ def api_apply_bulk_script(project_id: str, req: BulkScriptReq):
             seg.translated_text = trans_map[seg.id]
             seg.user_edited_trans = True
             seg.status = "edited"
-            record_user_translation_edit(src_lang, proj.target_language, proj.translation_style, seg.original_text, seg.translated_text)
+            record_user_translation_edit(
+                src_lang,
+                proj.target_language,
+                proj.translation_style,
+                seg.original_text,
+                seg.translated_text,
+                project_id=proj.id,
+                project_dir=proj.project_dir,
+                video_fingerprint=proj.video_fingerprint,
+                audio_fingerprint=proj.audio_fingerprint,
+                segment_id=seg.id,
+                speaker_id=seg.speaker_id,
+            )
 
     save_project(proj)
     return proj.model_dump()
@@ -1001,6 +1026,8 @@ def api_update_speakers(project_id: str, req: UpdateSpeakersReq):
                 spk.manual_override = True
 
     recompute_speaker_stats(proj)
+    if proj.characters:
+        build_scenes_and_characters(proj, analyze_visuals=False)
     save_project(proj)
     return proj.model_dump()
 
@@ -1085,6 +1112,8 @@ def api_speakers_auto_match(project_id: str, force_reassign: bool = Query(False)
         force_reassign=force_reassign,
     )
     recompute_speaker_stats(proj)
+    if proj.characters:
+        build_scenes_and_characters(proj, analyze_visuals=False)
     save_project(proj)
     return proj.model_dump()
 
@@ -1262,6 +1291,8 @@ def api_apply_character_to_speaker(project_id: str, speaker_id: str, req: ApplyC
         spk.voice_engine = str(char["engine"])
     vl_mark_used(req.character_id)
     recompute_speaker_stats(proj)
+    if proj.characters:
+        build_scenes_and_characters(proj, analyze_visuals=False)
     save_project(proj)
     return proj.model_dump()
 
@@ -1584,6 +1615,7 @@ def api_preview_audio_mix(project_id: str, req: PreviewMixReq):
         clip_start_sec=req.start_sec,
         clip_end_sec=req.end_sec,
         target_duration_sec=proj.video.duration,
+        expected_voices_dir=folders["voices"],
     )
     save_project(proj)
     return {"audio_url": f"/api/media/stream?path={preview_wav}", "stats": stats}
@@ -1610,6 +1642,154 @@ def api_audio_qc_report(project_id: str):
         mixed_wav_path=mixed_candidate if mixed_candidate.exists() else None,
         expected_sample_rate=int(settings.audio_sample_rate or 24000),
     )
+
+
+# ---------------------------------------------------------------------------
+# Project-Isolated Cache, Reset, Refresh & Scene-Aware Character Endpoints
+# ---------------------------------------------------------------------------
+class ClearCacheReq(BaseModel):
+    scope: str = "project"  # project | all
+    project_id: Optional[str] = None
+    clear_stems: bool = False
+
+
+class RecheckUnclearReq(BaseModel):
+    segment_ids: Optional[list[int]] = None
+    respect_user_edits: bool = True
+
+
+class UpdateCharacterReq(BaseModel):
+    display_name: Optional[str] = None
+    gender: Optional[str] = None
+    voice_profile_id: Optional[str] = None
+    voice_engine: Optional[str] = None
+    locked: Optional[bool] = None
+    notes: Optional[str] = None
+
+
+class MergeCharactersReq(BaseModel):
+    source_character_id: str
+    target_character_id: str
+
+
+class ReassignSpeakerCharReq(BaseModel):
+    speaker_id: str
+    target_character_id: str
+
+
+@app.get("/api/cache/info")
+def api_cache_info(project_id: Optional[str] = Query(None)):
+    """Return accurate storage size of selected project cache and application-wide cache."""
+    proj = load_project(project_id) if project_id else None
+    return get_cache_storage_info(proj)
+
+
+@app.post("/api/cache/clear")
+def api_cache_clear(req: ClearCacheReq):
+    """Safely clear selected project cache or all application cache without touching user media or saved projects."""
+    if req.scope == "all":
+        res = clear_all_app_cache()
+        res["after"] = get_cache_storage_info(load_project(req.project_id) if req.project_id else None)
+        return res
+    if not req.project_id:
+        raise HTTPException(status_code=400, detail="project_id is required when scope='project'.")
+    proj = _require_project(req.project_id)
+    res = clear_project_cache(proj, clear_stems=req.clear_stems)
+    save_project(proj)
+    res["after"] = get_cache_storage_info(proj)
+    return res
+
+
+@app.post("/api/projects/{project_id}/clear-data")
+def api_clear_current_project_data(project_id: str):
+    """Clear current project's transcript, translation, voices, scenes & cache while preserving original video & settings."""
+    proj = _require_project(project_id)
+    res = clear_current_project_data(proj)
+    save_project(proj)
+    return {"result": res, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/refresh")
+def api_refresh_project(project_id: str):
+    """Reload project cleanly from disk, revalidate source fingerprints & strip any foreign/broken audio references."""
+    proj = _require_project(project_id)
+    validation = revalidate_project_integrity(proj)
+    save_project(proj)
+    return {"project": proj.model_dump(), "validation": validation}
+
+
+@app.post("/api/projects/{project_id}/transcription/recheck-unclear")
+def api_recheck_unclear(project_id: str, req: RecheckUnclearReq):
+    """Run Pass 2 High-Accuracy recheck on unclear/low-confidence or selected segments."""
+    _require_project(project_id)
+    return PIPELINE.start_recheck_unclear_job(
+        project_id,
+        segment_ids=req.segment_ids,
+        respect_user_edits=req.respect_user_edits,
+    )
+
+
+@app.post("/api/projects/{project_id}/scenes/analyze")
+def api_analyze_scenes(project_id: str):
+    """Detect visual scene boundaries and map recurring audio speakers to stable CHARACTER_XXX identities."""
+    _require_project(project_id)
+    return PIPELINE.start_scene_analysis_job(project_id)
+
+
+@app.put("/api/projects/{project_id}/characters/{character_id}")
+def api_update_character(project_id: str, character_id: str, req: UpdateCharacterReq):
+    """Edit character name, gender, voice profile, TTS engine, or Lock/Unlock state (syncs to linked speakers)."""
+    proj = _require_project(project_id)
+    ch = next((c for c in proj.characters if c.character_id == character_id), None)
+    if not ch:
+        raise HTTPException(status_code=404, detail="Character not found.")
+
+    if req.display_name is not None and req.display_name.strip():
+        ch.display_name = req.display_name.strip()
+    if req.gender in ("female", "male", "uncertain"):
+        ch.gender = req.gender
+    if req.voice_profile_id is not None:
+        ch.voice_profile_id = req.voice_profile_id or None
+        if ch.voice_profile_id:
+            vc = vl_get_character(ch.voice_profile_id)
+            if vc:
+                ch.voice_profile_name = str(vc["name"])
+                if ch.gender == "uncertain" and vc.get("gender") in ("female", "male"):
+                    ch.gender = str(vc["gender"])
+        else:
+            ch.voice_profile_name = ""
+    if req.voice_engine in ("edge_tts", "voxcpm2"):
+        ch.voice_engine = req.voice_engine
+    if req.locked is not None:
+        ch.locked = bool(req.locked)
+    if req.notes is not None:
+        ch.notes = req.notes
+
+    sync_character_to_speakers(proj, character_id)
+    recompute_speaker_stats(proj)
+    build_scenes_and_characters(proj, analyze_visuals=False)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/characters/merge")
+def api_merge_characters(project_id: str, req: MergeCharactersReq):
+    proj = _require_project(project_id)
+    if not merge_character_profiles(proj, req.source_character_id, req.target_character_id):
+        raise HTTPException(status_code=400, detail="Select two distinct valid characters to merge.")
+    recompute_speaker_stats(proj)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/characters/reassign-speaker")
+def api_reassign_speaker_to_character(project_id: str, req: ReassignSpeakerCharReq):
+    proj = _require_project(project_id)
+    if not reassign_speaker_to_character(proj, req.speaker_id, req.target_character_id):
+        raise HTTPException(status_code=400, detail="Speaker or target character not found.")
+    recompute_speaker_stats(proj)
+    save_project(proj)
+    return proj.model_dump()
 
 
 # ---------------------------------------------------------------------------

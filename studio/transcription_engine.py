@@ -42,6 +42,7 @@ if "av" not in sys.modules:
     except ImportError:
         sys.modules["av"] = types.ModuleType("av")
 
+from studio.cache_manager import compute_text_hash
 from studio.config import LANGUAGES, WHISPER_MODELS
 from studio.hardware import update_model_status
 from studio.logging_utils import get_logger
@@ -463,7 +464,7 @@ def _extract_raw_to_segment(
     noise_floor_db: float,
     refined_pass2: bool = False,
 ) -> Segment | None:
-    text = _clean_stutter_repetition(re.sub(r"\s+", " ", (raw.text or "").strip()))
+    text = _clean_stutter_repetition(re.sub(r"\s+", " ", (raw.text or "").replace("\ufffd", "").strip()))
     if not text:
         return None
     avg_lp = float(getattr(raw, "avg_logprob", -0.35) or -0.35)
@@ -471,8 +472,13 @@ def _extract_raw_to_segment(
     if no_speech > 0.85 and avg_lp < -0.95:
         return None
 
-    start = round(max(0.0, float(raw.start) + time_offset), 2)
-    end = round(max(start + 0.12, float(raw.end) + time_offset), 2)
+    total_audio_dur = len(y_16k) / float(sr) if sr > 0 else 0.0
+    raw_s = float(raw.start) + time_offset
+    raw_e = float(raw.end) + time_offset
+    if total_audio_dur > 0.5 and raw_s >= total_audio_dur - 0.05:
+        return None
+    start = round(max(0.0, raw_s), 2)
+    end = round(min(total_audio_dur if total_audio_dur > 0.5 else raw_e, max(start + 0.12, raw_e)), 2)
     conf = round(max(0.05, min(0.99, math.exp(max(-3.0, avg_lp)))), 2)
 
     words_out: list[dict[str, Any]] = []
@@ -513,6 +519,7 @@ def _extract_raw_to_segment(
         end=end,
         original_language=detected_lang,
         original_text=text,
+        source_text_hash=compute_text_hash(text),
         confidence=conf,
         translated_text="",
         voice_assignment="",
@@ -523,6 +530,7 @@ def _extract_raw_to_segment(
         speed_label=speed_lbl,
         audio_quality=aq,
         unclear_words=unclear,
+        unclear_flag=bool(conf < 0.65 or len(unclear) > 0),
         refined_pass2=refined_pass2,
     )
     _assign_confidence_indicators(seg)
@@ -585,7 +593,24 @@ def _decode_window(
     if initial_prompt:
         kwargs["initial_prompt"] = initial_prompt[-160:]
 
-    return model.transcribe(audio_slice, **kwargs)
+    # Low-resource SE-Asian scripts (Khmer/Lao/Burmese) naturally have lower Whisper logprobs,
+    # higher UTF-8 byte compression ratios, and can fall into vowel-repetition loops (ាាាា...) on turbo.
+    if whisper_lang in ("km", "lo", "my"):
+        kwargs["log_prob_threshold"] = -2.2
+        kwargs["compression_ratio_threshold"] = 2.8
+        kwargs["no_speech_threshold"] = 0.72
+        kwargs["no_repeat_ngram_size"] = 3
+
+    # Suppress Whisper stutter loops & silence hallucinations cleanly (with graceful fallback on older faster-whisper)
+    kwargs["repetition_penalty"] = 1.08
+    kwargs["hallucination_silence_threshold"] = 1.2
+    try:
+        return model.transcribe(audio_slice, **kwargs)
+    except TypeError:
+        kwargs.pop("repetition_penalty", None)
+        kwargs.pop("hallucination_silence_threshold", None)
+        kwargs.pop("no_repeat_ngram_size", None)
+        return model.transcribe(audio_slice, **kwargs)
 
 
 def _consolidate_broken_fragments(
@@ -730,14 +755,20 @@ def _pass2_refine_segments(
     refined_count = 0
     recovered_count = 0
 
-    # A. Refine low-confidence or very_fast segments (limit max refinements in balanced mode for speed)
+    # A. Refine lowest-confidence / very_fast / unclear segments (scaled to video length, never touching user edits!)
     cand_indices = [
         i for i, s in enumerate(segments)
-        if s.confidence < (0.76 if mode == "high_accuracy" else 0.68)
-        or (s.speed_label == "very_fast" and s.confidence < 0.84)
-        or (s.incomplete_sentence and s.confidence < 0.78)
+        if not s.user_edited_orig
+        and (
+            s.confidence < (0.76 if mode == "high_accuracy" else 0.68)
+            or (s.speed_label == "very_fast" and s.confidence < 0.84)
+            or (s.incomplete_sentence and s.confidence < 0.78)
+            or bool(s.unclear_words)
+        )
     ]
-    max_ref = 18 if mode == "high_accuracy" else 8
+    # Prioritize the WORST confidence segments across the whole video instead of only the first few minutes!
+    cand_indices.sort(key=lambda i: (segments[i].confidence, -len(segments[i].unclear_words)))
+    max_ref = min(90, max(24, len(segments) // 6)) if mode == "high_accuracy" else min(40, max(12, len(segments) // 14))
     cand_indices = cand_indices[:max_ref]
 
     for idx_pos, idx in enumerate(cand_indices):
@@ -772,12 +803,18 @@ def _pass2_refine_segments(
             # Accept Pass 2 refinement only when genuinely clearer and non-hallucinated
             if no_sp < 0.65 and new_conf > seg.confidence + 0.05:
                 seg.original_text = merged_txt
+                seg.source_text_hash = compute_text_hash(merged_txt)
                 seg.confidence = new_conf
                 seg.incomplete_sentence = _is_incomplete_sentence(merged_txt)
                 seg.speech_speed_wps, seg.speed_label = _compute_speech_speed(merged_txt, seg.end - seg.start)
                 seg.refined_pass2 = True
+                seg.unclear_flag = bool(new_conf < 0.65)
                 _assign_confidence_indicators(seg)
                 refined_count += 1
+            elif seg.confidence < 0.65:
+                # Still low confidence after Pass 2: do NOT invent words — explicitly flag unclear for manual review
+                seg.unclear_flag = True
+                seg.needs_review = True
         except Exception as exc:
             log.debug("Pass 2 segment #%d refine skipped: %s", seg.id, exc)
 
@@ -1022,3 +1059,106 @@ def transcribe_audio_range(
         if seg:
             out.append(seg)
     return _dedupe_overlapping_segments(out)
+
+
+def recheck_unclear_segments(
+    audio_wav_path: str | Path,
+    segments: list[Segment],
+    source_language: str,
+    model_id: str,
+    settings: AppSettings,
+    story_context: str = "",
+    segment_ids: list[int] | None = None,
+    respect_user_edits: bool = True,
+    progress_cb: Callable[[float, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[list[Segment], dict[str, int]]:
+    """
+    Targeted High-Accuracy Recheck Pass for unclear, low-confidence, or user-selected segments.
+      - Never overwrites user_edited_orig when respect_user_edits=True
+      - Never invents words when speech remains unclear; keeps unclear_flag=True & needs_review=True
+    """
+    if not segments:
+        return segments, {"checked": 0, "improved": 0, "still_unclear": 0, "skipped_edited": 0}
+
+    y_16k, sr, prep_report = preprocess_audio_for_transcription(audio_wav_path, apply_denoise=True, speech_enhance=True)
+    total_dur = len(y_16k) / float(sr) if sr > 0 else 0.0
+    noise_floor_db = float(prep_report.get("noise_floor_db", -50.0))
+
+    lang_entry = LANGUAGES.get(source_language, LANGUAGES["auto"])
+    whisper_lang = lang_entry["whisper"] if isinstance(lang_entry["whisper"], str) else None
+    model, _ = get_whisper_model(model_id, settings, force_cpu=False)
+    story_prompt = _clean_story_prompt(story_context)
+
+    id_set = set(segment_ids) if segment_ids else None
+    targets: list[Segment] = []
+    skipped_edited = 0
+    for s in segments:
+        if id_set is not None:
+            if s.id not in id_set:
+                continue
+        else:
+            if not (s.unclear_flag or s.needs_review or s.confidence < 0.72 or s.confidence_color in ("yellow", "red") or bool(s.unclear_words)):
+                continue
+        if respect_user_edits and s.user_edited_orig:
+            skipped_edited += 1
+            continue
+        targets.append(s)
+
+    improved = 0
+    still_unclear = 0
+    total = max(1, len(targets))
+
+    for i, seg in enumerate(targets):
+        if cancel_check and cancel_check():
+            raise RuntimeError("Recheck cancelled by user.")
+        pad = 0.40
+        w_start = max(0.0, seg.start - pad)
+        w_end = min(total_dur, seg.end + pad)
+        if w_end - w_start < 0.35:
+            continue
+        clip = y_16k[int(w_start * sr) : int(w_end * sr)]
+
+        try:
+            gen, _ = _decode_window(model, clip, whisper_lang, mode="high_accuracy", use_vad=False, initial_prompt=story_prompt)
+            raws = list(gen)
+            merged_txt = _clean_stutter_repetition(
+                " ".join(re.sub(r"\s+", " ", (r.text or "").strip()) for r in raws if (r.text or "").strip()).strip()
+            )
+            if raws and merged_txt and not _is_hallucination_or_garbage(merged_txt, w_end - w_start):
+                avg_lp = float(np.mean([float(getattr(r, "avg_logprob", -0.5) or -0.5) for r in raws]))
+                no_sp = float(np.mean([float(getattr(r, "no_speech_prob", 0.0) or 0.0) for r in raws]))
+                new_conf = round(max(0.05, min(0.99, math.exp(max(-3.0, avg_lp)))), 2)
+                if no_sp < 0.65 and (new_conf >= seg.confidence or id_set is not None):
+                    seg.original_text = merged_txt
+                    seg.source_text_hash = compute_text_hash(merged_txt)
+                    seg.confidence = new_conf
+                    seg.incomplete_sentence = _is_incomplete_sentence(merged_txt)
+                    seg.speech_speed_wps, seg.speed_label = _compute_speech_speed(merged_txt, seg.end - seg.start)
+                    seg.audio_quality = _local_audio_quality(y_16k, sr, seg.start, seg.end, noise_floor_db)
+                    seg.refined_pass2 = True
+                    seg.unclear_flag = bool(new_conf < 0.65)
+                    _assign_confidence_indicators(seg)
+                    improved += 1
+                else:
+                    seg.unclear_flag = True
+                    seg.needs_review = True
+                    still_unclear += 1
+            else:
+                seg.unclear_flag = True
+                seg.needs_review = True
+                still_unclear += 1
+        except Exception as exc:
+            log.debug("Recheck segment #%d error: %s", seg.id, exc)
+            seg.unclear_flag = True
+            still_unclear += 1
+
+        if progress_cb:
+            progress_cb(round(((i + 1) / total) * 100.0, 1), f"Rechecked {i + 1}/{len(targets)} unclear segment(s)...")
+
+    return segments, {
+        "checked": len(targets),
+        "improved": improved,
+        "still_unclear": still_unclear,
+        "skipped_edited": skipped_edited,
+    }

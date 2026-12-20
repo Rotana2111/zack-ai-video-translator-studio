@@ -38,6 +38,8 @@ PROJECT_SUBFOLDERS = (
     "preview",
     "exports",
     "project_data",
+    "cache",
+    "temp",
 )
 
 

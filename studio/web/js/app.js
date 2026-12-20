@@ -271,10 +271,22 @@ window.StudioApp = (function () {
 
   async function loadProject(projectId) {
     try {
+      // STRICT SESSION ISOLATION: stop all audio/video playback & wipe every per-project UI cache before loading!
+      stopAllAudioPlayers();
+      const dockPl = document.getElementById("global-audio-player");
+      if (dockPl) { dockPl.pause(); dockPl.removeAttribute("src"); }
+      const mainVid = document.getElementById("studio-video");
+      if (mainVid) { mainVid.pause(); mainVid.removeAttribute("src"); mainVid.load(); }
+
       state.project = await api(`/api/projects/${projectId}`);
       state.undoStack = [];
       state.redoStack = [];
       state.checkedSegIds = new Set();
+      state.overriddenCompatSpeakers = new Set();
+      state.expandedSpeakerIds = new Set();
+      state.lastMixStats = null;
+      state.searchQuery = "";
+      state.replaceQuery = "";
       state.selectedSegmentId = state.project.segments?.[0]?.id || null;
       state.selectedSpeakerId = state.project.speakers?.[0]?.speaker_id || null;
       state.waveform = null;
@@ -288,7 +300,7 @@ window.StudioApp = (function () {
 
       if (p.video?.source_path) {
         api(`/api/projects/${projectId}/waveform`)
-          .then((wf) => { state.waveform = wf; drawStudioWaveform(); })
+          .then((wf) => { if (state.project?.id === projectId) { state.waveform = wf; drawStudioWaveform(); } })
           .catch(() => {});
       }
 
@@ -296,6 +308,25 @@ window.StudioApp = (function () {
       renderAll();
     } catch (err) {
       toast(`Failed to open project: ${err.message}`, "err");
+    }
+  }
+
+  async function refreshAndRevalidateProject() {
+    if (!state.project) { toast("No active project to refresh.", "warn"); return; }
+    try {
+      const res = await api(`/api/projects/${state.project.id}/refresh`, { method: "POST" });
+      state.project = res.project;
+      state.lastMixStats = null;
+      await refreshLists();
+      renderAll();
+      const v = res.validation || {};
+      if (v.warnings?.length) {
+        toast(`Refreshed with warnings: ${v.warnings[0]}`, "warn");
+      } else {
+        toast(`Refreshed "${state.project.name}" — source fingerprint & all references valid!`, "ok");
+      }
+    } catch (err) {
+      toast(`Refresh failed: ${err.message}`, "err");
     }
   }
 
@@ -753,6 +784,8 @@ window.StudioApp = (function () {
     document.getElementById("hdr-redo").onclick = redo;
     document.getElementById("hdr-clear-ws").onclick = () => window.StudioViews.openClearWorkspaceDialog();
     document.getElementById("hdr-settings").onclick = () => window.StudioViews.openSettingsModal();
+    document.getElementById("hdr-refresh")?.addEventListener("click", () => refreshAndRevalidateProject());
+    document.getElementById("hdr-cache")?.addEventListener("click", () => window.StudioViews.openCacheManagerModal());
     document.getElementById("hdr-theme").onclick = async () => {
       if (!state.settings) return;
       state.settings.theme = state.settings.theme === "dark" ? "light" : "dark";
@@ -858,6 +891,7 @@ window.StudioApp = (function () {
     refreshLists,
     loadProject,
     refreshCurrentProject,
+    refreshAndRevalidateProject,
     quickImportVideoPath,
     quickUploadVideoFile,
     pushUndo,

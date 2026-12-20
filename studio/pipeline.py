@@ -17,6 +17,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from studio.audio_qc import build_audio_qc_report
+from studio.cache_manager import (
+    clear_current_project_data,
+    compute_file_fingerprint,
+)
 from studio.config import WHISPER_MODELS
 from studio.logging_utils import get_logger
 from studio.media_engine import (
@@ -36,6 +40,7 @@ from studio.project_manager import (
     register_export,
     save_project,
 )
+from studio.scene_engine import build_scenes_and_characters
 from studio.speaker_engine import (
     assign_distinct_speaker_voices,
     build_review_summary,
@@ -44,7 +49,7 @@ from studio.speaker_engine import (
 )
 from studio.subtitle_engine import write_project_subtitles
 from studio.sync_engine import build_synchronized_mix
-from studio.transcription_engine import transcribe_audio
+from studio.transcription_engine import recheck_unclear_segments, transcribe_audio
 from studio.translation_engine import translate_segments
 from studio.voice_engine import build_speaker_from_character, synthesize_all_segments
 
@@ -166,24 +171,43 @@ class PipelineManager:
     # Stage 1: Import Video (Zero Duplication, Probe, Waveform, Playable Proxy)
     # -----------------------------------------------------------------------
     def import_video_sync(self, project: Project, video_path: str) -> Project:
+        """
+        Import a video into `project` with STRICT isolation:
+          - Computes cryptographic source video + 16k audio fingerprints
+          - Completely resets any prior segments, speakers, characters, scenes, voices,
+            subtitles, cache, and temp files so old project/video data can NEVER leak!
+        """
         folders = ensure_project_folders(Path(project.project_dir))
-        meta = probe_video(video_path)
-        meta.playable_path = ensure_playable_preview(meta, folders["preview"])
-        project.video = meta
-        project.status = "imported"
-        project.last_completed_stage = "imported"
-        project.stems_ready = False
+        new_video_fp = compute_file_fingerprint(video_path)
 
-        # Invalidate any stale cached audio stems from a previous/shorter video in this project
-        for stale_name in ("original_24k.wav", "vocals.wav", "bgm.wav", "sfx.wav", "mixed_master.wav"):
+        # Wipe ALL previous video's derived artifacts (transcript, translation, voices, scenes, cache, temp, stems)
+        clear_current_project_data(project)
+        for stale_name in ("original_24k.wav", "original_16k.wav", "vocals.wav", "bgm.wav", "sfx.wav", "mixed_master.wav", "separation_report.json", "waveform.json"):
             stale_p = folders["audio"] / stale_name
             if stale_p.exists():
                 stale_p.unlink(missing_ok=True)
+        for old_proxy in folders["preview"].glob("*"):
+            if old_proxy.is_file():
+                old_proxy.unlink(missing_ok=True)
 
-        # Extract lightweight 16k mono audio + waveform JSON right away for instant editor waveform
+        meta = probe_video(video_path)
+        meta.playable_path = ensure_playable_preview(meta, folders["preview"])
+        meta.video_fingerprint = new_video_fp
+        project.video = meta
+        project.video_fingerprint = new_video_fp
+        project.audio_fingerprint = ""
+        project.status = "imported"
+        project.last_completed_stage = "imported"
+        project.stems_ready = False
+        project.separation_report = {}
+
+        # Extract lightweight 16k mono audio + waveform JSON + audio fingerprint right away
         if meta.has_audio:
             wav_16k = folders["audio"] / "original_16k.wav"
             extract_audio_wav(meta.source_path, wav_16k, sample_rate=16000, channels=1)
+            aud_fp = compute_file_fingerprint(wav_16k)
+            project.audio_fingerprint = aud_fp
+            project.video.audio_fingerprint = aud_fp
             extract_waveform_peaks(wav_16k, folders["audio"] / "waveform.json", num_bins=700)
             project.waveform_ready = True
 
@@ -288,13 +312,15 @@ class PipelineManager:
 
             project.segments = segments
             recompute_speaker_stats(project)
+            self._update_job(job_id, stage="scenes", progress=85.0, message="Mapping visual scenes to speaking characters...")
+            build_scenes_and_characters(project, analyze_visuals=True)
             project.status = "transcribed"
             project.last_completed_stage = "transcribed"
             save_project(project)
 
             trans_summary = {}
             if auto_translate_after:
-                self._update_job(job_id, stage="translating", progress=87.0, message="Translating dialogue with context...")
+                self._update_job(job_id, stage="translating", progress=88.0, message="Translating dialogue with context...")
                 project.segments, trans_summary = translate_segments(
                     project.segments,
                     project.speakers,
@@ -305,10 +331,14 @@ class PipelineManager:
                     settings=settings,
                     respect_user_edits=True,
                     story_context=story_ctx,
+                    project_id=project.id,
+                    project_dir=project.project_dir,
+                    video_fingerprint=project.video_fingerprint,
+                    audio_fingerprint=project.audio_fingerprint,
                     progress_cb=lambda p, m: self._update_job(
                         job_id,
                         stage="translating",
-                        progress=round(87.0 + p * 0.12, 1),
+                        progress=round(88.0 + p * 0.11, 1),
                         message=m,
                     ),
                     cancel_check=cancel_ev.is_set,
@@ -367,6 +397,10 @@ class PipelineManager:
                     settings=settings,
                     respect_user_edits=not force_overwrite_edited,
                     story_context=story_ctx,
+                    project_id=project.id,
+                    project_dir=project.project_dir,
+                    video_fingerprint=project.video_fingerprint,
+                    audio_fingerprint=project.audio_fingerprint,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=p, message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -381,6 +415,10 @@ class PipelineManager:
                     settings=settings,
                     respect_user_edits=not force_overwrite_edited,
                     story_context=story_ctx,
+                    project_id=project.id,
+                    project_dir=project.project_dir,
+                    video_fingerprint=project.video_fingerprint,
+                    audio_fingerprint=project.audio_fingerprint,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=p, message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -549,6 +587,7 @@ class PipelineManager:
                 mixed_wav,
                 sample_rate=int(settings.audio_sample_rate or 24000),
                 target_duration_sec=project.video.duration,
+                expected_voices_dir=folders["voices"],
             )
             qc_report = build_audio_qc_report(
                 project,
@@ -711,6 +750,7 @@ class PipelineManager:
                     progress_cb=lambda p, m: self._update_job(job_id, stage="diarizing", progress=round(44.0 + p * 0.14, 1), message=m),
                 )
                 project.diarization_done = True
+                build_scenes_and_characters(project, analyze_visuals=True)
                 project.status = "transcribed"
                 project.last_completed_stage = "transcribed"
                 save_project(project)
@@ -723,6 +763,8 @@ class PipelineManager:
                     force_reassign=False,
                 )
                 recompute_speaker_stats(project)
+                if not project.scenes or not project.characters:
+                    build_scenes_and_characters(project, analyze_visuals=True)
                 save_project(project)
 
             if cancel_ev.is_set():
@@ -742,6 +784,10 @@ class PipelineManager:
                     settings=settings,
                     respect_user_edits=True,
                     story_context=_build_story_context(project),
+                    project_id=project.id,
+                    project_dir=project.project_dir,
+                    video_fingerprint=project.video_fingerprint,
+                    audio_fingerprint=project.audio_fingerprint,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=round(60.0 + p * 0.16, 1), message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -809,6 +855,7 @@ class PipelineManager:
                 preview_wav,
                 sample_rate=int(settings.audio_sample_rate or 24000),
                 target_duration_sec=project.video.duration,
+                expected_voices_dir=folders["voices"],
             )
             save_project(project)
             summary = build_review_summary(project)
@@ -863,6 +910,65 @@ class PipelineManager:
             return {"method": stems.get("method"), "report": project.separation_report}
 
         return self.submit_job(project_id, "separate_stems", _task)
+
+    # -----------------------------------------------------------------------
+    # Targeted Recheck Unclear Segments & Visual Scene-Character Analysis Jobs
+    # -----------------------------------------------------------------------
+    def start_recheck_unclear_job(
+        self,
+        project_id: str,
+        segment_ids: list[int] | None = None,
+        respect_user_edits: bool = True,
+    ) -> dict[str, Any]:
+        def _task(job_id: str, cancel_ev: threading.Event) -> dict[str, Any]:
+            project = load_project(project_id)
+            if not project:
+                raise RuntimeError("Project not found.")
+            if not project.segments:
+                raise RuntimeError("No transcription segments to recheck.")
+            settings = load_settings()
+            folders = ensure_project_folders(Path(project.project_dir))
+            wav_16k = folders["audio"] / "original_16k.wav"
+            if not wav_16k.exists() and project.video.source_path:
+                extract_audio_wav(project.video.source_path, wav_16k, 16000, 1)
+            if not wav_16k.exists():
+                raise RuntimeError("Original audio track is missing.")
+
+            self._update_job(job_id, stage="recheck", progress=10.0, message="Rechecking unclear / low-confidence segments in High Accuracy mode...")
+            project.segments, stats = recheck_unclear_segments(
+                audio_wav_path=wav_16k,
+                segments=project.segments,
+                source_language=project.detected_language or project.source_language,
+                model_id=project.whisper_model,
+                settings=settings,
+                story_context=_build_story_context(project),
+                segment_ids=segment_ids,
+                respect_user_edits=respect_user_edits,
+                progress_cb=lambda p, m: self._update_job(job_id, stage="recheck", progress=round(10.0 + p * 0.85, 1), message=m),
+                cancel_check=cancel_ev.is_set,
+            )
+            save_project(project)
+            msg = f"Rechecked {stats['checked']} segment(s): {stats['improved']} improved, {stats['still_unclear']} still unclear (flagged for review)."
+            self._update_job(job_id, progress=100.0, message=msg)
+            return stats
+
+        return self.submit_job(project_id, "recheck_unclear", _task)
+
+    def start_scene_analysis_job(self, project_id: str) -> dict[str, Any]:
+        def _task(job_id: str, cancel_ev: threading.Event) -> dict[str, Any]:
+            project = load_project(project_id)
+            if not project:
+                raise RuntimeError("Project not found.")
+            if not project.video.source_path or not os.path.exists(project.video.source_path):
+                raise RuntimeError("Import a valid video first.")
+            self._update_job(job_id, stage="scenes", progress=25.0, message="Detecting visual scene boundaries & mapping stable characters...")
+            scenes, chars = build_scenes_and_characters(project, analyze_visuals=True)
+            save_project(project)
+            msg = f"Detected {len(scenes)} scene(s) and {len(chars)} stable character identity(s)."
+            self._update_job(job_id, progress=100.0, message=msg)
+            return {"scenes": len(scenes), "characters": len(chars)}
+
+        return self.submit_job(project_id, "scene_analysis", _task)
 
     # -----------------------------------------------------------------------
     # Model Download Manager (External HF Model Cache — Keeps EXE Lightweight)

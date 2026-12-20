@@ -42,14 +42,14 @@ log = get_logger("speakers")
 # Band-pass & Speech-Gated Acoustic Voice Embedding Extraction
 # ---------------------------------------------------------------------------
 def _bandpass_speech(y: np.ndarray, sr: int) -> np.ndarray:
-    """Filter out sub-bass rumble (<85Hz) and high-frequency hiss/cymbals (>7400Hz)."""
+    """Filter out sub-bass rumble (<60Hz) and high-frequency hiss (>7400Hz) without attenuating male F0."""
     if len(y) < 64:
         return y
     nyq = 0.5 * sr
-    low = min(0.45, max(0.005, 85.0 / nyq))
+    low = min(0.45, max(0.004, 60.0 / nyq))
     high = min(0.96, max(low + 0.05, 7400.0 / nyq))
     try:
-        sos = butter(4, [low, high], btype="bandpass", output="sos")
+        sos = butter(2, [low, high], btype="bandpass", output="sos")
         return sosfiltfilt(sos, y).astype(np.float32)
     except Exception:
         return y.astype(np.float32)
@@ -76,17 +76,24 @@ def _extract_segment_acoustic_features(y: np.ndarray, sr: int) -> tuple[np.ndarr
 
     y_norm = y_trim / (np.max(np.abs(y_trim)) + 1e-7)
 
-    # 1. Octave-error-resistant Pitch F0 via YIN across human speech range (65Hz - 380Hz)
+    # 1. Octave-error-resistant Pitch F0 via YIN (frame_length=2048 for accurate male F0 down to 65Hz + harmonic flatness gating)
     f0_med = 0.0
     f0_iqr = 0.0
     voiced_ratio = 0.0
     try:
-        f0 = librosa.yin(y_norm, fmin=65, fmax=380, sr=sr, frame_length=1024, hop_length=256)
-        energy = librosa.feature.rms(y=y_norm, frame_length=1024, hop_length=256)[0]
-        min_len = min(len(f0), len(energy))
+        yin_fl = 2048 if len(y_norm) >= 2048 else 1024
+        f0 = librosa.yin(y_norm, fmin=65, fmax=360, sr=sr, frame_length=yin_fl, hop_length=256, trough_threshold=0.15)
+        energy = librosa.feature.rms(y=y_norm, frame_length=yin_fl, hop_length=256)[0]
+        flat_f = librosa.feature.spectral_flatness(y=y_norm, n_fft=yin_fl, hop_length=256)[0]
+        min_len = min(len(f0), len(energy), len(flat_f))
         if min_len >= 3:
             e_thresh = float(np.percentile(energy[:min_len], 42))
-            voiced_mask = (f0[:min_len] > 70) & (f0[:min_len] < 355) & (energy[:min_len] >= e_thresh)
+            voiced_mask = (
+                (f0[:min_len] > 68)
+                & (f0[:min_len] < 345)
+                & (energy[:min_len] >= e_thresh)
+                & (flat_f[:min_len] < 0.025)
+            )
             voiced_f0 = f0[:min_len][voiced_mask]
             voiced_ratio = float(len(voiced_f0)) / float(min_len)
             if len(voiced_f0) >= 3:
@@ -194,35 +201,32 @@ def classify_gender_from_acoustics(
     vtl_female_hint = (avg_vtl >= 1.25) or (avg_cent >= 1850.0)
     vtl_male_hint = (0.0 < avg_vtl <= 0.95) or (avg_cent <= 1450.0)
 
-    # Clear Female register (>= 180 Hz)
-    if med_f0 >= 180.0:
-        # Guard against shouting tenor male (high pitch with strongly male VTL formant ratio & dark centroid)
-        if med_f0 < 200.0 and (0.0 < avg_vtl <= 0.90) and avg_cent < 1250.0:
-            return "uncertain", 0.54, "low", round(med_f0, 1)
-        conf = max(0.58, min(0.98, 0.78 + (med_f0 - 180.0) / 130.0 + dur_bonus))
+    # Clear Female register (>= 178 Hz)
+    if med_f0 >= 178.0:
+        conf = max(0.62, min(0.98, 0.78 + (med_f0 - 178.0) / 120.0 + dur_bonus))
         level = "high" if conf >= 0.78 else "medium"
         return "female", round(conf, 2), level, round(med_f0, 1)
 
-    # Clear Male register (<= 145 Hz)
-    if med_f0 <= 145.0:
-        conf = max(0.58, min(0.98, 0.78 + (145.0 - med_f0) / 100.0 + dur_bonus))
+    # Clear Male register (<= 150 Hz)
+    if med_f0 <= 150.0:
+        conf = max(0.62, min(0.98, 0.78 + (150.0 - med_f0) / 95.0 + dur_bonus))
         level = "high" if conf >= 0.78 else "medium"
         return "male", round(conf, 2), level, round(med_f0, 1)
 
-    # Ambiguous overlap zone (145 Hz - 180 Hz): require strong VTL agreement, else mark UNCERTAIN!
-    if 152.0 <= med_f0 <= 170.0:
+    # Ambiguous overlap zone (150 Hz - 178 Hz): mark UNCERTAIN -> requests manual review!
+    if 155.0 <= med_f0 <= 172.0:
         conf = round(max(0.38, min(0.58, 0.50 + dur_bonus)), 2)
         return "uncertain", conf, "low", round(med_f0, 1)
 
-    if med_f0 > 170.0:
-        if vtl_female_hint:
-            conf = round(max(0.62, min(0.77, 0.68 + dur_bonus)), 2)
+    if med_f0 > 172.0:
+        if avg_cent >= 1550.0:
+            conf = round(max(0.64, min(0.77, 0.68 + dur_bonus)), 2)
             return "female", conf, "medium", round(med_f0, 1)
         return "uncertain", 0.54, "low", round(med_f0, 1)
 
-    # 145 - 152 Hz: male-leaning
-    if vtl_male_hint or med_f0 <= 149.0:
-        conf = round(max(0.62, min(0.77, 0.68 + dur_bonus)), 2)
+    # 150 - 155 Hz: male-leaning
+    if avg_cent <= 1650.0:
+        conf = round(max(0.64, min(0.77, 0.68 + dur_bonus)), 2)
         return "male", conf, "medium", round(med_f0, 1)
     return "uncertain", 0.54, "low", round(med_f0, 1)
 
@@ -408,21 +412,22 @@ def assign_distinct_speaker_voices(
     from studio.voice_library import get_character, match_best_character_for_speaker
 
     used_char_ids: set[str] = set()
-    # Reserve already manually-overridden characters first so auto-matching picks distinct ones
+    # Reserve locked & manually-overridden characters first so auto-matching picks distinct ones
     for spk in speakers:
-        if spk.manual_override and spk.voice_character_id and not force_reassign:
+        if (spk.locked or (spk.manual_override and not force_reassign)) and spk.voice_character_id:
             used_char_ids.add(spk.voice_character_id)
 
     female_idx = 0
     male_idx = 0
 
     for spk in speakers:
-        if spk.manual_override and not force_reassign:
+        # Once locked, automatic processing MUST NEVER silently change the assignment!
+        if spk.locked or (spk.manual_override and not force_reassign):
             c_obj = get_character(spk.voice_character_id) if spk.voice_character_id else None
             spk.assigned_character_name = c_obj["name"] if c_obj else spk.assigned_character_name
             st, nr, rec = evaluate_speaker_compatibility(spk, c_obj)
             spk.assignment_status = st
-            spk.needs_review = nr
+            spk.needs_review = nr if not spk.locked else False
             if rec:
                 spk.recommendation = rec
             continue
