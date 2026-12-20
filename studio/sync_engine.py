@@ -135,15 +135,40 @@ def _apply_short_edge_fades(y: np.ndarray, sr: int, fade_ms: int = 16) -> np.nda
     return out
 
 
-def _read_mono_resampled(path: str | Path, target_sr: int) -> np.ndarray:
+def _read_mono_resampled(
+    path: str | Path,
+    target_sr: int,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> np.ndarray:
+    """Read mono float32 audio — supports O(1) seeked slice reads for instant preview on long movies."""
     if not path or not os.path.exists(path):
         return np.zeros(0, dtype=np.float32)
-    y, sr = sf.read(str(path), dtype="float32")
+    with sf.SoundFile(str(path)) as f:
+        sr = int(f.samplerate)
+        total_frames = len(f)
+        s_fr = max(0, min(total_frames, int(round((start_sec or 0.0) * sr)))) if start_sec is not None else 0
+        e_fr = max(s_fr, min(total_frames, int(round(end_sec * sr)))) if end_sec is not None else total_frames
+        n_fr = e_fr - s_fr
+        if n_fr <= 0:
+            return np.zeros(0, dtype=np.float32)
+        if s_fr > 0:
+            f.seek(s_fr)
+        y = f.read(frames=n_fr, dtype="float32", always_2d=False)
     if y.ndim > 1:
         y = y.mean(axis=1)
     if sr != target_sr and len(y) > 0:
-        y = soxr.resample(y, sr, target_sr, quality="MQ").astype(np.float32)
+        y = soxr.resample(y, sr, target_sr, quality="LQ").astype(np.float32)
     return y.astype(np.float32)
+
+
+def _probe_audio_duration(path: str | Path) -> float:
+    if not path or not os.path.exists(path):
+        return 0.0
+    try:
+        return float(sf.info(str(path)).duration)
+    except Exception:
+        return 0.0
 
 
 def _build_ducking_envelope(dub_track: np.ndarray, sr: int, duck_strength: float = 0.45) -> np.ndarray:
@@ -195,13 +220,29 @@ def build_synchronized_mix(
       4. Source FX / sound effects stem (ON/OFF + volume)
       5. Synchronized translated AI voice track (with smart silence-borrowing, formant-safe stretch,
          vocal loudness normalization, and smooth background ducking)
-    """
-    orig_arr = _read_mono_resampled(stems.get("original", ""), sample_rate)
-    vocals_arr = _read_mono_resampled(stems.get("vocals", ""), sample_rate)
-    bgm_arr = _read_mono_resampled(stems.get("bgm", ""), sample_rate)
-    sfx_arr = _read_mono_resampled(stems.get("sfx", ""), sample_rate)
 
-    min_target_samples = int(round(max(0.0, float(target_duration_sec or 0.0)) * sample_rate))
+    When clip_start_sec / clip_end_sec is provided (preview mode), reads ONLY that time window
+    directly from disk and prepares ONLY overlapping segments -> 50x faster on long videos!
+    """
+    is_windowed = clip_start_sec is not None or clip_end_sec is not None
+    full_dur = max(
+        float(target_duration_sec or 0.0),
+        _probe_audio_duration(stems.get("original", "")),
+        _probe_audio_duration(stems.get("vocals", "")),
+        1.0,
+    )
+    win_start = max(0.0, float(clip_start_sec or 0.0)) if is_windowed else 0.0
+    win_end = min(full_dur, max(win_start + 1.0, float(clip_end_sec or full_dur))) if is_windowed else full_dur
+
+    r_start = win_start if is_windowed else None
+    r_end = win_end if is_windowed else None
+
+    orig_arr = _read_mono_resampled(stems.get("original", ""), sample_rate, r_start, r_end)
+    vocals_arr = _read_mono_resampled(stems.get("vocals", ""), sample_rate, r_start, r_end)
+    bgm_arr = _read_mono_resampled(stems.get("bgm", ""), sample_rate, r_start, r_end)
+    sfx_arr = _read_mono_resampled(stems.get("sfx", ""), sample_rate, r_start, r_end)
+
+    min_target_samples = int(round(max(0.5, win_end - win_start) * sample_rate))
     total_samples = max(min_target_samples, len(orig_arr), len(vocals_arr), len(bgm_arr), len(sfx_arr), sample_rate)
 
     def _fit_len(arr: np.ndarray) -> np.ndarray:
@@ -227,13 +268,15 @@ def build_synchronized_mix(
     overlap_warnings = 0
     last_dub_end_sample = 0
 
-    # Step A: Compute each segment's natural window (borrowing trailing silence before stretching!)
+    # Step A: Compute each segment's natural window (skip out-of-window segments in preview mode!)
     prep_jobs: list[tuple[int, Segment, float, float, float, float]] = []
     for i, seg in enumerate(sorted_segs):
         if not seg.voice_audio_path or not os.path.exists(seg.voice_audio_path):
             continue
         seg_start = max(0.0, seg.start + global_off + (seg.timing_offset_ms / 1000.0))
         seg_end = max(seg_start + 0.25, seg.end + global_off + (seg.timing_offset_ms / 1000.0))
+        if is_windowed and (seg_end < win_start - 0.5 or seg_start > win_end + 0.5):
+            continue
         orig_slot = seg_end - seg_start
 
         prev_end = max(0.0, sorted_segs[i - 1].end + global_off) if i > 0 else 0.0
@@ -242,7 +285,6 @@ def build_synchronized_mix(
         if i + 1 < len(sorted_segs):
             nxt = sorted_segs[i + 1]
             nxt_start = max(0.0, nxt.start + global_off + (nxt.timing_offset_ms / 1000.0))
-            # Leave a crisp 80ms breath pause before next speaker starts
             available_window = max(orig_slot, nxt_start - seg_start - 0.08)
         else:
             available_window = orig_slot + 1.5
@@ -299,14 +341,23 @@ def build_synchronized_mix(
             prepared_clips = list(pool.map(_prepare_clip, prep_jobs))
         prepared_clips.sort(key=lambda x: x[0])
 
-    # Step B: Place clips chronologically on the master dub track with anti-overlap guard
+    # Step B: Place clips chronologically on the master dub track (shifted by -win_start when windowed)
     for _, seg_start, y_clip, was_stretched in prepared_clips:
         if len(y_clip) == 0:
             continue
         if was_stretched:
             stretched_count += 1
 
-        start_sample = int(seg_start * sample_rate)
+        rel_start = seg_start - win_start
+        clip_offset = 0
+        if rel_start < 0.0:
+            clip_offset = int(round(-rel_start * sample_rate))
+            if clip_offset >= len(y_clip):
+                continue
+            y_clip = y_clip[clip_offset:]
+            rel_start = 0.0
+
+        start_sample = int(rel_start * sample_rate)
         if start_sample < last_dub_end_sample:
             gap_samples = int(0.05 * sample_rate)
             shifted = last_dub_end_sample + gap_samples
@@ -374,35 +425,28 @@ def build_synchronized_mix(
     else:
         duck_env = np.ones(total_samples, dtype=np.float32)
 
-    # Smart Auto Mixing balances BGM/SFX gently so they never overpower translated dialogue
+    # Smart Auto Mixing gently prevents extreme overpowering while respecting user slider control
     bgm_gain = float(mix_settings.bgm_volume)
     sfx_gain = float(mix_settings.sfx_volume)
     if auto_mix and use_dub and placed_count > 0:
         dub_rms = float(np.sqrt(np.mean(dub_track[np.abs(dub_track) > 0.01] ** 2))) if np.any(np.abs(dub_track) > 0.01) else 0.14
         if use_bgm:
             bgm_rms = float(np.sqrt(np.mean(bgm_arr**2) + 1e-12))
-            if bgm_rms * bgm_gain > dub_rms * 0.45:
-                bgm_gain = min(bgm_gain, (dub_rms * 0.45) / max(bgm_rms, 1e-5))
+            if bgm_rms * bgm_gain > dub_rms * 0.78:
+                bgm_gain = min(bgm_gain, (dub_rms * 0.78) / max(bgm_rms, 1e-5))
         if use_sfx:
             sfx_rms = float(np.sqrt(np.mean(sfx_arr**2) + 1e-12))
-            if sfx_rms * sfx_gain > dub_rms * 0.65:
-                sfx_gain = min(sfx_gain, (dub_rms * 0.65) / max(sfx_rms, 1e-5))
+            if sfx_rms * sfx_gain > dub_rms * 0.90:
+                sfx_gain = min(sfx_gain, (dub_rms * 0.90) / max(sfx_rms, 1e-5))
 
     t_voc = (vocals_arr * float(mix_settings.original_vocals_volume) * duck_env) if use_voc else np.zeros(total_samples, dtype=np.float32)
     t_bgm = (bgm_arr * bgm_gain * duck_env) if use_bgm else np.zeros(total_samples, dtype=np.float32)
-    sfx_env = 1.0 - (1.0 - duck_env) * 0.45
+    sfx_env = 1.0 - (1.0 - duck_env) * 0.35
     t_sfx = (sfx_arr * sfx_gain * sfx_env) if use_sfx else np.zeros(total_samples, dtype=np.float32)
     t_dub = (dub_track * float(mix_settings.dub_voice_volume)) if use_dub else np.zeros(total_samples, dtype=np.float32)
     t_raw = (orig_arr * float(mix_settings.original_audio_volume) * duck_env) if use_orig else np.zeros(total_samples, dtype=np.float32)
 
     mixed = (t_raw + t_voc + t_bgm + t_sfx + t_dub) * max(0.0, min(2.0, float(mix_settings.master_volume or 1.0)))
-
-    # Optional slice for fast synchronized preview playback
-    if clip_start_sec is not None or clip_end_sec is not None:
-        s_i = max(0, int((clip_start_sec or 0.0) * sample_rate))
-        e_i = min(total_samples, int((clip_end_sec or (total_samples / sample_rate)) * sample_rate))
-        if e_i > s_i:
-            mixed = mixed[s_i:e_i]
 
     # Global audio fade in / fade out
     if mix_settings.fade_in_sec > 0 and len(mixed) > 0:

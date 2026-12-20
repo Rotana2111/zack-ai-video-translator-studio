@@ -24,6 +24,7 @@ from studio.hardware import check_hf_model_cached, recommend_hardware_config, up
 from studio.logging_utils import get_logger
 from studio.media_engine import run_ffmpeg_simple
 from studio.models import AppSettings, Segment, SpeakerProfile, VoiceTemplate
+from studio.media_engine import unload_demucs_model
 from studio.transcription_engine import unload_whisper_model
 
 log = get_logger("voice")
@@ -166,6 +167,7 @@ def get_voxcpm2_model(settings: AppSettings, force_cpu: bool = False):
         rec = recommend_hardware_config()
         if rec.get("unload_whisper_before_voxcpm2", True):
             unload_whisper_model()
+        unload_demucs_model()
 
         if _VOX_MODEL is not None:
             _VOX_MODEL = None

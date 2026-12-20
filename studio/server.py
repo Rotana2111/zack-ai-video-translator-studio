@@ -41,6 +41,7 @@ from studio.media_engine import (
     extract_audio_wav,
     extract_waveform_peaks,
     separate_stems,
+    unload_demucs_model,
 )
 from studio.models import (
     AppSettings,
@@ -400,6 +401,7 @@ def api_download_model(req: ModelDownloadReq):
 @app.post("/api/system/models/unload")
 def api_unload_models():
     unload_whisper_model()
+    unload_demucs_model()
     unload_voxcpm2_model()
     return {"status": "unloaded"}
 
@@ -1499,8 +1501,11 @@ def api_preview_audio_mix(project_id: str, req: PreviewMixReq):
         sample_rate=int(settings.audio_sample_rate or 24000),
         use_demucs=proj.audio_mix.use_demucs,
         expected_duration=proj.video.duration,
+        separation_model=proj.audio_mix.separation_model,
     )
     proj.stems_ready = True
+    if stems.get("report"):
+        proj.separation_report = stems["report"]
     preview_wav = folders["preview"] / "synced_mix_preview.wav"
     _, stats = build_synchronized_mix(
         proj.segments,

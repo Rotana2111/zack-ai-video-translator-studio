@@ -1564,8 +1564,10 @@ window.StudioViews = (function () {
           }
         </div>
         <div class="toolbar-group">
+          <span class="tag ${rep.method === "hdemucs_neural" ? "tag-ok" : "tag-warn"}" title="Current 3-Stem Separation Engine">${rep.method === "hdemucs_neural" ? "🧠 HDemucs Neural" : rep.method ? `⚡ ${esc(rep.method)}` : "Stems Not Separated"}</span>
+          <button class="btn btn-sm" id="ae-quick-sep" title="Separate Original Dialogue, Background Music & SFX cleanly using HDemucs Neural GPU">🎛 Separate Stems</button>
           <button class="btn btn-sm" id="ae-ab-orig" title="Play untouched Original video audio">▶ A: Original</button>
-          <button class="btn btn-sm btn-primary" id="ae-prev" title="Preview synchronized Translated Mix">🎧 B: Dubbed Mix</button>
+          <button class="btn btn-sm btn-primary" id="ae-prev" title="Preview 20s Dubbed Mix from current video playhead">🎧 B: Dubbed Mix</button>
           <button class="btn btn-sm" id="ae-save">💾 Save</button>
         </div>
       </div>
@@ -1742,9 +1744,29 @@ window.StudioViews = (function () {
       fade_out_sec: parseFloat(document.getElementById("ae-fo").value) || 0,
     });
 
-    document.getElementById("ae-master").oninput = (e) => {
+    const bindRangeLabel = (inputId) => {
+      const inp = document.getElementById(inputId);
+      if (!inp) return;
+      const lbl = inp.nextElementSibling;
+      inp.oninput = () => {
+        if (lbl) lbl.textContent = `${Math.round(parseFloat(inp.value || 0) * 100)}%`;
+      };
+      inp.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
+    };
+    ["ae-voc-v", "ae-dub-v", "ae-bgm-v", "ae-sfx-v"].forEach(bindRangeLabel);
+
+    const masterInp = document.getElementById("ae-master");
+    masterInp.oninput = (e) => {
       document.getElementById("ae-master-lbl").textContent = `${Math.round(parseFloat(e.target.value) * 100)}%`;
     };
+    masterInp.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
+
+    // Auto-save track checkboxes & mode selects immediately so changes stay synced with Export & Preview!
+    ["ae-mmode", "ae-voc", "ae-voc-dn", "ae-dub", "ae-duck", "ae-norm", "ae-bgm", "ae-bgm-loop", "ae-sfx", "ae-orig", "ae-sep-model", "ae-sync"].forEach((id) => {
+      const node = document.getElementById(id);
+      if (node) node.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
+    });
+
     el.querySelectorAll("[data-mute]").forEach((b) => {
       b.onclick = async () => {
         const key = `${b.dataset.mute}_muted`;
@@ -1762,33 +1784,45 @@ window.StudioViews = (function () {
         renderAudioEditor(el, state);
       };
     });
+    const runSepNow = async () => {
+      const model = document.getElementById("ae-sep-model")?.value || p.audio_mix.separation_model || "auto";
+      const job = await A().api(`/api/projects/${p.id}/audio/separate`, { method: "POST", body: { separation_model: model, force_recompute: true } });
+      A().trackJob(job);
+    };
     el.querySelectorAll("[data-sprev]").forEach((b) => {
       b.onclick = async () => {
         const stemsInfo = await A().api(`/api/projects/${p.id}/audio/stems`);
         const info = stemsInfo.stems?.[b.dataset.sprev];
-        if (!info?.exists) { A().toast("Run 'Separate / Retry Stems' first.", "warn"); return; }
-        A().playAudioUrl(info.audio_url, `Stem: ${b.dataset.sprev.toUpperCase()}`);
+        if (!info?.exists) {
+          A().toast("Separating Original Dialogue, BGM & SFX stems now...", "info");
+          await runSepNow();
+          return;
+        }
+        // Always bust cache so re-separated stems play fresh immediately!
+        A().playAudioUrl(`${info.audio_url}&_t=${Date.now()}`, `Stem: ${b.dataset.sprev.toUpperCase()}`);
       };
     });
     document.getElementById("ae-ab-orig").onclick = async () => {
       const stemsInfo = await A().api(`/api/projects/${p.id}/audio/stems`);
-      if (stemsInfo.stems?.original?.exists) A().playAudioUrl(stemsInfo.stems.original.audio_url, "A: Original Source Audio");
-      else A().playAudioUrl(`/api/projects/${p.id}/audio/range-preview?start_sec=0&end_sec=20`, "A: Original Source Audio");
+      if (stemsInfo.stems?.original?.exists) A().playAudioUrl(`${stemsInfo.stems.original.audio_url}&_t=${Date.now()}`, "A: Original Source Audio");
+      else A().playAudioUrl(`/api/projects/${p.id}/audio/range-preview?start_sec=0&end_sec=20&_t=${Date.now()}`, "A: Original Source Audio");
     };
-    document.getElementById("ae-run-sep").onclick = async () => {
-      const model = document.getElementById("ae-sep-model").value;
-      const job = await A().api(`/api/projects/${p.id}/audio/separate`, { method: "POST", body: { separation_model: model, force_recompute: true } });
-      A().trackJob(job);
-    };
+    document.getElementById("ae-quick-sep").onclick = runSepNow;
+    document.getElementById("ae-run-sep").onclick = runSepNow;
     document.getElementById("ae-save").onclick = async () => { await A().saveProjectConfig({ audio_mix: readMix() }); A().toast("Audio mixer saved!", "ok"); };
     document.getElementById("ae-prev").onclick = async (e) => {
       e.target.disabled = true;
       try {
         await A().saveProjectConfig({ audio_mix: readMix() });
-        const res = await A().api(`/api/projects/${p.id}/audio/preview-mix`, { method: "POST", body: { start_sec: 0, end_sec: 20 } });
+        const vid = document.getElementById("studio-video");
+        const curT = vid && Number.isFinite(vid.currentTime) ? Math.max(0, Math.floor(vid.currentTime)) : 0;
+        const dur = p.video?.duration || 20;
+        const startSec = curT + 2 < dur ? curT : 0;
+        const endSec = Math.min(dur, startSec + 20);
+        const res = await A().api(`/api/projects/${p.id}/audio/preview-mix`, { method: "POST", body: { start_sec: startSec, end_sec: endSec } });
         state.lastMixStats = res.stats;
         renderAudioEditor(el, state);
-        document.getElementById("ae-slot").innerHTML = `<div class="inline-player-wrap"><audio controls autoplay src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
+        document.getElementById("ae-slot").innerHTML = `<div class="inline-player-wrap"><span class="small muted">Mix ${A().formatDuration(startSec)}–${A().formatDuration(endSec)}</span><audio controls autoplay src="${res.audio_url}&_t=${Date.now()}"></audio></div>`;
       } catch (err) { A().toast(err.message, "err"); }
       finally { e.target.disabled = false; }
     };
@@ -1933,6 +1967,10 @@ window.StudioViews = (function () {
       sfx_enabled: document.getElementById("ex-sfx").checked,
       bgm_enabled: document.getElementById("ex-bgm").checked,
       dub_voice_enabled: document.getElementById("ex-dub").checked,
+    });
+    ["ex-ov", "ex-dub", "ex-bgm", "ex-sfx"].forEach((id) => {
+      const cb = document.getElementById(id);
+      if (cb) cb.onchange = () => A().saveProjectConfig({ audio_mix: collectMix() });
     });
 
     document.getElementById("ex-pdir").onclick = async () => { const d = await A().api("/api/dialogs/pick-folder"); if (d.path) document.getElementById("ex-dir").value = d.path; };

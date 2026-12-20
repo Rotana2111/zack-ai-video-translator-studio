@@ -516,8 +516,11 @@ class PipelineManager:
                 sample_rate=int(settings.audio_sample_rate or 24000),
                 use_demucs=project.audio_mix.use_demucs,
                 expected_duration=project.video.duration,
+                separation_model=project.audio_mix.separation_model,
             )
             project.stems_ready = True
+            if stems.get("report"):
+                project.separation_report = stems["report"]
 
             # 3. Synchronize & mix 5-track audio
             self._update_job(job_id, stage="mixing", progress=50.0, message="Synchronizing voices & mixing audio tracks...")
@@ -628,8 +631,11 @@ class PipelineManager:
                 sample_rate=int(settings.audio_sample_rate or 24000),
                 use_demucs=project.audio_mix.use_demucs,
                 expected_duration=project.video.duration,
+                separation_model=project.audio_mix.separation_model,
             )
             project.stems_ready = True
+            if stems.get("report"):
+                project.separation_report = stems["report"]
             wav_16k = folders["audio"] / "original_16k.wav"
             if not wav_16k.exists():
                 extract_audio_wav(project.video.source_path, wav_16k, sample_rate=16000, channels=1)
