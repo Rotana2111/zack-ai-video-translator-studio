@@ -76,6 +76,65 @@ def has_rubberband_filter() -> bool:
         return False
 
 
+def probe_audio_duration_exact(file_path: str | Path) -> float:
+    """
+    Measure the EXACT decoded audio duration in seconds using FFprobe (or soundfile frame count for WAV).
+    NEVER estimates duration from text length or character count!
+    """
+    if not file_path or not os.path.exists(file_path):
+        return 0.0
+    p = Path(file_path)
+    # 1. For PCM WAV files, soundfile reads exact sample count / samplerate in <0.5ms
+    if p.suffix.lower() == ".wav":
+        try:
+            info = sf.info(str(p))
+            if info.samplerate > 0 and info.frames > 0:
+                return round(float(info.frames) / float(info.samplerate), 4)
+        except Exception:
+            pass
+    # 2. Authoritative FFprobe measurement (works for MP4, MKV, MP3, AAC, WAV, FLAC, etc.)
+    try:
+        ensure_ffmpeg()
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=duration:format=duration",
+            "-of",
+            "json",
+            str(p),
+        ]
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=_NO_WINDOW,
+        )
+        if res.returncode == 0:
+            data = json.loads(res.stdout or "{}")
+            streams = data.get("streams") or []
+            if streams and streams[0].get("duration") not in (None, "N/A"):
+                return round(float(streams[0]["duration"]), 4)
+            fmt_dur = (data.get("format") or {}).get("duration")
+            if fmt_dur not in (None, "N/A"):
+                return round(float(fmt_dur), 4)
+    except Exception as exc:
+        log.debug("ffprobe audio duration check failed for %s: %s", p, exc)
+    # Fallback to soundfile if non-wav readable
+    try:
+        info = sf.info(str(p))
+        return round(float(info.duration), 4)
+    except Exception:
+        return 0.0
+
+
 def probe_video(video_path: str) -> VideoMetadata:
     """Inspect a video/audio file with FFprobe and validate it is readable (not corrupted)."""
     ensure_ffmpeg()

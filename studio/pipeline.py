@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from studio.audio_qc import build_audio_qc_report
+from studio.audio_qc import build_audio_qc_report, verify_exported_media_sync
 from studio.autofit_engine import analyze_project_autofit_status, autofit_project_segments
 from studio.cache_manager import (
     clear_current_project_data,
@@ -565,6 +565,31 @@ class PipelineManager:
                 )
                 save_project(project)
 
+            # 1B. Automatically run measured Khmer Auto-Fit before mixing when sync_mode == 'auto'
+            if project.audio_mix.dub_voice_enabled and project.audio_mix.sync_mode == "auto":
+                status_pre = analyze_project_autofit_status(project)
+                need_fit_ids = [
+                    r["segment_id"]
+                    for r in status_pre.get("segments", [])
+                    if r["status"] == "OVERFLOW" and not r.get("has_adjusted_audio")
+                ]
+                if need_fit_ids:
+                    self._update_job(
+                        job_id,
+                        stage="autofit",
+                        progress=38.0,
+                        message=f"Auto-fitting {len(need_fit_ids)} long dialogue segment(s) to timing windows...",
+                    )
+                    tpl_map = {t.id: t for t in list_voice_templates()}
+                    autofit_project_segments(
+                        project,
+                        settings=settings,
+                        templates_map=tpl_map,
+                        segment_ids=need_fit_ids,
+                        cancel_check=cancel_ev.is_set,
+                    )
+                    save_project(project)
+
             # 2. Ensure cached stems exist
             self._update_job(job_id, stage="stems", progress=42.0, message="Preparing separated audio stems (cached)...")
             stems = separate_stems(
@@ -579,7 +604,7 @@ class PipelineManager:
             if stems.get("report"):
                 project.separation_report = stems["report"]
 
-            # 3. Synchronize & mix 5-track audio
+            # 3. Synchronize & mix 5-track audio with unified timeline scheduler & per-segment diagnostics
             self._update_job(job_id, stage="mixing", progress=50.0, message="Synchronizing voices & mixing audio tracks...")
             mixed_wav = folders["audio"] / "mixed_master.wav"
             _, sync_stats = build_synchronized_mix(
@@ -590,6 +615,15 @@ class PipelineManager:
                 sample_rate=int(settings.audio_sample_rate or 24000),
                 target_duration_sec=project.video.duration,
                 expected_voices_dir=folders["voices"],
+                diagnostics_json_path=folders["project_data"] / "timeline_diagnostics.json",
+            )
+            # Re-write subtitles AFTER unified timeline scheduling so SRT/ASS/VTT match exported audio 1:1!
+            sub_paths = write_project_subtitles(
+                folders["subtitles"],
+                project.segments,
+                project.subtitles,
+                project.video.width,
+                project.video.height,
             )
             qc_report = build_audio_qc_report(
                 project,
@@ -638,18 +672,37 @@ class PipelineManager:
                     shutil.copyfile(sub_paths[ext_l], sub_dest)
                     sub_exports.append(str(sub_dest))
 
+            # 5. Post-FFmpeg Export Verification: reopen actual rendered file & verify audio timeline sync!
+            self._update_job(job_id, stage="verifying", progress=98.0, message="Reopening exported file to verify audio duration & sync...")
+            export_verification = verify_exported_media_sync(
+                dest_file,
+                project,
+                timeline_schedule=sync_stats.get("timeline_schedule", []),
+            )
+            try:
+                import json as _json
+
+                (folders["project_data"] / "export_verification.json").write_text(
+                    _json.dumps(export_verification, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+
             rec = register_export(project, str(dest_file), fmt, project.render.profile)
             project.status = "rendered"
             project.last_completed_stage = "rendered"
             save_project(project)
 
             elapsed = round(time.time() - t0, 1)
-            self._update_job(job_id, progress=100.0, message=f"Export complete in {elapsed}s: {dest_file.name}")
+            ver_tag = "Verified OK" if export_verification.get("passed") else f"Sync warnings: {len(export_verification.get('failures', []))}"
+            self._update_job(job_id, progress=100.0, message=f"Export complete in {elapsed}s ({ver_tag}): {dest_file.name}")
             return {
                 "export": rec.model_dump(),
                 "subtitle_exports": sub_exports,
                 "sync_stats": sync_stats,
                 "qc_report": qc_report,
+                "export_verification": export_verification,
                 "elapsed_sec": elapsed,
             }
 

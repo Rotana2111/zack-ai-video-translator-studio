@@ -1,26 +1,23 @@
 """
-Auto-Fit Long Khmer Speech Duration Engine.
+Real Measured Closed-Loop Auto-Fit Long Khmer Speech Duration Engine.
 
-Automatically fits long Khmer (and multilingual) generated speech into the actual
-available dialogue timing window WITHOUT cutting words, clipping Khmer syllables,
-overlapping speakers, or producing robotic/chipmunk voices.
-
-Adjustment order (strictly progressive, stops as soon as speech fits naturally):
-  1. Remove unnecessary dead air at beginning & end (Khmer-safe -46 dB / 65 ms breath pad)
-  2. Optimize ONLY unnatural internal pauses between phrases (>= 240 ms -> ~110 ms with 12 ms crossfade)
-  3. Apply gentle natural native TTS speaking-rate adjustment within preset speed cap
-  4. Regenerate with slightly faster native speaking rate when supported (Primary Edge-TTS)
-  5. Apply formant-preserving high-quality librubberband time-stretching as final adjustment
-
-Configurable speed limits (combined native rate * stretch NEVER exceeds preset cap):
-  - natural:  1.05x
-  - balanced: 1.10x
-  - maximum:  1.15x (default)
+Design guarantees:
+  - ALWAYS measures actual decoded WAV/MP3 duration via FFprobe/soundfile (`probe_audio_duration_exact`).
+  - NEVER estimates duration from character count or assumes requested speed == achieved speed.
+  - Segments long Khmer dialogue at meaningful Khmer phrase/sentence boundaries without ever
+    splitting a Khmer word or syllable cluster, preserving 100% of translated words in order.
+  - Iteratively runs:
+      A. Khmer-safe leading/trailing silence trim (-46 dB / 55 ms) -> MEASURE
+      B. Phrase-level internal pause tightening (>= 200 ms -> ~90 ms) -> MEASURE
+      C. Iterative native TTS speaking-rate regeneration (Edge-TTS, phrase-segmented for long Khmer) -> MEASURE
+      D. Iterative pitch-preserving librubberband time-stretch capped strictly by MEASURED speed -> MEASURE
+  - NEVER hides impossible timing, NEVER truncates words, NEVER fakes MATCHED!
 """
 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,16 +28,23 @@ import soxr
 from studio.assignment_manager import resolve_and_validate_segment
 from studio.cache_manager import compute_text_hash
 from studio.logging_utils import get_logger
-from studio.models import AppSettings, Project, Segment, SpeakerProfile, VoiceTemplate
+from studio.media_engine import probe_audio_duration_exact, run_ffmpeg_simple
+from studio.models import AppSettings, Project, Segment, VoiceTemplate
 from studio.sync_engine import _apply_short_edge_fades, polish_vocal_clip, time_stretch_audio
 
 log = get_logger("autofit")
 
 AUTOFIT_PRESETS: dict[str, dict[str, Any]] = {
-    "natural": {"label": "Natural (Max 1.05x)", "max_speed": 1.05, "max_native_rate_pct": 5},
-    "balanced": {"label": "Balanced (Max 1.10x)", "max_speed": 1.10, "max_native_rate_pct": 9},
-    "maximum": {"label": "Maximum (Max 1.15x)", "max_speed": 1.15, "max_native_rate_pct": 12},
+    "natural": {"label": "Natural (Max 1.05x)", "max_speed": 1.05, "max_native_rate_pct": 6},
+    "balanced": {"label": "Balanced (Max 1.10x)", "max_speed": 1.10, "max_native_rate_pct": 10},
+    "maximum": {"label": "Maximum (Max 1.15x)", "max_speed": 1.15, "max_native_rate_pct": 14},
 }
+
+# Khmer dependent vowels, signs & coeng subscript — NEVER split immediately before these!
+_KHMER_NON_STARTER = re.compile(r"^[\u17B6-\u17D3\u17DD]")
+_KHMER_CONNECTOR_SPLIT = re.compile(
+    r"\s+(?=(?:ហើយ|ប៉ុន្តែ|ព្រោះ|ដើម្បី|ដែល|បើ|ដូច្នេះ|តែ|ឬ|និង|ទោះបី|ខណៈ|ពេល|បន្ទាប់មក|ដូចនេះ))"
+)
 
 
 def get_autofit_preset_config(preset: str | None) -> dict[str, Any]:
@@ -49,7 +53,74 @@ def get_autofit_preset_config(preset: str | None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Exact Dialogue Timing Window Detection (Never assumes video.duration!)
+# 1. Khmer-Safe Natural Sentence & Phrase Segmentation (Requirement 4)
+# ---------------------------------------------------------------------------
+def split_khmer_natural_phrases(text: str, max_phrase_chars: int = 72) -> list[str]:
+    """
+    Split long Khmer (or multilingual) dialogue into natural spoken phrases at meaningful
+    sentence/clause boundaries WITHOUT ever cutting inside a Khmer word or syllable cluster.
+    Preserves 100% of translated words in exact original order.
+    """
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean or len(clean) <= max_phrase_chars:
+        return [clean] if clean else []
+
+    # Level 1: Split on sentence terminators (។ ៕ . ! ?)
+    raw_sentences = [s.strip() for s in re.split(r"(?<=[។៕.!?])\s*", clean) if s.strip()]
+    phrases: list[str] = []
+
+    for sent in raw_sentences:
+        if len(sent) <= max_phrase_chars:
+            phrases.append(sent)
+            continue
+
+        # Level 2: Split on comma/semicolon pauses
+        clauses = [c.strip() for c in re.split(r"(?<=[,،;؛:])\s*", sent) if c.strip()]
+        for cl in clauses:
+            if len(cl) <= max_phrase_chars:
+                phrases.append(cl)
+                continue
+
+            # Level 3: Split at safe whitespace-preceded Khmer discourse connectors
+            sub_parts = [p.strip() for p in _KHMER_CONNECTOR_SPLIT.split(cl) if p.strip()]
+            buf = ""
+            for sp in sub_parts:
+                if not buf:
+                    buf = sp
+                elif len(buf) + 1 + len(sp) <= max_phrase_chars:
+                    buf = f"{buf} {sp}"
+                else:
+                    phrases.append(buf)
+                    buf = sp
+            if buf:
+                # Level 4: If still very long & has spaces, split ONLY at space boundaries where next char is NOT a Khmer combining mark
+                while len(buf) > max_phrase_chars * 1.45 and " " in buf:
+                    space_positions = [
+                        m.start()
+                        for m in re.finditer(r"\s+", buf)
+                        if 18 <= m.start() <= len(buf) - 12
+                        and not _KHMER_NON_STARTER.match(buf[m.end() : m.end() + 2])
+                    ]
+                    if not space_positions:
+                        break
+                    cut = min(space_positions, key=lambda idx: abs(idx - max_phrase_chars))
+                    phrases.append(buf[:cut].strip())
+                    buf = buf[cut:].strip()
+                if buf:
+                    phrases.append(buf)
+
+    # Merge tiny trailing fragments (< 14 chars) back into previous phrase so rhythm stays natural
+    merged: list[str] = []
+    for ph in phrases:
+        if merged and len(ph) < 14 and len(merged[-1]) + len(ph) + 1 <= int(max_phrase_chars * 1.3):
+            merged[-1] = f"{merged[-1]} {ph}".strip()
+        else:
+            merged.append(ph)
+    return merged or [clean]
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact Dialogue Timing Window Detection (Single Seconds Timebase)
 # ---------------------------------------------------------------------------
 def compute_segment_timing_windows(
     segments: list[Segment],
@@ -59,7 +130,7 @@ def compute_segment_timing_windows(
     global_offset_ms: int = 0,
 ) -> dict[int, dict[str, float | bool]]:
     """
-    Calculate exact per-segment timing windows using real dialogue boundaries:
+    Calculate exact per-segment timing windows in seconds using actual dialogue boundaries:
       available_duration = next_dialogue_start - current_dialogue_start - safety_margin
     Never assumes the entire remaining video duration is available speech time.
     """
@@ -72,57 +143,52 @@ def compute_segment_timing_windows(
     for i, seg in enumerate(ordered):
         cur_start = max(0.0, seg.start + g_off + (seg.timing_offset_ms / 1000.0))
         cur_end = max(cur_start + 0.15, seg.end + g_off + (seg.timing_offset_ms / 1000.0))
-        orig_dur = round(cur_end - cur_start, 3)
+        orig_dur = round(cur_end - cur_start, 4)
 
         if i + 1 < len(ordered):
             nxt = ordered[i + 1]
             nxt_start = max(cur_start + 0.15, nxt.start + g_off + (nxt.timing_offset_ms / 1000.0))
-            raw_gap_to_next = nxt_start - cur_end
-            # Actual available audio window respecting next speaker's start time & safety margin
-            if allow_gap_extension and raw_gap_to_next > margin_sec:
-                # Cap borrowed silent tail to <= 2.2s so dialogue stays anchored to its scene
-                usable_gap = min(2.2, raw_gap_to_next - margin_sec)
-                avail_dur = round(max(0.25, orig_dur + usable_gap), 3)
+            raw_window = max(0.20, nxt_start - cur_start - margin_sec)
+            if allow_gap_extension:
+                # Cap borrowed silent gap at +2.2s beyond orig_end while strictly staying before nxt_start - margin
+                avail_dur = round(min(raw_window, orig_dur + 2.2), 4)
             else:
-                # Respect next_start strictly so different speakers never overlap
-                avail_dur = round(max(0.25, min(orig_dur, max(0.25, nxt_start - cur_start - margin_sec))), 3)
+                avail_dur = round(min(orig_dur, raw_window), 4)
             has_next = True
-            next_start_out = round(nxt_start, 3)
+            next_start_out = round(nxt_start, 4)
         else:
-            # Final segment: NEVER assume full remaining video duration! Allow at most +1.5s natural tail
             max_tail = min(1.5, max(0.0, vid_dur - cur_end)) if vid_dur > cur_end else 0.8
-            avail_dur = round(orig_dur + (max_tail if allow_gap_extension else 0.0), 3)
+            avail_dur = round(orig_dur + (max_tail if allow_gap_extension else 0.0), 4)
             has_next = False
-            next_start_out = round(min(vid_dur, cur_end + max_tail) if vid_dur > 0 else cur_end + max_tail, 3)
+            next_start_out = round(min(vid_dur, cur_end + max_tail) if vid_dur > 0 else cur_end + max_tail, 4)
 
-        # Also measure safe lead-in silence before current segment (never encroaching on previous segment)
         if i > 0:
             prev_end = max(0.0, ordered[i - 1].end + g_off + (ordered[i - 1].timing_offset_ms / 1000.0))
-            safe_lead_in = round(min(0.10, max(0.0, cur_start - prev_end - margin_sec)), 3)
+            safe_lead_in = round(min(0.10, max(0.0, cur_start - prev_end - margin_sec)), 4)
         else:
-            safe_lead_in = round(min(0.10, cur_start), 3)
+            safe_lead_in = round(min(0.10, cur_start), 4)
 
         windows[seg.id] = {
-            "start": round(cur_start, 3),
-            "end": round(cur_end, 3),
+            "start": round(cur_start, 4),
+            "end": round(cur_end, 4),
             "orig_duration": orig_dur,
             "next_start": next_start_out,
             "has_next": has_next,
-            "safety_margin_sec": round(margin_sec, 3),
+            "safety_margin_sec": round(margin_sec, 4),
             "safe_lead_in_sec": safe_lead_in,
-            "available_duration": avail_dur,
-            "silent_gap_after_sec": round(max(0.0, next_start_out - cur_end), 3),
+            "available_duration": max(0.20, avail_dur),
+            "silent_gap_after_sec": round(max(0.0, next_start_out - cur_end), 4),
         }
     return windows
 
 
 # ---------------------------------------------------------------------------
-# 2. Khmer-Safe Audio Trim & Phrase-Level Internal Pause Optimization
+# 3. Khmer-Safe Edge Trim & Phrase-Level Internal Pause Optimization
 # ---------------------------------------------------------------------------
-def khmer_safe_trim_edges(y: np.ndarray, sr: int, threshold_db: float = -46.0, pad_ms: int = 65) -> tuple[np.ndarray, float]:
+def khmer_safe_trim_edges(y: np.ndarray, sr: int, threshold_db: float = -46.0, pad_ms: int = 55) -> tuple[np.ndarray, float]:
     """
     Remove unnecessary dead air at start/end while preserving soft Khmer vowels,
-    aspirated consonants, and final syllable releases (-46 dB + 65 ms breath pad).
+    aspirated consonants, and final syllable releases (-46 dB + 55 ms breath pad).
     Returns (trimmed_audio, seconds_saved).
     """
     if len(y) < int(sr * 0.15):
@@ -139,22 +205,21 @@ def khmer_safe_trim_edges(y: np.ndarray, sr: int, threshold_db: float = -46.0, p
     e_idx = min(len(y), int(active[-1]) + pad)
     trimmed = y[s_idx:e_idx]
     saved = max(0.0, (len(y) - len(trimmed)) / float(sr))
-    return trimmed.astype(np.float32), round(saved, 3)
+    return trimmed.astype(np.float32), round(saved, 4)
 
 
 def optimize_khmer_phrase_pauses(
     y: np.ndarray,
     sr: int,
     target_duration_sec: float,
-    min_pause_ms: int = 230,
-    keep_pause_ms: int = 105,
+    min_pause_ms: int = 200,
+    keep_pause_ms: int = 90,
     silence_db: float = -42.0,
 ) -> tuple[np.ndarray, float]:
     """
-    Optimize ONLY genuine unnatural pauses between spoken phrases (>= 230 ms below -42 dB RMS)
-    down to a natural ~105 ms breath using smooth 12 ms equal-power crossfades.
+    Tighten ONLY genuine unnatural internal pauses (>= 200 ms below -42 dB RMS) down to
+    ~90 ms natural breath pauses using smooth 12 ms equal-power crossfades.
     NEVER cuts active speech, Khmer syllables, or consonants!
-    Returns (optimized_audio, seconds_saved).
     """
     cur_dur = len(y) / float(max(1, sr))
     if cur_dur <= target_duration_sec or len(y) < int(sr * 0.6):
@@ -166,7 +231,7 @@ def optimize_khmer_phrase_pauses(
 
     hop = max(1, int(sr * 0.01))  # 10 ms frame resolution
     n_fr = len(y) // hop
-    if n_fr < 40:
+    if n_fr < 35:
         return y, 0.0
 
     frames = y[: n_fr * hop].reshape(n_fr, hop)
@@ -174,10 +239,9 @@ def optimize_khmer_phrase_pauses(
     thresh = peak * (10.0 ** (silence_db / 20.0))
     is_silent = rms < thresh
 
-    min_pause_fr = max(12, int(round(min_pause_ms / 10.0)))
-    keep_pause_fr = max(6, int(round(keep_pause_ms / 10.0)))
+    min_pause_fr = max(10, int(round(min_pause_ms / 10.0)))
+    keep_pause_fr = max(5, int(round(keep_pause_ms / 10.0)))
 
-    # Identify strictly internal silent spans (leave speech onset/offset untouched)
     silent_runs: list[tuple[int, int]] = []
     i = 0
     while i < n_fr:
@@ -199,7 +263,6 @@ def optimize_khmer_phrase_pauses(
     if total_reducible <= 0.02:
         return y, 0.0
 
-    # Only trim as much pause as needed (proportional compression if pauses are ample)
     trim_ratio = min(1.0, need_to_save / max(total_reducible, 1e-5))
     xfade_n = max(8, int(sr * 0.012))  # 12 ms smooth crossfade
 
@@ -222,7 +285,6 @@ def optimize_khmer_phrase_pauses(
         return y, 0.0
     pieces.append(y[cursor:])
 
-    # Stitch pieces with 12 ms raised-cosine crossfade so phrase transitions sound 100% seamless
     out = pieces[0].astype(np.float32)
     for nxt in pieces[1:]:
         nxt_f = nxt.astype(np.float32)
@@ -235,7 +297,7 @@ def optimize_khmer_phrase_pauses(
             out = np.concatenate([out, nxt_f])
 
     saved = max(0.0, (len(y) - len(out)) / float(sr))
-    return out.astype(np.float32), round(saved, 3)
+    return out.astype(np.float32), round(saved, 4)
 
 
 def _read_mono_f32(path: str | Path, target_sr: int) -> np.ndarray:
@@ -247,13 +309,78 @@ def _read_mono_f32(path: str | Path, target_sr: int) -> np.ndarray:
     return y.astype(np.float32)
 
 
+def _synthesize_phrases_edge_measured(
+    text: str,
+    target_language: str,
+    voice_id: str,
+    rate_pct: int,
+    pitch_hz: int,
+    target_sr: int,
+    work_dir: Path,
+    seg_id: int,
+) -> tuple[np.ndarray, float, int]:
+    """
+    Synthesize text via Primary Edge-TTS — automatically splitting long Khmer dialogue into
+    meaningful syllable-safe phrases, trimming each phrase's dead air, stitching in exact order
+    with crisp 75ms natural pauses, and measuring the ACTUAL decoded audio duration!
+    Returns (audio_array, actual_measured_duration_sec, phrase_count).
+    """
+    from studio.voice_engine import _edge_tts_save, _prepare_tts_text, _resolve_script_safe_edge_voice, _run_async
+
+    clean_full = _prepare_tts_text(text, target_language)
+    is_khmer = bool(re.search(r"[\u1780-\u17FF]", clean_full))
+    phrases = split_khmer_natural_phrases(clean_full, max_phrase_chars=72) if (is_khmer and len(clean_full) >= 65) else [clean_full]
+
+    phrase_arrays: list[np.ndarray] = []
+    pause_gap = np.zeros(int(target_sr * 0.075), dtype=np.float32)  # 75ms crisp natural phrase pause
+
+    for p_i, ph in enumerate(phrases):
+        eff_vid = _resolve_script_safe_edge_voice(ph, voice_id, "female" if "Sreymom" in voice_id or "Jenny" in voice_id else "male")
+        tmp_mp3 = work_dir / f"_af_ph_{seg_id:04d}_{p_i}.mp3"
+        tmp_wav = work_dir / f"_af_ph_{seg_id:04d}_{p_i}.wav"
+        try:
+            ok = _run_async(_edge_tts_save(ph, eff_vid, rate_pct, pitch_hz, tmp_mp3))
+            if not ok:
+                return np.zeros(0, dtype=np.float32), 0.0, len(phrases)
+            run_ffmpeg_simple(
+                ["ffmpeg", "-y", "-i", str(tmp_mp3), "-ar", str(target_sr), "-ac", "1", str(tmp_wav)],
+                "Auto-Fit phrase wav decode failed",
+            )
+            # Measure actual decoded phrase file directly
+            _ = probe_audio_duration_exact(tmp_wav)
+            y_ph = _read_mono_f32(tmp_wav, target_sr)
+            y_ph, _ = khmer_safe_trim_edges(y_ph, target_sr, threshold_db=-46.0, pad_ms=48)
+            y_ph = _apply_short_edge_fades(y_ph, target_sr, fade_ms=8)
+            phrase_arrays.append(y_ph)
+        finally:
+            tmp_mp3.unlink(missing_ok=True)
+            tmp_wav.unlink(missing_ok=True)
+
+    if not phrase_arrays:
+        return np.zeros(0, dtype=np.float32), 0.0, 0
+
+    if len(phrase_arrays) == 1:
+        stitched = phrase_arrays[0]
+    else:
+        parts: list[np.ndarray] = []
+        for idx, arr in enumerate(phrase_arrays):
+            parts.append(arr)
+            if idx + 1 < len(phrase_arrays):
+                parts.append(pause_gap)
+        stitched = np.concatenate(parts).astype(np.float32)
+
+    measured_dur = round(len(stitched) / float(target_sr), 4)
+    return stitched, measured_dur, len(phrase_arrays)
+
+
 # ---------------------------------------------------------------------------
-# 3. Real-Time Auto-Fit Analysis & Status Evaluation (Without Modifying Audio)
+# 4. Real-Time Measured Auto-Fit Status Analyzer
 # ---------------------------------------------------------------------------
 def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
     """
-    Compute live duration, available window, speed, overflow, and status for EVERY segment.
-    Statuses: MATCHED | AUTO-FITTED | OVERFLOW | NEEDS REVIEW
+    Compute ACTUAL measured durations (from disk via probe_audio_duration_exact),
+    available timing windows, true measured speed, overflow, and honest sync status.
+    NEVER marks a segment MATCHED unless actual measured audio fits inside available_duration!
     """
     mix = project.audio_mix
     windows = compute_segment_timing_windows(
@@ -271,7 +398,7 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
         win = windows.get(seg.id, {})
         orig_dur = float(win.get("orig_duration", max(0.2, seg.end - seg.start)))
         avail_dur = float(win.get("available_duration", orig_dur))
-        seg.autofit_available_sec = avail_dur
+        seg.autofit_available_sec = round(avail_dur, 3)
 
         cur_text = (seg.translated_text or seg.original_text or "").strip()
         cur_hash = compute_text_hash(cur_text) if cur_text else ""
@@ -279,40 +406,27 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
         raw_exists = bool(seg.voice_audio_path and os.path.exists(seg.voice_audio_path))
         af_exists = bool(seg.autofit_audio_path and os.path.exists(seg.autofit_audio_path))
 
-        raw_dur = float(seg.voice_duration or 0.0)
-        if raw_exists and raw_dur <= 0.0:
-            try:
-                raw_dur = round(float(sf.info(str(seg.voice_audio_path)).duration), 3)
-                seg.voice_duration = raw_dur
-            except Exception:
-                pass
+        # Always read ACTUAL duration from the decoded audio file on disk!
+        raw_dur = probe_audio_duration_exact(seg.voice_audio_path) if raw_exists else 0.0
+        if raw_dur > 0:
+            seg.voice_duration = round(raw_dur, 4)
 
-        eff_dur = raw_dur
-        if af_exists:
-            if seg.autofit_adjusted_duration and seg.autofit_adjusted_duration > 0:
-                eff_dur = float(seg.autofit_adjusted_duration)
-            else:
-                try:
-                    eff_dur = round(float(sf.info(str(seg.autofit_audio_path)).duration), 3)
-                    seg.autofit_adjusted_duration = eff_dur
-                except Exception:
-                    eff_dur = raw_dur
+        eff_dur = probe_audio_duration_exact(seg.autofit_audio_path) if af_exists else raw_dur
+        if eff_dur > 0:
+            seg.autofit_adjusted_duration = round(eff_dur, 4)
 
-        # Detect text-audio desync (user edited translated text after generating/fitting audio!)
         text_stale = bool(cur_hash and seg.autofit_text_hash and seg.autofit_text_hash != cur_hash)
         if not text_stale and cur_hash and seg.source_text_hash and seg.voice_audio_path:
-            # Note: voice_engine stamps source_text_hash of synthesized text when voicing
             if seg.translated_text.strip() and seg.source_text_hash != cur_hash and not seg.autofit_text_hash:
-                # Only treat as stale if user manually edited translation AFTER voicing
                 if seg.user_edited_trans and seg.status == "edited":
                     text_stale = True
 
         overflow_sec = round(max(0.0, eff_dur - avail_dur), 3) if eff_dur > 0 else 0.0
         if not raw_exists or seg.status == "error" or text_stale:
             status = "NEEDS REVIEW"
-        elif overflow_sec > 0.05:
+        elif overflow_sec > 0.025:
             status = "OVERFLOW"
-        elif af_exists and (seg.autofit_applied_speed > 1.005 or len(seg.autofit_steps_applied) > 0):
+        elif af_exists and (float(seg.actual_playback_speed or seg.autofit_applied_speed or 1.0) > 1.005 or len(seg.autofit_steps_applied) > 0):
             status = "AUTO-FITTED"
         else:
             status = "MATCHED"
@@ -322,22 +436,27 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
         seg.sync_overflow = status == "OVERFLOW"
         counts[status] = counts.get(status, 0) + 1
 
+        measured_spd = round(float(seg.actual_playback_speed or seg.autofit_applied_speed or 1.0), 3)
         rows.append(
             {
                 "segment_id": seg.id,
                 "speaker_id": seg.speaker_id,
                 "start": win.get("start", seg.start),
                 "end": win.get("end", seg.end),
-                "orig_duration": orig_dur,
-                "available_duration": avail_dur,
+                "next_start": win.get("next_start", seg.end),
+                "scheduled_start": seg.scheduled_start,
+                "scheduled_end": seg.scheduled_end,
+                "orig_duration": round(orig_dur, 3),
+                "available_duration": round(avail_dur, 3),
                 "raw_voice_duration": round(raw_dur, 3),
                 "adjusted_duration": round(eff_dur, 3),
-                "applied_speed": round(float(seg.autofit_applied_speed or 1.0), 3),
+                "applied_speed": measured_spd,
                 "overflow_sec": overflow_sec,
                 "status": status,
                 "steps_applied": list(seg.autofit_steps_applied or []),
                 "text_stale": text_stale,
                 "has_adjusted_audio": af_exists,
+                "ai_shortened_suggestion": seg.ai_shortened_suggestion or "",
                 "text": cur_text[:95],
             }
         )
@@ -356,7 +475,7 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 4. Full 5-Stage Auto-Fit Processor (Single Segment, Selected, or All)
+# 5. Real Closed-Loop Iterative Measured Auto-Fit Engine (Requirement 3 & 4)
 # ---------------------------------------------------------------------------
 def autofit_project_segments(
     project: Project,
@@ -371,12 +490,12 @@ def autofit_project_segments(
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """
-    Execute the 5-stage Khmer-safe Auto-Fit Speech Duration Engine across all or selected segments.
-    Saves adjusted WAVs inside `<project_dir>/voices/autofit_seg_{id}_{hash}.wav` while keeping
-    original raw TTS WAVs untouched so Reset Original Speed works instantaneously!
+    Closed-loop iterative Khmer-safe Auto-Fit engine:
+      Measures ACTUAL audio duration after every single modification (trim, pause opt,
+      Khmer phrase-segmented TTS rate regen, and Rubberband stretch) until the clip fits
+      within `available_window` OR reaches the configured `max_speed` quality ceiling.
     """
-    from studio.voice_engine import _edge_tts_save, _prepare_tts_text, _resolve_script_safe_edge_voice, _run_async, build_speaker_from_character
-    from studio.media_engine import run_ffmpeg_simple
+    from studio.voice_engine import build_speaker_from_character
 
     mix = project.audio_mix
     if preset and preset.lower() in AUTOFIT_PRESETS:
@@ -432,7 +551,7 @@ def autofit_project_segments(
 
         win = windows.get(seg.id, {})
         avail_dur = float(win.get("available_duration", max(0.3, seg.end - seg.start)))
-        seg.autofit_available_sec = avail_dur
+        seg.autofit_available_sec = round(avail_dur, 4)
 
         cur_text = (seg.translated_text or seg.original_text or "").strip()
         cur_hash = compute_text_hash(cur_text) if cur_text else ""
@@ -443,26 +562,29 @@ def autofit_project_segments(
             review_n += 1
             continue
 
+        # Measure ACTUAL raw TTS file duration from disk
+        raw_dur = probe_audio_duration_exact(seg.voice_audio_path)
         y_raw = _read_mono_f32(seg.voice_audio_path, target_sr)
-        raw_dur = len(y_raw) / float(target_sr)
-        seg.voice_duration = round(raw_dur, 3)
+        if raw_dur <= 0:
+            raw_dur = round(len(y_raw) / float(target_sr), 4)
+        seg.voice_duration = round(raw_dur, 4)
 
         steps: list[str] = []
-        base_native_rate_pct = int(getattr(seg, "applied_tts_rate_pct", 0) or 0)
-        eff_native_factor = 1.0 + (base_native_rate_pct / 100.0)
-        y_work = y_raw.copy()
+        # Step A: Measure trimmed baseline duration (removing dead air does NOT change speech speed!)
+        y_trim_base, saved_trim = khmer_safe_trim_edges(y_raw, target_sr, threshold_db=-46.0, pad_ms=55)
+        baseline_speech_dur = max(0.15, len(y_trim_base) / float(target_sr))
 
-        # Already fits cleanly inside available timing window -> MATCHED!
-        if raw_dur <= avail_dur + 0.02:
-            # Clean up any old autofit WAV if segment now fits natively
+        # Check if unmodified raw audio ALREADY fits strictly inside available_window
+        if raw_dur <= avail_dur + 0.015:
             if seg.autofit_audio_path and os.path.exists(seg.autofit_audio_path):
                 try:
                     Path(seg.autofit_audio_path).unlink(missing_ok=True)
                 except OSError:
                     pass
             seg.autofit_audio_path = None
-            seg.autofit_adjusted_duration = round(raw_dur, 3)
+            seg.autofit_adjusted_duration = round(raw_dur, 4)
             seg.autofit_applied_speed = 1.0
+            seg.actual_playback_speed = 1.0
             seg.autofit_overflow_sec = 0.0
             seg.autofit_steps_applied = []
             seg.autofit_text_hash = cur_hash
@@ -473,77 +595,91 @@ def autofit_project_segments(
                 progress_cb(round(((idx + 1) / total) * 100.0, 1), f"Auto-Fit {idx + 1}/{len(targets)} (Matched #{seg.id})")
             continue
 
-        # STAGE 1: Khmer-safe leading/trailing dead-air trim (-46 dB, 65 ms breath pad)
-        y_work, saved_trim = khmer_safe_trim_edges(y_work, target_sr, threshold_db=-46.0, pad_ms=65)
+        y_work = y_trim_base.copy()
         if saved_trim >= 0.02:
             steps.append(f"trim_edges(-{saved_trim:.2f}s)")
 
-        # STAGE 2: Phrase-level internal pause optimization (never touches syllables!)
-        if (len(y_work) / float(target_sr)) > avail_dur:
-            y_work, saved_pauses = optimize_khmer_phrase_pauses(y_work, target_sr, target_duration_sec=avail_dur)
-            if saved_pauses >= 0.03:
-                steps.append(f"optimize_pauses(-{saved_pauses:.2f}s)")
-
-        # STAGE 3 & 4: Natural native TTS speaking-rate regeneration (when supported by Primary Edge-TTS!)
+        # Step B: Phrase-level internal pause tightening -> re-measure
         cur_dur = len(y_work) / float(target_sr)
-        if cur_dur > avail_dur + 0.03 and mix.autofit_allow_tts_regen and cur_text:
+        if cur_dur > avail_dur:
+            y_work, saved_pauses = optimize_khmer_phrase_pauses(y_work, target_sr, target_duration_sec=avail_dur)
+            if saved_pauses >= 0.025:
+                steps.append(f"optimize_pauses(-{saved_pauses:.2f}s)")
+                # Re-anchor baseline speech duration (pause removal is lossless, not speed-up)
+                baseline_speech_dur = max(0.15, len(y_work) / float(target_sr))
+                cur_dur = baseline_speech_dur
+
+        # Step C: Closed-loop iterative native TTS speaking-rate + Khmer phrase segmentation (up to 2 measured passes)
+        if cur_dur > avail_dur + 0.015 and mix.autofit_allow_tts_regen and cur_text:
             res = resolve_and_validate_segment(project, seg, settings, templates_map, single_voice_speaker=single_spk)
             if res.valid and res.selected_engine == "edge_tts":
-                needed_ratio = cur_dur / max(0.3, avail_dur)
-                # Request a gentle native rate bump capped strictly at preset max_native_rate (e.g. +5% / +9% / +12%)
-                desired_rate_pct = min(
-                    max_native_rate,
-                    max(base_native_rate_pct, int(round((needed_ratio * eff_native_factor - 1.0) * 100.0))),
-                )
-                if desired_rate_pct > base_native_rate_pct + 1:
-                    clean_txt = _prepare_tts_text(cur_text, project.target_language)
-                    voice_id = _resolve_script_safe_edge_voice(clean_txt, res.edge_voice_id, res.speaker_gender)
-                    tmp_mp3 = voices_dir / f"_af_tmp_{seg.id:04d}.mp3"
-                    tmp_wav = voices_dir / f"_af_tmp_{seg.id:04d}.wav"
-                    try:
-                        ok = _run_async(_edge_tts_save(clean_txt, voice_id, desired_rate_pct, res.pitch_shift_hz, tmp_mp3))
-                        if ok:
-                            run_ffmpeg_simple(
-                                ["ffmpeg", "-y", "-i", str(tmp_mp3), "-ar", str(target_sr), "-ac", "1", str(tmp_wav)],
-                                "Auto-Fit TTS wav decode failed",
-                            )
-                            y_regen = _read_mono_f32(tmp_wav, target_sr)
-                            y_regen, _ = khmer_safe_trim_edges(y_regen, target_sr, threshold_db=-46.0, pad_ms=65)
-                            if (len(y_regen) / float(target_sr)) > avail_dur:
-                                y_regen, _ = optimize_khmer_phrase_pauses(y_regen, target_sr, target_duration_sec=avail_dur)
-                            if len(y_regen) < len(y_work) and len(y_regen) > int(target_sr * 0.25):
-                                y_work = y_regen
-                                eff_native_factor = 1.0 + (desired_rate_pct / 100.0)
-                                steps.append(f"native_tts_rate(+{desired_rate_pct}%)")
-                    except Exception as exc:
-                        log.debug("Auto-Fit native rate regen skipped for seg #%d: %s", seg.id, exc)
-                    finally:
-                        tmp_mp3.unlink(missing_ok=True)
-                        tmp_wav.unlink(missing_ok=True)
+                tried_rates: set[int] = set()
+                for _pass in range(2):
+                    cur_dur = len(y_work) / float(target_sr)
+                    if cur_dur <= avail_dur + 0.015:
+                        break
+                    measured_spd_now = baseline_speech_dur / max(0.10, cur_dur)
+                    if measured_spd_now >= max_speed - 0.008:
+                        break
 
-        # STAGE 5: High-quality formant-preserving librubberband time-stretch (strictly capped by preset max_speed!)
-        cur_dur = len(y_work) / float(target_sr)
-        stretch_factor = 1.0
-        if cur_dur > avail_dur + 0.02:
-            # Remaining stretch budget so combined speed (native_factor * stretch_factor) NEVER exceeds max_speed!
-            remaining_cap = max(1.0, max_speed / max(1.0, eff_native_factor))
-            if remaining_cap > 1.012:
-                needed_stretch = cur_dur / max(0.3, avail_dur)
-                stretch_factor = min(remaining_cap, needed_stretch)
-                if stretch_factor > 1.012:
-                    y_stretched = time_stretch_audio(y_work, target_sr, stretch_factor)
-                    if len(y_stretched) > int(target_sr * 0.20):
-                        y_work = y_stretched
-                        steps.append(f"formant_stretch({stretch_factor:.2f}x)")
+                    needed_pct = int(round(((cur_dur / max(0.25, avail_dur)) * measured_spd_now - 1.0) * 100.0))
+                    # On second pass, if Edge-TTS undershot requested rate, allow stepping up to max_native_rate
+                    if _pass == 1 and tried_rates:
+                        needed_pct = max(needed_pct, max(tried_rates) + 4)
+                    req_rate = max(3, min(max_native_rate, needed_pct))
+                    if req_rate in tried_rates:
+                        break
+                    tried_rates.add(req_rate)
+
+                    y_reg, reg_dur, n_ph = _synthesize_phrases_edge_measured(
+                        text=cur_text,
+                        target_language=project.target_language,
+                        voice_id=res.edge_voice_id,
+                        rate_pct=req_rate,
+                        pitch_hz=res.pitch_shift_hz,
+                        target_sr=target_sr,
+                        work_dir=voices_dir,
+                        seg_id=seg.id,
+                    )
+                    if len(y_reg) > int(target_sr * 0.20):
+                        if reg_dur > avail_dur:
+                            y_reg, _ = optimize_khmer_phrase_pauses(y_reg, target_sr, target_duration_sec=avail_dur)
+                        new_dur = len(y_reg) / float(target_sr)
+                        # Only accept regenerated audio if it ACTUALLY measured shorter AND strictly respects max_speed!
+                        achieved_spd = baseline_speech_dur / max(0.10, new_dur)
+                        if new_dur < cur_dur - 0.02 and achieved_spd <= max_speed + 0.001:
+                            y_work = y_reg
+                            ph_tag = f",{n_ph}ph" if n_ph > 1 else ""
+                            steps.append(f"tts_rate(+{req_rate}%{ph_tag}->{achieved_spd:.2f}x)")
+
+        # Step D: Closed-loop iterative Rubberband pitch-preserving time-stretch (up to 2 measured passes)
+        for _spass in range(2):
+            cur_dur = len(y_work) / float(target_sr)
+            if cur_dur <= avail_dur + 0.015:
+                break
+            actual_spd_so_far = baseline_speech_dur / max(0.10, cur_dur)
+            remaining_budget = (max_speed / max(1.0, actual_spd_so_far)) * 0.996
+            if remaining_budget <= 1.012:
+                break
+            req_stretch = min(remaining_budget, cur_dur / max(0.25, avail_dur))
+            if req_stretch <= 1.012:
+                break
+            y_st = time_stretch_audio(y_work, target_sr, req_stretch)
+            if len(y_st) > int(target_sr * 0.20) and len(y_st) < len(y_work):
+                new_dur = len(y_st) / float(target_sr)
+                achieved_total = baseline_speech_dur / max(0.10, new_dur)
+                if achieved_total <= max_speed + 0.001:
+                    y_work = y_st
+                    steps.append(f"rubberband({req_stretch:.2f}x->meas {achieved_total:.2f}x)")
+                else:
+                    break
+            else:
+                break
 
         # Final studio vocal polish (pitch preserved, smooth edge fades, zero clipping!)
         y_work = polish_vocal_clip(y_work, target_sr, normalize_loudness=mix.normalize_dub_loudness)
-        y_work = _apply_short_edge_fades(y_work, target_sr, fade_ms=12)
+        y_work = _apply_short_edge_fades(y_work, target_sr, fade_ms=10)
 
-        final_dur = round(len(y_work) / float(target_sr), 3)
-        combined_speed = round(min(max_speed, max(1.0, eff_native_factor * stretch_factor)), 3)
-
-        # Persist adjusted WAV in project voices/ dir (never overwriting raw original voice_audio_path!)
         out_af = voices_dir / f"autofit_seg_{seg.id:04d}_{cur_hash[:8]}.wav"
         old_af = seg.autofit_audio_path
         sf.write(str(out_af), np.clip(y_work, -0.96, 0.96), target_sr)
@@ -555,15 +691,20 @@ def autofit_project_segments(
             except Exception:
                 pass
 
-        overflow_sec = round(max(0.0, final_dur - avail_dur), 3)
+        # Re-measure ACTUAL saved WAV duration from disk (never trust an unmeasured estimate!)
+        final_disk_dur = probe_audio_duration_exact(out_af)
+        true_measured_speed = round(max(1.0, baseline_speech_dur / max(0.10, final_disk_dur)), 3)
+        overflow_sec = round(max(0.0, final_disk_dur - avail_dur), 3)
+
         seg.autofit_audio_path = str(out_af)
-        seg.autofit_adjusted_duration = final_dur
-        seg.autofit_applied_speed = combined_speed
+        seg.autofit_adjusted_duration = round(final_disk_dur, 4)
+        seg.autofit_applied_speed = true_measured_speed
+        seg.actual_playback_speed = true_measured_speed
         seg.autofit_overflow_sec = overflow_sec
         seg.autofit_steps_applied = steps
         seg.autofit_text_hash = cur_hash
 
-        if overflow_sec > 0.05:
+        if overflow_sec > 0.025:
             seg.autofit_status = "OVERFLOW"
             seg.sync_overflow = True
             overflow_n += 1
@@ -575,7 +716,7 @@ def autofit_project_segments(
         if progress_cb:
             progress_cb(
                 round(((idx + 1) / total) * 100.0, 1),
-                f"Auto-Fit {idx + 1}/{len(targets)}: #{seg.id} -> {seg.autofit_status} ({combined_speed:.2f}x)",
+                f"Auto-Fit {idx + 1}/{len(targets)}: #{seg.id} -> {seg.autofit_status} (meas {true_measured_speed:.2f}x)",
             )
 
     report = analyze_project_autofit_status(project)
@@ -588,16 +729,6 @@ def autofit_project_segments(
         "preset": mix.autofit_preset,
         "max_speed": max_speed,
     }
-    log.info(
-        "Auto-Fit (%s, max %.2fx) processed %d segments: %d matched, %d auto-fitted, %d overflow, %d review",
-        mix.autofit_preset,
-        max_speed,
-        len(targets),
-        matched_n,
-        fitted_n,
-        overflow_n,
-        review_n,
-    )
     return report
 
 
@@ -617,12 +748,17 @@ def reset_project_autofit(project: Project, segment_ids: list[int] | None = None
                     p.unlink(missing_ok=True)
             except Exception:
                 pass
+        raw_d = probe_audio_duration_exact(seg.voice_audio_path) if (seg.voice_audio_path and os.path.exists(seg.voice_audio_path)) else (seg.voice_duration or 0.0)
+        seg.voice_duration = round(raw_d, 4) if raw_d else seg.voice_duration
         seg.autofit_audio_path = None
-        seg.autofit_adjusted_duration = seg.voice_duration
+        seg.autofit_adjusted_duration = round(raw_d, 4) if raw_d else None
         seg.autofit_applied_speed = 1.0
+        seg.actual_playback_speed = 1.0
         seg.autofit_steps_applied = []
         seg.autofit_text_hash = ""
         seg.speed_override = None
+        seg.scheduled_start = None
+        seg.scheduled_end = None
         reset_count += 1
 
     report = analyze_project_autofit_status(project)

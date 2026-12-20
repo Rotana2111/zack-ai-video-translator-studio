@@ -9,10 +9,12 @@ Broadcast-Grade Voice Synchronization & 5-Track Studio Audio Mixer.
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -20,7 +22,7 @@ import soxr
 from scipy.signal import butter, sosfiltfilt
 
 from studio.logging_utils import get_logger
-from studio.media_engine import has_rubberband_filter, run_ffmpeg_simple
+from studio.media_engine import has_rubberband_filter, probe_audio_duration_exact, run_ffmpeg_simple
 from studio.models import AudioMixSettings, Segment
 
 log = get_logger("sync")
@@ -233,7 +235,8 @@ def build_synchronized_mix(
     clip_end_sec: float | None = None,
     target_duration_sec: float = 0.0,
     expected_voices_dir: str | Path | None = None,
-) -> tuple[Path, dict[str, float | int]]:
+    diagnostics_json_path: str | Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
     """
     Build the full synchronized multi-track audio mix combining:
       1. Original full audio (ON/OFF + volume)
@@ -303,7 +306,7 @@ def build_synchronized_mix(
     seen_file_paths: set[str] = set()
     foreign_files_blocked = 0
     voices_root_lower = str(Path(expected_voices_dir).resolve()).lower() if expected_voices_dir else ""
-    prep_jobs: list[tuple[int, Segment, str, bool, float, float, float, float]] = []
+    prep_jobs: list[tuple[int, Segment, str, bool, float, float, float, float, float, bool]] = []
     for i, seg in enumerate(sorted_segs):
         seg.sync_overflow = False
         seg.sync_drift_ms = 0
@@ -342,41 +345,50 @@ def build_synchronized_mix(
 
         if i + 1 < len(sorted_segs):
             nxt = sorted_segs[i + 1]
-            nxt_start = max(0.0, nxt.start + global_off + (nxt.timing_offset_ms / 1000.0))
-            available_window = max(orig_slot, nxt_start - seg_start - safety_margin_sec)
+            nxt_start = max(seg_start + 0.15, nxt.start + global_off + (nxt.timing_offset_ms / 1000.0))
+            available_window = max(0.20, nxt_start - seg_start - safety_margin_sec)
+            has_next = True
         else:
+            nxt_start = min(full_dur, seg_end + 1.5) if full_dur > seg_end else seg_end + 1.5
             available_window = orig_slot + 1.5
+            has_next = False
 
-        prep_jobs.append((i, seg, chosen_wav, use_autofit_wav, seg_start, orig_slot, available_window, lead_slack))
+        prep_jobs.append((i, seg, chosen_wav, use_autofit_wav, seg_start, orig_slot, available_window, lead_slack, nxt_start, has_next))
 
-    def _prepare_clip(job: tuple[int, Segment, str, bool, float, float, float, float]) -> tuple[int, Segment, float, float, np.ndarray, bool]:
-        idx_i, seg, chosen_wav, is_prefitted, seg_start, orig_slot, available_window, lead_slack = job
+    def _prepare_clip(
+        job: tuple[int, Segment, str, bool, float, float, float, float, float, bool],
+    ) -> tuple[int, Segment, str, float, float, float, float, bool, np.ndarray, bool, float, float]:
+        idx_i, seg, chosen_wav, is_prefitted, seg_start, orig_slot, available_window, lead_slack, nxt_start, has_next = job
+        orig_raw_dur = (
+            probe_audio_duration_exact(seg.voice_audio_path)
+            if (seg.voice_audio_path and os.path.exists(seg.voice_audio_path))
+            else probe_audio_duration_exact(chosen_wav)
+        )
         y_clip = _read_mono_resampled(chosen_wav, sample_rate)
         if len(y_clip) == 0:
-            return idx_i, seg, seg_start, orig_slot, y_clip, False
+            return idx_i, seg, chosen_wav, seg_start, orig_slot, available_window, nxt_start, has_next, y_clip, False, orig_raw_dur, 1.0
 
         if is_prefitted:
-            # Already processed by Khmer Auto-Fit engine (trim + pause opt + rate + formant stretch + polish)
-            # Never double-stretch or re-trim!
-            was_stretched = float(getattr(seg, "autofit_applied_speed", 1.0) or 1.0) > 1.01
+            # Already processed by measured Khmer Auto-Fit engine — NEVER double-stretch or re-trim!
+            meas_spd = round(float(getattr(seg, "actual_playback_speed", 0) or getattr(seg, "autofit_applied_speed", 1.0) or 1.0), 3)
+            was_stretched = meas_spd > 1.01
             y_clip = _apply_short_edge_fades(y_clip, sample_rate, fade_ms=10)
-            return idx_i, seg, seg_start, orig_slot, y_clip, was_stretched
+            return idx_i, seg, chosen_wav, seg_start, orig_slot, available_window, nxt_start, has_next, y_clip, was_stretched, orig_raw_dur, meas_spd
 
         if mix_settings.preserve_silence:
             y_clip = trim_clip_edges(y_clip, sample_rate)
 
         y_clip = polish_vocal_clip(y_clip, sample_rate, normalize_loudness=mix_settings.normalize_dub_loudness)
-        clip_dur = len(y_clip) / float(sample_rate)
+        clip_dur_before = max(0.10, len(y_clip) / float(sample_rate))
 
         # Smart script-fit: borrow up to 100ms lead-in slack if slightly long before touching tempo!
         effective_start = seg_start
         effective_window = available_window
-        if clip_dur > available_window and lead_slack > 0.03:
-            shift = min(lead_slack, clip_dur - available_window)
+        if clip_dur_before > available_window and lead_slack > 0.03:
+            shift = min(lead_slack, clip_dur_before - available_window)
             effective_start = max(0.0, seg_start - shift)
             effective_window = available_window + shift
 
-        # Prevent compounded speed distortion: account for native TTS rate already baked into WAV!
         already_rate = 1.0 + (float(getattr(seg, "applied_tts_rate_pct", 0) or 0) / 100.0)
         safe_remaining_max = max(1.0, min(max_spd, max(1.15, max_spd) / max(0.85, already_rate)))
 
@@ -384,35 +396,35 @@ def build_synchronized_mix(
         if seg.speed_override is not None and abs(seg.speed_override - 1.0) > 0.01:
             speed = max(0.80, min(1.15, float(seg.speed_override)))
         elif mix_settings.sync_mode == "auto":
-            if clip_dur > effective_window and effective_window > 0.25:
-                # Only speed up within natural compounded cap (never chipmunk/distort!)
-                speed = min(safe_remaining_max, clip_dur / effective_window)
-            elif clip_dur > orig_slot * 1.25 and effective_window > orig_slot * 1.35:
+            if clip_dur_before > effective_window and effective_window > 0.25:
+                speed = min(safe_remaining_max, clip_dur_before / effective_window)
+            elif clip_dur_before > orig_slot * 1.25 and effective_window > orig_slot * 1.35:
                 target = orig_slot + (effective_window - orig_slot) * 0.55
-                if clip_dur > target:
-                    speed = min(min(1.10, safe_remaining_max), clip_dur / max(0.35, target))
-            elif clip_dur < orig_slot * 0.45 and orig_slot > 2.4:
-                speed = max(min_spd, clip_dur / (orig_slot * 0.60))
+                if clip_dur_before > target:
+                    speed = min(min(1.10, safe_remaining_max), clip_dur_before / max(0.35, target))
+            # Never artificially slow down natural speech that already fits cleanly inside its dialogue window.
 
         was_stretched = False
-        if abs(speed - 1.0) > 0.03:
+        if abs(speed - 1.0) > 0.015:
             y_clip = time_stretch_audio(y_clip, sample_rate, speed)
             was_stretched = True
 
         y_clip = _apply_short_edge_fades(y_clip, sample_rate, fade_ms=14)
-        return idx_i, seg, effective_start, orig_slot, y_clip, was_stretched
+        clip_dur_after = max(0.05, len(y_clip) / float(sample_rate))
+        # Always compute ACTUAL measured playback speed from audio duration ratio!
+        actual_spd = round(max(0.80, (clip_dur_before / clip_dur_after) * already_rate), 3)
+        return idx_i, seg, chosen_wav, effective_start, orig_slot, available_window, nxt_start, has_next, y_clip, was_stretched, orig_raw_dur, actual_spd
 
-    prepared_clips: list[tuple[int, Segment, float, float, np.ndarray, bool]] = []
+    prepared_clips: list[tuple[int, Segment, str, float, float, float, float, bool, np.ndarray, bool, float, float]] = []
     if prep_jobs:
         with ThreadPoolExecutor(max_workers=min(6, len(prep_jobs))) as pool:
             prepared_clips = list(pool.map(_prepare_clip, prep_jobs))
         prepared_clips.sort(key=lambda x: x[0])
 
-    # Step B: STRICT NON-OVERLAPPING CHRONOLOGICAL PLACEMENT (Zero accidental double-voice!)
-    # Two voices are ONLY permitted to overlap when original dialogue genuinely overlapped
-    # between TWO DIFFERENT speakers (seg.overlap_detected and speaker_id != prev_speaker_id).
-    gap_samples = int(0.06 * sample_rate)  # 60ms clean breath pause between sequential lines
-    for _, seg, seg_start, orig_slot, y_clip, was_stretched in prepared_clips:
+    # Step B: UNIFIED AUTHORITATIVE TIMELINE SCHEDULER (Zero accidental overlap, single consistent timebase!)
+    gap_samples = int(safety_margin_sec * sample_rate)
+    timeline_schedule: list[dict[str, Any]] = []
+    for _, seg, chosen_wav, seg_start, orig_slot, available_window, nxt_start, has_next, y_clip, was_stretched, orig_raw_dur, actual_spd in prepared_clips:
         if len(y_clip) == 0:
             continue
         if was_stretched:
@@ -435,31 +447,26 @@ def build_synchronized_mix(
             and (seg_start < prev_orig_end - 0.10)
         )
 
+        had_overlap_collision = False
         if start_sample < last_dub_end_sample:
             if is_true_multi_overlap:
-                # Genuine multi-speaker crosstalk: permit overlap with gentle headroom attenuation
                 y_clip = y_clip * 0.88
             else:
-                # NEVER stack sequential or same-speaker lines on top of each other!
+                had_overlap_collision = True
                 start_sample = last_dub_end_sample + gap_samples
                 placed_sec = (start_sample / float(sample_rate)) + win_start
                 drift_ms = int(round((placed_sec - seg_start) * 1000.0))
                 seg.sync_drift_ms = drift_ms
                 if drift_ms > max_drift_ms:
                     max_drift_ms = drift_ms
-                if drift_ms > 450:
+                if drift_ms > 250:
                     seg.sync_overflow = True
                     overlap_warnings += 1
                     overflow_segment_ids.append(seg.id)
 
-        # Also flag if clip itself is significantly longer than its original slot (> 1.45x)
-        final_clip_dur = len(y_clip) / float(sample_rate)
-        if final_clip_dur > max(orig_slot * 1.45, orig_slot + 1.2) and not seg.sync_overflow:
-            seg.sync_overflow = True
-            if seg.id not in overflow_segment_ids:
-                overflow_segment_ids.append(seg.id)
+        final_clip_dur = round(len(y_clip) / float(sample_rate), 4)
 
-        # Never silently truncate speech mid-sentence: if full render needs extra tail, extend buffer gently up to +4s
+        # Preserve original video duration cleanly (only extend final tail <= 4s if unwindowed final clip)
         needed_end = start_sample + len(y_clip)
         if not is_windowed and needed_end > total_samples and (needed_end - total_samples) <= int(4.0 * sample_rate):
             pad_n = needed_end - total_samples
@@ -476,8 +483,85 @@ def build_synchronized_mix(
             last_dub_end_sample = max(last_dub_end_sample, end_sample)
             placed_count += 1
 
+        audio_start_sec = round((start_sample / float(sample_rate)) + win_start, 4)
+        audio_end_sec = round((end_sample / float(sample_rate)) + win_start, 4)
+        exceeds_next = bool(has_next and audio_end_sec > (nxt_start - safety_margin_sec + 0.025))
+        overflow_amt = round(max(0.0, audio_end_sec - (nxt_start - safety_margin_sec)), 3) if has_next else 0.0
+
+        # Honest status validation: NEVER mark MATCHED if it overflowed or drifted!
+        if exceeds_next or seg.sync_drift_ms > 250 or final_clip_dur > available_window + 0.025:
+            final_status = "OVERFLOW"
+            seg.sync_overflow = True
+            seg.autofit_status = "OVERFLOW"
+            seg.autofit_overflow_sec = round(max(overflow_amt, max(0.0, final_clip_dur - available_window)), 3)
+            if seg.id not in overflow_segment_ids:
+                overflow_segment_ids.append(seg.id)
+        elif actual_spd > 1.008 or was_stretched or bool(getattr(seg, "autofit_steps_applied", [])):
+            final_status = "AUTO-FITTED"
+            seg.autofit_status = "AUTO-FITTED"
+            seg.autofit_overflow_sec = 0.0
+        else:
+            final_status = "MATCHED"
+            seg.autofit_status = "MATCHED"
+            seg.autofit_overflow_sec = 0.0
+
+        # Stamp authoritative unified timeline fields onto Segment (so subtitles & audio share ONE timebase!)
+        if not is_windowed:
+            seg.scheduled_start = audio_start_sec
+            seg.scheduled_end = audio_end_sec
+            seg.subtitle_id = placed_count
+            seg.actual_playback_speed = actual_spd
+            seg.autofit_adjusted_duration = round(audio_end_sec - audio_start_sec, 4)
+
+        sched_rec = {
+            "segment_id": seg.id,
+            "subtitle_id": placed_count,
+            "speaker_id": seg.speaker_id,
+            "audio_file": chosen_wav,
+            "start_time": round(seg_start, 4),
+            "end_time": round(seg.end + global_off, 4),
+            "next_dialogue_start": round(nxt_start, 4),
+            "available_window": round(available_window, 4),
+            "actual_duration": round(orig_raw_dur, 4),
+            "adjusted_duration": round(audio_end_sec - audio_start_sec, 4),
+            "playback_speed": actual_spd,
+            "audio_start": audio_start_sec,
+            "audio_end": audio_end_sec,
+            "overlap_detected": bool(had_overlap_collision or is_true_multi_overlap),
+            "final_sync_status": final_status,
+        }
+        timeline_schedule.append(sched_rec)
+
+        # Mandatory per-segment diagnostic logging (Requirement 8)
+        if not is_windowed:
+            log.info(
+                "SYNC_DIAG seg=#%d | Original start: %.3fs | Next dialogue start: %.3fs | "
+                "Available window: %.3fs | Original TTS duration: %.3fs | Adjusted TTS duration: %.3fs | "
+                "Actual playback speed: %.3fx | Audio start: %.3fs | Audio end: %.3fs | "
+                "Overlap detected: %s | Final synchronization status: %s",
+                seg.id,
+                sched_rec["start_time"],
+                sched_rec["next_dialogue_start"],
+                sched_rec["available_window"],
+                sched_rec["actual_duration"],
+                sched_rec["adjusted_duration"],
+                sched_rec["playback_speed"],
+                sched_rec["audio_start"],
+                sched_rec["audio_end"],
+                sched_rec["overlap_detected"],
+                sched_rec["final_sync_status"],
+            )
+
         prev_speaker_id = seg.speaker_id
         prev_orig_end = max(prev_orig_end, seg.end + global_off)
+
+    if diagnostics_json_path and not is_windowed:
+        try:
+            dp = Path(diagnostics_json_path)
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            dp.write_text(json.dumps(timeline_schedule, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            log.warning("Failed writing timeline diagnostics JSON: %s", exc)
 
     # Optional Original Dialogue gentle noise reduction
     if mix_settings.original_voice_denoise and len(vocals_arr) >= 2048:
@@ -625,6 +709,7 @@ def build_synchronized_mix(
         "duplicate_files_skipped": duplicate_files_skipped,
         "foreign_files_blocked": foreign_files_blocked,
         "max_drift_ms": max_drift_ms,
+        "timeline_schedule": timeline_schedule,
         "original_dialogue_mode": dialogue_mode,
         "track_routing_notes": routing_notes,
         "duration_sec": round(len(mixed) / float(sample_rate), 2),

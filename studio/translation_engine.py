@@ -1188,3 +1188,109 @@ def translate_segments(
         "duplicate_suspects": refine_stats["duplicate_suspects"],
         "elapsed_sec": elapsed,
     }
+
+
+def suggest_concise_rewrite(
+    seg: Segment,
+    target_language: str,
+    available_sec: float,
+    actual_dur_sec: float,
+    settings: AppSettings,
+    story_context: str = "",
+) -> dict[str, Any]:
+    """
+    Generate an OPTIONAL concise rewrite proposal for an OVERFLOW segment so it can fit
+    naturally within `available_sec` while preserving core meaning.
+    NEVER overwrites `seg.translated_text` automatically — requires explicit user approval!
+    """
+    current = (seg.translated_text or seg.original_text or "").strip()
+    if not current:
+        return {"suggestion": "", "method": "none", "changed": False}
+
+    tgt_info = LANGUAGES.get(target_language, LANGUAGES["km"])
+    tgt_code = str(tgt_info["translator"])
+    tgt_label = str(tgt_info["label"])
+    shrink_pct = max(12, min(45, int(round((1.0 - (available_sec / max(0.3, actual_dur_sec))) * 100.0))))
+
+    # 1. Use LLM when configured (full meaning-preserving concise dubbing rewrite)
+    if settings.translation_provider in ("openai_compatible", "ollama"):
+        try:
+            base_url = settings.llm_base_url.rstrip("/")
+            headers = {"Content-Type": "application/json"}
+            if settings.llm_api_key.strip():
+                headers["Authorization"] = f"Bearer {settings.llm_api_key.strip()}"
+            prompt = (
+                f"Rewrite this {tgt_label} dubbing line to be ~{shrink_pct}% more concise so it can be spoken "
+                f"naturally within {available_sec:.1f}s (currently {actual_dur_sec:.1f}s).\n"
+                f"Rules: Keep ALL core facts, names, and emotion. Use crisp natural spoken {tgt_label}. "
+                f"Output ONLY the rewritten line with no quotes or explanations.\n"
+                f"Story context: {(story_context or '')[:200]}\n"
+                f"Original source: {seg.original_text}\n"
+                f"Current translation: {current}"
+            )
+            with httpx.Client(timeout=40.0) as client:
+                resp = client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": settings.llm_model,
+                        "temperature": 0.35,
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+                resp.raise_for_status()
+                cand = resp.json()["choices"][0]["message"]["content"].strip().strip('"').strip("'")
+                cand = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", cand).replace("\n", " ").strip()
+                if cand:
+                    return {"suggestion": cand, "method": f"llm ({settings.llm_model})", "changed": cand != current}
+        except Exception as exc:
+            log.info("LLM concise rewrite fallback to spoken condensation: %s", exc)
+
+    # 2. Spoken filler condensation (preserves all core meaning & names, tightens verbose phrases)
+    cand = current
+    if tgt_code == "km":
+        condense_pairs = [
+            ("កាលពីយប់មិញ", "យប់មិញ"),
+            ("នៅក្នុងពេលដែល", "ពេល"),
+            ("នៅក្នុងស្រុក", "ក្នុងស្រុក"),
+            ("នៅក្នុង", "ក្នុង"),
+            ("ដោយសារតែ", "ព្រោះ"),
+            ("ពីព្រោះតែ", "ព្រោះ"),
+            ("ប្រសិនបើ", "បើ"),
+            ("ទោះបីជាយ៉ាងណាក៏ដោយ", "ទោះយ៉ាងណា"),
+            ("យ៉ាងណាក៏ដោយ", "តែ"),
+            ("បានខិតខំប្រឹងប្រែង", "ខំប្រឹង"),
+            ("ខិតខំប្រឹងប្រែង", "ខំប្រឹង"),
+            ("មិនអាចឱ្យពួកគេ", "មិនឱ្យគេ"),
+            ("ឱ្យពួកយើង", "ឱ្យយើង"),
+            ("សម្រាប់ពួកយើង", "ឱ្យយើង"),
+            ("ពួកយើង", "យើង"),
+            ("ពួកគេ", "គេ"),
+            ("ទាំងអស់គ្នា", "ទាំងអស់"),
+            ("បានទិញ", "ទិញ"),
+            ("បាននិយាយថា", "ថា"),
+            ("គឺជា", "ជា"),
+            ("ដែលមាន", "មាន"),
+            ("ភ្លាមៗតែម្ដង", "ភ្លាមៗ"),
+            ("នឹងត្រូវ", "ត្រូវ"),
+        ]
+        for old, new in condense_pairs:
+            if old in cand:
+                cand = cand.replace(old, new)
+    elif tgt_code == "en":
+        for pat, rep in (
+            (r"\bin order to\b", "to"),
+            (r"\bgoing to\b", "gonna"),
+            (r"\bright now\b", "now"),
+            (r"\bactually\b", ""),
+            (r"\bbasically\b", ""),
+            (r"\bthat is why\b", "so"),
+        ):
+            cand = re.sub(pat, rep, cand, flags=re.IGNORECASE)
+
+    cand = re.sub(r"\s+", " ", cand).strip()
+    return {
+        "suggestion": cand,
+        "method": "spoken_condensation (configure LLM in Settings for AI rewrite)",
+        "changed": cand != current,
+    }

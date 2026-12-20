@@ -115,6 +115,11 @@ class Segment(BaseModel):
     autofit_audio_path: Optional[str] = None
     autofit_steps_applied: list[str] = Field(default_factory=list)
     autofit_text_hash: str = ""
+    scheduled_start: Optional[float] = None
+    scheduled_end: Optional[float] = None
+    actual_playback_speed: float = 1.0
+    subtitle_id: int = 0
+    ai_shortened_suggestion: str = ""
     scene_id: str = ""
     character_id: str = ""
     source_text_hash: str = ""

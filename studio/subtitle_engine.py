@@ -56,6 +56,19 @@ def _segment_text_for_track(seg: Segment, track_mode: str) -> tuple[str, str]:
     return trans or orig, ""
 
 
+def _segment_unified_window(seg: Segment, offset: float) -> tuple[float, float]:
+    """
+    Use the single consistent audio/subtitle timeline timebase:
+    when the timeline scheduler has placed dubbed audio at [scheduled_start, scheduled_end],
+    lock subtitle display directly to those exact timestamps!
+    """
+    base_s = seg.scheduled_start if seg.scheduled_start is not None else seg.start
+    base_e = seg.scheduled_end if seg.scheduled_end is not None else seg.end
+    start = max(0.0, float(base_s) + offset)
+    end = max(start + 0.2, float(base_e) + offset)
+    return start, end
+
+
 def generate_srt(segments: list[Segment], settings: SubtitleSettings, track_mode: str | None = None) -> str:
     mode = track_mode or settings.track_mode
     offset = settings.timing_offset_ms / 1000.0
@@ -65,8 +78,7 @@ def generate_srt(segments: list[Segment], settings: SubtitleSettings, track_mode
         primary, secondary = _segment_text_for_track(seg, mode)
         if not primary:
             continue
-        start = max(0.0, seg.start + offset)
-        end = max(start + 0.2, seg.end + offset)
+        start, end = _segment_unified_window(seg, offset)
         text = f"{primary}\n{secondary}" if secondary else primary
         blocks.append(f"{idx}\n{format_srt_time(start)} --> {format_srt_time(end)}\n{text}\n")
         idx += 1
@@ -81,8 +93,7 @@ def generate_vtt(segments: list[Segment], settings: SubtitleSettings, track_mode
         primary, secondary = _segment_text_for_track(seg, mode)
         if not primary:
             continue
-        start = max(0.0, seg.start + offset)
-        end = max(start + 0.2, seg.end + offset)
+        start, end = _segment_unified_window(seg, offset)
         text = f"{primary}\n{secondary}" if secondary else primary
         blocks.append(f"{format_vtt_time(start)} --> {format_vtt_time(end)}\n{text}\n")
     return "\n".join(blocks)
@@ -142,8 +153,7 @@ def generate_ass(
         primary, secondary = _segment_text_for_track(seg, mode)
         if not primary:
             continue
-        start = max(0.0, seg.start + offset)
-        end = max(start + 0.2, seg.end + offset)
+        start, end = _segment_unified_window(seg, offset)
         s_str = format_ass_time(start)
         e_str = format_ass_time(end)
 

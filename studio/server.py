@@ -106,7 +106,7 @@ from studio.speaker_engine import (
 from studio.subtitle_engine import generate_ass, generate_srt, generate_vtt, write_project_subtitles
 from studio.sync_engine import build_synchronized_mix
 from studio.transcription_engine import transcribe_audio_range
-from studio.translation_engine import get_tm_stats, record_user_translation_edit
+from studio.translation_engine import get_tm_stats, record_user_translation_edit, suggest_concise_rewrite
 from studio.voice_engine import (
     build_speaker_from_character,
     synthesize_character_preview,
@@ -1856,6 +1856,62 @@ def api_segment_autofit_audio(project_id: str, seg_id: int):
     if not wav_path or not os.path.exists(wav_path):
         raise HTTPException(status_code=404, detail="No generated voice audio found for this segment.")
     return FileResponse(str(wav_path), media_type="audio/wav")
+
+
+class ApproveRewriteReq(BaseModel):
+    rewritten_text: str
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/suggest-rewrite")
+def api_suggest_concise_rewrite(project_id: str, seg_id: int):
+    """Generate an optional concise translation rewrite for an OVERFLOW segment (does NOT overwrite until approved!)."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    settings = load_settings()
+    status = analyze_project_autofit_status(proj)
+    row = next((r for r in status.get("segments", []) if r["segment_id"] == seg_id), None)
+    avail = float(row["available_duration"]) if row else max(0.5, seg.end - seg.start)
+    actual = float(row["adjusted_duration"]) if row and row["adjusted_duration"] > 0 else float(seg.voice_duration or avail)
+    res = suggest_concise_rewrite(
+        seg=seg,
+        target_language=proj.target_language,
+        available_sec=avail,
+        actual_dur_sec=actual,
+        settings=settings,
+        story_context=f"{proj.name} {proj.notes}",
+    )
+    seg.ai_shortened_suggestion = res.get("suggestion", "")
+    save_project(proj)
+    return {
+        "segment_id": seg_id,
+        "current_text": seg.translated_text,
+        "suggestion": res.get("suggestion", ""),
+        "method": res.get("method", ""),
+        "changed": bool(res.get("changed", False)),
+        "available_duration": avail,
+        "current_audio_duration": actual,
+    }
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/approve-rewrite")
+def api_approve_concise_rewrite(project_id: str, seg_id: int, req: ApproveRewriteReq):
+    """Apply user-approved shortened translation text (clears stale fitted audio so user can re-voice/re-fit cleanly)."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    new_txt = (req.rewritten_text or "").strip()
+    if not new_txt:
+        raise HTTPException(status_code=400, detail="Rewritten text cannot be empty.")
+    seg.translated_text = new_txt
+    seg.user_edited_trans = True
+    seg.status = "edited"
+    seg.ai_shortened_suggestion = ""
+    seg.autofit_status = "NEEDS REVIEW"
+    save_project(proj)
+    return {"segment": seg.model_dump(), "project": proj.model_dump()}
 
 
 # ---------------------------------------------------------------------------

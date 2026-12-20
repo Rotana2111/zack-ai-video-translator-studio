@@ -2195,6 +2195,7 @@ window.StudioViews = (function () {
                   <td style="white-space:nowrap;">
                     <button class="btn btn-xs btn-primary" data-afa="prev" data-id="${r.segment_id}" ${r.raw_voice_duration > 0 ? "" : "disabled"} title="Preview Adjusted Voice">▶</button>
                     <button class="btn btn-xs" data-afa="fit" data-id="${r.segment_id}" ${r.raw_voice_duration > 0 ? "" : "disabled"} title="Auto-Fit this segment">🎯</button>
+                    ${r.status === "OVERFLOW" ? `<button class="btn btn-xs btn-warn" data-afa="rewrite" data-id="${r.segment_id}" title="Suggest optional AI concise rewrite (requires your approval)">✨ Shorten</button>` : ""}
                     <button class="btn btn-xs" data-afa="rst" data-id="${r.segment_id}" ${r.has_adjusted_audio ? "" : "disabled"} title="Reset Original Speed">↩</button>
                   </td>
                 </tr>`).join("")}
@@ -2214,6 +2215,37 @@ window.StudioViews = (function () {
         });
         wrap.querySelectorAll("[data-afa='fit']").forEach((b) => {
           b.onclick = () => runAutoFit([parseInt(b.dataset.id, 10)]);
+        });
+        wrap.querySelectorAll("[data-afa='rewrite']").forEach((b) => {
+          b.onclick = async () => {
+            const id = parseInt(b.dataset.id, 10);
+            b.disabled = true;
+            try {
+              const res = await A().api(`/api/projects/${p.id}/segments/${id}/suggest-rewrite`, { method: "POST" });
+              A().openModal(`✨ Optional Concise Rewrite — Segment #${id}`, (mb) => {
+                mb.innerHTML = `
+                  <div class="small muted" style="margin-bottom:8px;">
+                    Available window: <strong>${res.available_duration.toFixed(2)}s</strong> · Current audio: <strong>${res.current_audio_duration.toFixed(2)}s</strong> · Method: ${esc(res.method)}
+                  </div>
+                  <div class="field"><label>Current Translation (Untouched)</label><textarea rows="2" readonly>${esc(res.current_text)}</textarea></div>
+                  <div class="field"><label>Proposed Concise Translation (Editable Before Approval)</label><textarea id="rw-cand" rows="3">${esc(res.suggestion)}</textarea></div>
+                  <div class="toolbar" style="justify-content:flex-end;margin:10px 0 0;gap:8px;">
+                    <button class="btn" onclick="StudioApp.closeModal()">Cancel</button>
+                    <button class="btn btn-primary" id="rw-approve">✓ Approve &amp; Apply Rewrite</button>
+                  </div>`;
+                document.getElementById("rw-approve").onclick = async () => {
+                  const txt = document.getElementById("rw-cand").value.trim();
+                  if (!txt) return;
+                  const applied = await A().api(`/api/projects/${p.id}/segments/${id}/approve-rewrite`, { method: "POST", body: { rewritten_text: txt } });
+                  A().state.project = applied.project;
+                  A().closeModal();
+                  A().toast(`Approved rewrite for #${id}! Click 🔄 Voice then 🎯 Fit to apply.`, "ok");
+                  W().refreshVisiblePanels(["translation", "transcription", "audio_editor"]);
+                };
+              });
+            } catch (err) { A().toast(err.message, "err"); }
+            finally { b.disabled = false; }
+          };
         });
         wrap.querySelectorAll("[data-afa='rst']").forEach((b) => {
           b.onclick = async () => {

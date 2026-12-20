@@ -41,7 +41,7 @@ from studio.cache_manager import (
 from studio.config import CACHE_DIR, FALLBACK_VOICE_POOLS, LANGUAGES, VOICE_CHARACTERS
 from studio.hardware import check_hf_model_cached, recommend_hardware_config, update_model_status
 from studio.logging_utils import get_logger
-from studio.media_engine import run_ffmpeg_simple, unload_demucs_model
+from studio.media_engine import probe_audio_duration_exact, run_ffmpeg_simple, unload_demucs_model
 from studio.models import AppSettings, Project, Segment, SpeakerProfile, VoiceTemplate
 from studio.transcription_engine import unload_whisper_model
 
@@ -430,9 +430,9 @@ def _compute_adaptive_edge_rate(
     target_language: str = "km",
 ) -> int:
     """
-    Gently adapt native neural speaking rate within language-specific natural limits
-    (e.g. Khmer [-4%, +12%], English [-6%, +14%], Chinese [-5%, +12%]) so speech stays
-    clear and expressive without ever sounding rushed or slurred.
+    Return the speaker's clean configured baseline speaking rate WITHOUT guessing from
+    character count! Timing-based rate adjustments are ONLY performed after measuring
+    the actual decoded audio duration via probe_audio_duration_exact() in autofit_engine.
     """
     prof = _LANGUAGE_TTS_PROFILES.get((target_language or "km").lower()) or _LANGUAGE_TTS_PROFILES.get(
         (target_language or "km").lower().split("-")[0],
@@ -440,31 +440,7 @@ def _compute_adaptive_edge_rate(
     )
     min_r = int(prof["min_rate"])
     max_r = int(prof["max_rate"])
-
-    if seg is None or seg.end <= seg.start:
-        return max(min_r, min(max_r, int(base_rate)))
-    slot = max(0.5, seg.end - seg.start)
-    clean = re.sub(r"\s+", " ", (text or "").strip())
-    if not clean:
-        return max(min_r, min(max_r, int(base_rate)))
-
-    cjk_count = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", clean))
-    khmer_count = len(re.findall(r"[\u1780-\u17FF]", clean))
-    if cjk_count > len(clean) * 0.4:
-        est_sec = max(0.45, len(clean) / 4.6)
-    elif khmer_count > len(clean) * 0.4:
-        est_sec = max(0.55, len(clean) / 13.5)
-    else:
-        est_sec = max(0.5, len(clean) / float(prof["chars_per_sec"]))
-
-    ratio = est_sec / slot
-    delta = 0
-    if ratio > 1.15:
-        # Gentle ramp capped at language natural limit (never +22% slurring!)
-        delta = min(max_r, int(round((ratio - 1.08) * 18)))
-    elif ratio < 0.62 and slot > 2.4:
-        delta = max(min_r, -4)
-    return max(min_r, min(max_r, int(base_rate) + delta))
+    return max(min_r, min(max_r, int(base_rate or 0)))
 
 
 def _synthesize_with_voxcpm2(
@@ -823,8 +799,7 @@ def synthesize_segment_voice(
             )
         raise RuntimeError(seg.error_message) from exc
 
-    info = sf.info(str(out_wav))
-    duration = round(float(info.duration), 3)
+    duration = round(float(probe_audio_duration_exact(out_wav)), 4)
     elapsed_ms = int((time.time() - t0) * 1000)
 
     seg.voice_audio_path = str(out_wav)
@@ -838,6 +813,7 @@ def synthesize_segment_voice(
     seg.autofit_audio_path = None
     seg.autofit_adjusted_duration = duration
     seg.autofit_applied_speed = 1.0
+    seg.actual_playback_speed = 1.0
     seg.autofit_steps_applied = []
     seg.autofit_text_hash = compute_text_hash(text)
     seg.status = "voiced"
@@ -916,7 +892,7 @@ async def _edge_tts_batch_parallel(
                     "Standard TTS wav decode failed",
                 )
                 tmp_mp3.unlink(missing_ok=True)
-                dur = round(float(sf.info(str(out_wav)).duration), 3)
+                dur = round(float(probe_audio_duration_exact(out_wav)), 4)
                 ms = int((time.time() - t0) * 1000)
                 results[seg.id] = (out_wav, dur, f"edge_tts ({voice_id}) [primary]", ms, adaptive_rate)
             except Exception as exc:
