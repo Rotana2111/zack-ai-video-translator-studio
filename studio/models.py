@@ -107,6 +107,14 @@ class Segment(BaseModel):
     sync_overflow: bool = False
     sync_drift_ms: int = 0
     duplicate_suspect: bool = False
+    autofit_status: str = ""  # "" | MATCHED | AUTO-FITTED | OVERFLOW | NEEDS REVIEW
+    autofit_available_sec: float = 0.0
+    autofit_adjusted_duration: Optional[float] = None
+    autofit_applied_speed: float = 1.0
+    autofit_overflow_sec: float = 0.0
+    autofit_audio_path: Optional[str] = None
+    autofit_steps_applied: list[str] = Field(default_factory=list)
+    autofit_text_hash: str = ""
     scene_id: str = ""
     character_id: str = ""
     source_text_hash: str = ""
@@ -198,8 +206,12 @@ class AudioMixSettings(BaseModel):
     bgm_loop_enabled: bool = False
     separation_model: str = "auto"  # auto | hdemucs_neural | spectral_hpss
     sync_mode: str = "auto"  # auto | manual | none
-    max_speed_factor: float = 1.18
+    max_speed_factor: float = 1.15
     min_speed_factor: float = 0.90
+    autofit_preset: str = "maximum"  # natural (1.05x) | balanced (1.10x) | maximum (1.15x)
+    autofit_safety_margin_ms: int = 80
+    autofit_allow_gap_extension: bool = True
+    autofit_allow_tts_regen: bool = True
     global_offset_ms: int = 0
     preserve_silence: bool = True
     use_demucs: bool = True

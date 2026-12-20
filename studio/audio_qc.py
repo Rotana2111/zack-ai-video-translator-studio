@@ -429,6 +429,63 @@ def build_audio_qc_report(
             }
         )
 
+    # Section 8: Auto-Fit Export Validation (timing windows, unresolved overflows, text-audio match, no word truncation)
+    from studio.autofit_engine import analyze_project_autofit_status
+
+    af_rep = analyze_project_autofit_status(project)
+    af_segs = af_rep.get("segments", [])
+    unresolved_overflows = [r for r in af_segs if r["status"] == "OVERFLOW"]
+    stale_text_segs = [r["segment_id"] for r in af_segs if r.get("text_stale")]
+    truncation_suspects = [
+        r["segment_id"]
+        for r in af_segs
+        if r.get("has_adjusted_audio")
+        and r.get("raw_voice_duration", 0) > 0.8
+        and r.get("adjusted_duration", 0) < (r["raw_voice_duration"] / 1.65)
+    ]
+
+    if unresolved_overflows:
+        for r in unresolved_overflows:
+            s_obj = next((x for x in segs if x.id == r["segment_id"]), None)
+            if s_obj:
+                _flag(s_obj, f"OVERFLOW: needs +{r['overflow_sec']:.2f}s (available {r['available_duration']:.2f}s)")
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "unresolved_autofit_overflow",
+                "title": f"Unresolved Timing Overflow ({len(unresolved_overflows)} segment(s))",
+                "detail": "Even within safe speed limits, these lines exceed their available timing window before the next speaker. No words were cut.",
+                "segment_ids": [r["segment_id"] for r in unresolved_overflows[:20]],
+                "recommendation": "Run Auto-Fit All, shorten translated phrasing slightly, or review flagged segments manually.",
+            }
+        )
+    if stale_text_segs:
+        for sid in stale_text_segs:
+            s_obj = next((x for x in segs if x.id == sid), None)
+            if s_obj:
+                _flag(s_obj, "Translated text edited after voice generation — voice does not match current text")
+        issues.append(
+            {
+                "severity": "error",
+                "code": "voice_text_mismatch",
+                "title": f"Voice Audio Out of Date With Translated Text ({len(stale_text_segs)} segment(s))",
+                "detail": "Translated text was edited after audio generation; exported voice would not match the current script.",
+                "segment_ids": stale_text_segs[:20],
+                "recommendation": "Regenerate voices (and re-run Auto-Fit) for the edited segments before exporting.",
+            }
+        )
+    if truncation_suspects:
+        issues.append(
+            {
+                "severity": "error",
+                "code": "possible_word_truncation",
+                "title": f"Abnormal Duration Drop Detected ({len(truncation_suspects)} segment(s))",
+                "detail": "Adjusted audio is unusually shorter than original TTS audio — check that no words were cut.",
+                "segment_ids": truncation_suspects[:20],
+                "recommendation": "Preview the flagged segment and click Reset Original Speed if needed.",
+            }
+        )
+
     # Compute overall QC grade & score
     err_n = sum(1 for x in issues if x["severity"] == "error")
     warn_n = sum(1 for x in issues if x["severity"] == "warning")
@@ -438,6 +495,14 @@ def build_audio_qc_report(
     return {
         "grade": grade,
         "score": score,
+        "autofit_summary": {
+            "preset": af_rep["preset"],
+            "max_speed": af_rep["max_speed"],
+            "counts": af_rep["counts"],
+            "unresolved_overflows": len(unresolved_overflows),
+            "stale_text_count": len(stale_text_segs),
+            "truncation_suspects": len(truncation_suspects),
+        },
         "summary": {
             "total_segments": len(segs),
             "voiced_segments": voiced_count,

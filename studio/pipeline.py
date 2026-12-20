@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from studio.audio_qc import build_audio_qc_report
+from studio.autofit_engine import analyze_project_autofit_status, autofit_project_segments
 from studio.cache_manager import (
     clear_current_project_data,
     compute_file_fingerprint,
@@ -483,6 +484,7 @@ class PipelineManager:
 
             project.status = "voiced"
             project.last_completed_stage = "voiced"
+            analyze_project_autofit_status(project)
             save_project(project)
             elapsed = round(time.time() - t0, 1)
             msg = (
@@ -969,6 +971,49 @@ class PipelineManager:
             return {"scenes": len(scenes), "characters": len(chars)}
 
         return self.submit_job(project_id, "scene_analysis", _task)
+
+    def start_autofit_job(
+        self,
+        project_id: str,
+        preset: str | None = None,
+        segment_ids: list[int] | None = None,
+        safety_margin_ms: int | None = None,
+        allow_gap_extension: bool | None = None,
+        allow_tts_regen: bool | None = None,
+    ) -> dict[str, Any]:
+        def _task(job_id: str, cancel_ev: threading.Event) -> dict[str, Any]:
+            project = load_project(project_id)
+            if not project:
+                raise RuntimeError("Project not found.")
+            if not project.segments:
+                raise RuntimeError("No dialogue segments found.")
+
+            settings = load_settings()
+            tpl_map = {t.id: t for t in list_voice_templates()}
+            self._update_job(job_id, stage="autofit", progress=5.0, message="Auto-fitting Khmer/translated speech to dialogue timing...")
+            report = autofit_project_segments(
+                project=project,
+                settings=settings,
+                templates_map=tpl_map,
+                preset=preset,
+                segment_ids=segment_ids,
+                safety_margin_ms=safety_margin_ms,
+                allow_gap_extension=allow_gap_extension,
+                allow_tts_regen=allow_tts_regen,
+                progress_cb=lambda p, m: self._update_job(job_id, stage="autofit", progress=p, message=m),
+                cancel_check=cancel_ev.is_set,
+            )
+            save_project(project)
+            rs = report.get("run_summary", {})
+            msg = (
+                f"Auto-Fit ({rs.get('preset', 'maximum')} ≤{rs.get('max_speed', 1.15)}x): "
+                f"{rs.get('matched', 0)} matched, {rs.get('auto_fitted', 0)} fitted, "
+                f"{rs.get('overflow', 0)} overflow, {rs.get('needs_review', 0)} review."
+            )
+            self._update_job(job_id, progress=100.0, message=msg)
+            return report
+
+        return self.submit_job(project_id, "autofit", _task)
 
     # -----------------------------------------------------------------------
     # Model Download Manager (External HF Model Cache — Keeps EXE Lightweight)

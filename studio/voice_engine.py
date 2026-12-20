@@ -835,6 +835,11 @@ def synthesize_segment_voice(
     seg.validation_status = "ok"
     seg.generation_time_ms = elapsed_ms
     seg.selection_reason = resolution.selection_reason
+    seg.autofit_audio_path = None
+    seg.autofit_adjusted_duration = duration
+    seg.autofit_applied_speed = 1.0
+    seg.autofit_steps_applied = []
+    seg.autofit_text_hash = compute_text_hash(text)
     seg.status = "voiced"
     seg.error_message = None
 
@@ -1146,6 +1151,11 @@ def synthesize_all_segments(
                 seg.generation_time_ms = elapsed_ms
                 seg.applied_tts_rate_pct = int(applied_rate)
                 seg.selection_reason = res.selection_reason
+                seg.autofit_audio_path = None
+                seg.autofit_adjusted_duration = dur
+                seg.autofit_applied_speed = 1.0
+                seg.autofit_steps_applied = []
+                seg.autofit_text_hash = compute_text_hash((seg.translated_text or seg.original_text or "").strip())
                 seg.status = "voiced"
                 seg.error_message = None
                 primary_count += 1

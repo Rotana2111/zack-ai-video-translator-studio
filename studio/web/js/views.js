@@ -1648,10 +1648,23 @@ window.StudioViews = (function () {
                       <span class="tag">${esc(s.speaker_id)}</span>
                       ${s.user_edited_trans ? `<span class="tag tag-ok">🔒 Edited</span>` : ""}
                       ${s.duplicate_suspect ? `<span class="tag tag-warn" title="Adjacent identical line — flagged for review (never auto-deleted)">⚠ Dup?</span>` : ""}
-                      ${s.sync_overflow ? `<span class="tag tag-warn" title="Longer than original slot (shifted +${s.sync_drift_ms || 0}ms to avoid overlap)">⚠ Sync</span>` : ""}
+                      ${
+                        s.autofit_status === "MATCHED"
+                          ? `<span class="tag tag-ok" title="Fits cleanly inside available dialogue window (${s.autofit_available_sec || 0}s)">✓ MATCHED</span>`
+                          : s.autofit_status === "AUTO-FITTED"
+                          ? `<span class="tag tag-accent" title="Auto-fitted at ${(s.autofit_applied_speed || 1).toFixed(2)}x (${s.autofit_adjusted_duration || 0}s / ${s.autofit_available_sec || 0}s)">⏱ AUTO-FITTED ${(s.autofit_applied_speed || 1).toFixed(2)}x</span>`
+                          : s.autofit_status === "OVERFLOW"
+                          ? `<span class="tag tag-err" title="Needs +${(s.autofit_overflow_sec || 0).toFixed(2)}s beyond available window (${s.autofit_available_sec || 0}s)">⚠ OVERFLOW +${(s.autofit_overflow_sec || 0).toFixed(1)}s</span>`
+                          : s.autofit_status === "NEEDS REVIEW"
+                          ? `<span class="tag tag-warn" title="Missing audio or text edited since last generation">⚠ NEEDS REVIEW</span>`
+                          : s.sync_overflow
+                          ? `<span class="tag tag-warn" title="Longer than original slot">⚠ Sync</span>`
+                          : ""
+                      }
                     </div>
                     <div class="script-row-actions">
                       <button class="btn btn-xs" data-tla="play" data-id="${s.id}">▶ Orig</button>
+                      ${s.voice_audio_path || s.autofit_audio_path ? `<button class="btn btn-xs btn-primary" data-tla="afprev" data-id="${s.id}" title="Preview Adjusted Khmer Voice">🔊 Adjusted</button>` : ""}
                       <button class="btn btn-xs" data-tla="regen" data-id="${s.id}" title="Regenerate voice">🔄 Voice</button>
                     </div>
                   </div>
@@ -1727,6 +1740,12 @@ window.StudioViews = (function () {
           const seg = p.segments.find((s) => s.id === id);
           if (seg) A().seekVideo(seg.start);
           A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/orig-audio`, `Original #${id}`);
+        };
+      });
+      el.querySelectorAll("[data-tla='afprev']").forEach((b) => {
+        b.onclick = () => {
+          const id = parseInt(b.dataset.id, 10);
+          A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/autofit-audio`, `Adjusted Voice #${id}`);
         };
       });
       el.querySelectorAll("[data-tla='regen']").forEach((b) => { b.onclick = () => regenerateSingleSegment(parseInt(b.dataset.id, 10)); });
@@ -1884,6 +1903,38 @@ window.StudioViews = (function () {
       </div>
 
       <div id="ae-slot"></div>
+
+      <!-- Khmer Auto-Fit Speech Duration & Timeline Preview Studio -->
+      <details class="studio-card" style="padding:10px 13px;margin-top:10px;" open>
+        <summary style="cursor:pointer;font-weight:700;font-size:13px;">
+          ⏱ Auto-Fit Long Khmer Speech to Video Timing (${(m.autofit_preset || "maximum").toUpperCase()} · ≤${m.autofit_preset === "natural" ? "1.05x" : m.autofit_preset === "balanced" ? "1.10x" : "1.15x"})
+        </summary>
+        <div style="margin-top:10px;">
+          <div class="toolbar" style="margin-bottom:8px;">
+            <div class="toolbar-group" style="gap:6px;">
+              <select id="af-preset" class="compact-select" title="Maximum allowed combined speech speed">
+                <option value="natural" ${m.autofit_preset === "natural" ? "selected" : ""}>Natural (Max 1.05x)</option>
+                <option value="balanced" ${m.autofit_preset === "balanced" ? "selected" : ""}>Balanced (Max 1.10x)</option>
+                <option value="maximum" ${(m.autofit_preset || "maximum") === "maximum" ? "selected" : ""}>Maximum (Max 1.15x)</option>
+              </select>
+              <span class="small muted">Margin(ms):</span>
+              <input type="number" id="af-margin" min="20" max="400" step="10" value="${m.autofit_safety_margin_ms ?? 80}" style="width:62px;height:30px;" title="Safety gap before next speaker (ms)" />
+              <label class="small" title="Borrow safe silent gap before next dialogue"><input type="checkbox" id="af-gap" ${m.autofit_allow_gap_extension !== false ? "checked" : ""} /> Safe Gap</label>
+              <label class="small" title="Regenerate with slightly faster native TTS rate before time stretching"><input type="checkbox" id="af-regen" ${m.autofit_allow_tts_regen !== false ? "checked" : ""} /> Native Rate Regen</label>
+            </div>
+            <div class="toolbar-group" style="gap:6px;">
+              <button class="btn btn-sm btn-primary" id="af-run-all" title="Auto-fit all voiced segments into their dialogue timing windows">⚡ Auto-Fit All</button>
+              <button class="btn btn-sm" id="af-run-sel" ${state.checkedSegIds.size ? "" : "disabled"} title="Auto-fit checked segments from Translation/Auto-Fit table">🎯 Auto-Fit Selected (${state.checkedSegIds.size})</button>
+              <button class="btn btn-sm" id="af-reset-all" title="Restore original unmodified voice speed for all segments">↩ Reset Original Speed</button>
+            </div>
+          </div>
+
+          <div id="af-summary-bar" class="toolbar-group" style="gap:6px;margin-bottom:8px;">
+            <span class="small muted">Loading live duration &amp; timing window analysis...</span>
+          </div>
+          <div id="af-table-wrap" style="max-height:240px;overflow:auto;"></div>
+        </div>
+      </details>
 
       <!-- Expandable Audio Separation, Quality Check & Sync Settings -->
       <details class="studio-card" style="padding:10px 13px;margin-top:10px;">
@@ -2055,6 +2106,129 @@ window.StudioViews = (function () {
       } catch (err) { A().toast(err.message, "err"); }
       finally { e.target.disabled = false; }
     };
+
+    // Wire Khmer Auto-Fit Speech Timing Controls & Live Timeline Preview Table
+    const readAutofitOpts = () => ({
+      preset: document.getElementById("af-preset")?.value || "maximum",
+      safety_margin_ms: parseInt(document.getElementById("af-margin")?.value, 10) || 80,
+      allow_gap_extension: document.getElementById("af-gap")?.checked ?? true,
+      allow_tts_regen: document.getElementById("af-regen")?.checked ?? true,
+    });
+    const syncAutofitSettings = async () => {
+      const opts = readAutofitOpts();
+      const maxMap = { natural: 1.05, balanced: 1.10, maximum: 1.15 };
+      await A().saveProjectConfig({
+        audio_mix: {
+          ...readMix(),
+          autofit_preset: opts.preset,
+          autofit_safety_margin_ms: opts.safety_margin_ms,
+          autofit_allow_gap_extension: opts.allow_gap_extension,
+          autofit_allow_tts_regen: opts.allow_tts_regen,
+          max_speed_factor: maxMap[opts.preset] || 1.15,
+        },
+      });
+    };
+    ["af-preset", "af-margin", "af-gap", "af-regen"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", () => syncAutofitSettings().then(loadAutofitTable));
+    });
+
+    const runAutoFit = async (segIds = null) => {
+      await syncAutofitSettings();
+      const opts = readAutofitOpts();
+      const job = await A().api(`/api/projects/${p.id}/autofit/run`, {
+        method: "POST",
+        body: { ...opts, segment_ids: segIds },
+      });
+      A().trackJob(job, () => loadAutofitTable());
+    };
+    document.getElementById("af-run-all")?.addEventListener("click", () => runAutoFit(null));
+    document.getElementById("af-run-sel")?.addEventListener("click", () => runAutoFit(Array.from(state.checkedSegIds)));
+    document.getElementById("af-reset-all")?.addEventListener("click", async () => {
+      if (!confirm("Reset all segments back to their original unmodified TTS speed?")) return;
+      const res = await A().api(`/api/projects/${p.id}/autofit/reset`, { method: "POST", body: { segment_ids: null } });
+      A().state.project = res.project;
+      A().toast(`Reset ${res.report.reset_count} segment(s) to original speed.`, "ok");
+      renderAudioEditor(el, state);
+    });
+
+    async function loadAutofitTable() {
+      const bar = document.getElementById("af-summary-bar");
+      const wrap = document.getElementById("af-table-wrap");
+      if (!bar || !wrap) return;
+      try {
+        const rep = await A().api(`/api/projects/${p.id}/autofit/status`);
+        const c = rep.counts || {};
+        bar.innerHTML = `
+          <span class="tag tag-ok">✓ MATCHED: ${c["MATCHED"] || 0}</span>
+          <span class="tag tag-accent">⏱ AUTO-FITTED: ${c["AUTO-FITTED"] || 0}</span>
+          <span class="tag ${(c["OVERFLOW"] || 0) > 0 ? "tag-err" : "tag-ok"}">⚠ OVERFLOW: ${c["OVERFLOW"] || 0}</span>
+          <span class="tag ${(c["NEEDS REVIEW"] || 0) > 0 ? "tag-warn" : ""}">📝 NEEDS REVIEW: ${c["NEEDS REVIEW"] || 0}</span>
+        `;
+        const rows = (rep.segments || []).slice(0, 80);
+        if (!rows.length) {
+          wrap.innerHTML = `<div class="small muted">Generate voices first to inspect Auto-Fit durations &amp; timing windows.</div>`;
+          return;
+        }
+        const badgeCls = (st) => st === "MATCHED" ? "tag-ok" : st === "AUTO-FITTED" ? "tag-accent" : st === "OVERFLOW" ? "tag-err" : "tag-warn";
+        wrap.innerHTML = `
+          <table class="seg-table">
+            <thead>
+              <tr>
+                <th></th><th>#</th><th>Orig Dur</th><th>Window</th><th>Khmer Audio</th><th>Adjusted</th><th>Speed</th><th>Status</th><th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map((r) => `
+                <tr>
+                  <td><input type="checkbox" class="af-ck" data-id="${r.segment_id}" ${state.checkedSegIds.has(r.segment_id) ? "checked" : ""} /></td>
+                  <td><strong>#${r.segment_id}</strong></td>
+                  <td class="mono small">${r.orig_duration.toFixed(2)}s</td>
+                  <td class="mono small">${r.available_duration.toFixed(2)}s</td>
+                  <td class="mono small">${r.raw_voice_duration.toFixed(2)}s</td>
+                  <td class="mono small"><strong>${r.adjusted_duration.toFixed(2)}s</strong></td>
+                  <td class="mono small">${r.applied_speed.toFixed(2)}x</td>
+                  <td>
+                    <span class="tag ${badgeCls(r.status)}" title="${esc((r.steps_applied || []).join(" → "))}">
+                      ${esc(r.status)}${r.status === "OVERFLOW" ? ` +${r.overflow_sec.toFixed(2)}s` : ""}
+                    </span>
+                  </td>
+                  <td style="white-space:nowrap;">
+                    <button class="btn btn-xs btn-primary" data-afa="prev" data-id="${r.segment_id}" ${r.raw_voice_duration > 0 ? "" : "disabled"} title="Preview Adjusted Voice">▶</button>
+                    <button class="btn btn-xs" data-afa="fit" data-id="${r.segment_id}" ${r.raw_voice_duration > 0 ? "" : "disabled"} title="Auto-Fit this segment">🎯</button>
+                    <button class="btn btn-xs" data-afa="rst" data-id="${r.segment_id}" ${r.has_adjusted_audio ? "" : "disabled"} title="Reset Original Speed">↩</button>
+                  </td>
+                </tr>`).join("")}
+            </tbody>
+          </table>
+        `;
+        wrap.querySelectorAll(".af-ck").forEach((ck) => {
+          ck.onchange = () => {
+            const id = parseInt(ck.dataset.id, 10);
+            if (ck.checked) state.checkedSegIds.add(id); else state.checkedSegIds.delete(id);
+            const btn = document.getElementById("af-run-sel");
+            if (btn) { btn.disabled = !state.checkedSegIds.size; btn.textContent = `🎯 Auto-Fit Selected (${state.checkedSegIds.size})`; }
+          };
+        });
+        wrap.querySelectorAll("[data-afa='prev']").forEach((b) => {
+          b.onclick = () => A().playAudioUrl(`/api/projects/${p.id}/segments/${b.dataset.id}/autofit-audio`, `Adjusted Voice #${b.dataset.id}`);
+        });
+        wrap.querySelectorAll("[data-afa='fit']").forEach((b) => {
+          b.onclick = () => runAutoFit([parseInt(b.dataset.id, 10)]);
+        });
+        wrap.querySelectorAll("[data-afa='rst']").forEach((b) => {
+          b.onclick = async () => {
+            const id = parseInt(b.dataset.id, 10);
+            const res = await A().api(`/api/projects/${p.id}/autofit/reset`, { method: "POST", body: { segment_ids: [id] } });
+            A().state.project = res.project;
+            A().toast(`Reset #${id} to original speed.`, "info");
+            loadAutofitTable();
+          };
+        });
+      } catch (err) {
+        bar.innerHTML = `<span class="small muted">Auto-Fit status unavailable: ${esc(err.message)}</span>`;
+      }
+    }
+    loadAutofitTable();
   }
 
   // ========================================================================

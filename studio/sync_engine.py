@@ -95,7 +95,7 @@ def time_stretch_audio(y: np.ndarray, sr: int, speed_factor: float) -> np.ndarra
     never sound chipmunked, metallic, or robotic — with pre-fade & overshoot guard so
     librubberband never injects full-scale transient spikes/clicks at clip edges.
     """
-    if abs(speed_factor - 1.0) <= 0.025 or len(y) < int(sr * 0.15):
+    if abs(speed_factor - 1.0) <= 0.012 or len(y) < int(sr * 0.15):
         return y
 
     speed = max(0.80, min(1.38, float(speed_factor)))
@@ -281,8 +281,11 @@ def build_synchronized_mix(
 
     dub_track = np.zeros(total_samples, dtype=np.float32)
     global_off = mix_settings.global_offset_ms / 1000.0
-    max_spd = max(1.05, min(1.30, float(mix_settings.max_speed_factor)))
+    preset_caps = {"natural": 1.05, "balanced": 1.10, "maximum": 1.15}
+    preset_cap = preset_caps.get((getattr(mix_settings, "autofit_preset", "maximum") or "maximum").lower(), 1.15)
+    max_spd = max(1.04, min(preset_cap, float(mix_settings.max_speed_factor or preset_cap)))
     min_spd = max(0.84, min(0.98, float(mix_settings.min_speed_factor)))
+    safety_margin_sec = max(0.03, min(0.40, float(getattr(mix_settings, "autofit_safety_margin_ms", 80) or 80) / 1000.0))
 
     sorted_segs = sorted(segments, key=lambda s: (s.start, s.id))
     placed_count = 0
@@ -300,7 +303,7 @@ def build_synchronized_mix(
     seen_file_paths: set[str] = set()
     foreign_files_blocked = 0
     voices_root_lower = str(Path(expected_voices_dir).resolve()).lower() if expected_voices_dir else ""
-    prep_jobs: list[tuple[int, Segment, float, float, float, float]] = []
+    prep_jobs: list[tuple[int, Segment, str, bool, float, float, float, float]] = []
     for i, seg in enumerate(sorted_segs):
         seg.sync_overflow = False
         seg.sync_drift_ms = 0
@@ -309,12 +312,15 @@ def build_synchronized_mix(
             log.warning("Duplicate segment ID #%d skipped during mix", seg.id)
             continue
         seen_seg_ids.add(seg.id)
-        if not seg.voice_audio_path or not os.path.exists(seg.voice_audio_path):
+        # Prefer dedicated Khmer Auto-Fitted WAV when present & valid (never double-stretch!)
+        use_autofit_wav = bool(getattr(seg, "autofit_audio_path", None) and os.path.exists(str(seg.autofit_audio_path)))
+        chosen_wav = str(seg.autofit_audio_path) if use_autofit_wav else (seg.voice_audio_path or "")
+        if not chosen_wav or not os.path.exists(chosen_wav):
             continue
         try:
-            norm_path = str(Path(seg.voice_audio_path).resolve())
+            norm_path = str(Path(chosen_wav).resolve())
         except Exception:
-            norm_path = str(seg.voice_audio_path)
+            norm_path = str(chosen_wav)
         if voices_root_lower and not norm_path.lower().startswith(voices_root_lower):
             foreign_files_blocked += 1
             log.error("ISOLATION BLOCK: Refused foreign-project WAV for seg #%d (%s)", seg.id, norm_path)
@@ -332,22 +338,29 @@ def build_synchronized_mix(
         orig_slot = seg_end - seg_start
 
         prev_end = max(0.0, sorted_segs[i - 1].end + global_off) if i > 0 else 0.0
-        lead_slack = min(0.10, max(0.0, seg_start - prev_end - 0.05))
+        lead_slack = min(0.10, max(0.0, seg_start - prev_end - safety_margin_sec))
 
         if i + 1 < len(sorted_segs):
             nxt = sorted_segs[i + 1]
             nxt_start = max(0.0, nxt.start + global_off + (nxt.timing_offset_ms / 1000.0))
-            available_window = max(orig_slot, nxt_start - seg_start - 0.07)
+            available_window = max(orig_slot, nxt_start - seg_start - safety_margin_sec)
         else:
             available_window = orig_slot + 1.5
 
-        prep_jobs.append((i, seg, seg_start, orig_slot, available_window, lead_slack))
+        prep_jobs.append((i, seg, chosen_wav, use_autofit_wav, seg_start, orig_slot, available_window, lead_slack))
 
-    def _prepare_clip(job: tuple[int, Segment, float, float, float, float]) -> tuple[int, Segment, float, float, np.ndarray, bool]:
-        idx_i, seg, seg_start, orig_slot, available_window, lead_slack = job
-        y_clip = _read_mono_resampled(seg.voice_audio_path, sample_rate)
+    def _prepare_clip(job: tuple[int, Segment, str, bool, float, float, float, float]) -> tuple[int, Segment, float, float, np.ndarray, bool]:
+        idx_i, seg, chosen_wav, is_prefitted, seg_start, orig_slot, available_window, lead_slack = job
+        y_clip = _read_mono_resampled(chosen_wav, sample_rate)
         if len(y_clip) == 0:
             return idx_i, seg, seg_start, orig_slot, y_clip, False
+
+        if is_prefitted:
+            # Already processed by Khmer Auto-Fit engine (trim + pause opt + rate + formant stretch + polish)
+            # Never double-stretch or re-trim!
+            was_stretched = float(getattr(seg, "autofit_applied_speed", 1.0) or 1.0) > 1.01
+            y_clip = _apply_short_edge_fades(y_clip, sample_rate, fade_ms=10)
+            return idx_i, seg, seg_start, orig_slot, y_clip, was_stretched
 
         if mix_settings.preserve_silence:
             y_clip = trim_clip_edges(y_clip, sample_rate)
@@ -365,11 +378,11 @@ def build_synchronized_mix(
 
         # Prevent compounded speed distortion: account for native TTS rate already baked into WAV!
         already_rate = 1.0 + (float(getattr(seg, "applied_tts_rate_pct", 0) or 0) / 100.0)
-        safe_remaining_max = max(1.0, min(max_spd, 1.24 / max(0.85, already_rate)))
+        safe_remaining_max = max(1.0, min(max_spd, max(1.15, max_spd) / max(0.85, already_rate)))
 
         speed = 1.0
         if seg.speed_override is not None and abs(seg.speed_override - 1.0) > 0.01:
-            speed = max(0.80, min(1.30, float(seg.speed_override)))
+            speed = max(0.80, min(1.15, float(seg.speed_override)))
         elif mix_settings.sync_mode == "auto":
             if clip_dur > effective_window and effective_window > 0.25:
                 # Only speed up within natural compounded cap (never chipmunk/distort!)

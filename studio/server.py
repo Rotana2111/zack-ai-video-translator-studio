@@ -31,6 +31,11 @@ from studio.assignment_manager import (
     validate_project_assignments,
 )
 from studio.audio_qc import build_audio_qc_report
+from studio.autofit_engine import (
+    AUTOFIT_PRESETS,
+    analyze_project_autofit_status,
+    reset_project_autofit,
+)
 from studio.cache_manager import (
     clear_all_app_cache,
     clear_current_project_data,
@@ -1790,6 +1795,67 @@ def api_reassign_speaker_to_character(project_id: str, req: ReassignSpeakerCharR
     recompute_speaker_stats(proj)
     save_project(proj)
     return proj.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Auto-Fit Long Khmer Speech Duration Endpoints
+# ---------------------------------------------------------------------------
+class AutoFitRunReq(BaseModel):
+    preset: Optional[str] = None  # natural (1.05x) | balanced (1.10x) | maximum (1.15x)
+    segment_ids: Optional[list[int]] = None
+    safety_margin_ms: Optional[int] = None
+    allow_gap_extension: Optional[bool] = None
+    allow_tts_regen: Optional[bool] = None
+
+
+class AutoFitResetReq(BaseModel):
+    segment_ids: Optional[list[int]] = None
+
+
+@app.get("/api/projects/{project_id}/autofit/status")
+def api_autofit_status(project_id: str):
+    """Return live per-segment duration, available timing window, speed, overflow & sync status."""
+    proj = _require_project(project_id)
+    report = analyze_project_autofit_status(proj)
+    report["presets"] = AUTOFIT_PRESETS
+    save_project(proj)
+    return report
+
+
+@app.post("/api/projects/{project_id}/autofit/run")
+def api_autofit_run(project_id: str, req: AutoFitRunReq):
+    """Start non-blocking Khmer-safe Auto-Fit Speech Duration job for all or selected segments."""
+    _require_project(project_id)
+    return PIPELINE.start_autofit_job(
+        project_id,
+        preset=req.preset,
+        segment_ids=req.segment_ids,
+        safety_margin_ms=req.safety_margin_ms,
+        allow_gap_extension=req.allow_gap_extension,
+        allow_tts_regen=req.allow_tts_regen,
+    )
+
+
+@app.post("/api/projects/{project_id}/autofit/reset")
+def api_autofit_reset(project_id: str, req: AutoFitResetReq):
+    """Reset adjusted playback speed & delete auto-fit WAVs, restoring original TTS audio."""
+    proj = _require_project(project_id)
+    report = reset_project_autofit(proj, segment_ids=req.segment_ids)
+    save_project(proj)
+    return {"report": report, "project": proj.model_dump()}
+
+
+@app.get("/api/projects/{project_id}/segments/{seg_id}/autofit-audio")
+def api_segment_autofit_audio(project_id: str, seg_id: int):
+    """Stream the auto-fitted voice WAV (or original voice WAV if not adjusted) for preview."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    wav_path = seg.autofit_audio_path if (seg.autofit_audio_path and os.path.exists(seg.autofit_audio_path)) else seg.voice_audio_path
+    if not wav_path or not os.path.exists(wav_path):
+        raise HTTPException(status_code=404, detail="No generated voice audio found for this segment.")
+    return FileResponse(str(wav_path), media_type="audio/wav")
 
 
 # ---------------------------------------------------------------------------
