@@ -76,7 +76,7 @@ def _extract_segment_acoustic_features(y: np.ndarray, sr: int) -> tuple[np.ndarr
 
     y_norm = y_trim / (np.max(np.abs(y_trim)) + 1e-7)
 
-    # 1. Pitch F0 via YIN across human speech range (65Hz - 380Hz)
+    # 1. Octave-error-resistant Pitch F0 via YIN across human speech range (65Hz - 380Hz)
     f0_med = 0.0
     f0_iqr = 0.0
     voiced_ratio = 0.0
@@ -85,17 +85,21 @@ def _extract_segment_acoustic_features(y: np.ndarray, sr: int) -> tuple[np.ndarr
         energy = librosa.feature.rms(y=y_norm, frame_length=1024, hop_length=256)[0]
         min_len = min(len(f0), len(energy))
         if min_len >= 3:
-            e_thresh = float(np.percentile(energy[:min_len], 38))
-            voiced_mask = (f0[:min_len] > 72) & (f0[:min_len] < 355) & (energy[:min_len] >= e_thresh)
+            e_thresh = float(np.percentile(energy[:min_len], 42))
+            voiced_mask = (f0[:min_len] > 70) & (f0[:min_len] < 355) & (energy[:min_len] >= e_thresh)
             voiced_f0 = f0[:min_len][voiced_mask]
             voiced_ratio = float(len(voiced_f0)) / float(min_len)
             if len(voiced_f0) >= 3:
-                f0_med = float(np.median(voiced_f0))
+                # Suppress isolated YIN octave-doubling/halving spikes using trimmed core [20%..80%]
+                lo_q, hi_q = np.percentile(voiced_f0, [20, 80])
+                core_f0 = voiced_f0[(voiced_f0 >= lo_q) & (voiced_f0 <= hi_q)]
+                use_f0 = core_f0 if len(core_f0) >= 2 else voiced_f0
+                f0_med = float(np.median(use_f0))
                 f0_iqr = float(np.percentile(voiced_f0, 75) - np.percentile(voiced_f0, 25))
     except Exception:
         pass
 
-    # 2. Speech-frame energy gating so BGM in silent pauses doesn't corrupt timbre
+    # 2. Speech-frame energy gating so BGM/silence pauses don't corrupt vocal-tract timbre
     mfcc = librosa.feature.mfcc(y=y_norm, sr=sr, n_mfcc=20, n_fft=512, hop_length=160)
     frame_e = librosa.feature.rms(y=y_norm, frame_length=512, hop_length=160)[0]
     m_len = min(mfcc.shape[1], len(frame_e))
@@ -105,18 +109,12 @@ def _extract_segment_acoustic_features(y: np.ndarray, sr: int) -> tuple[np.ndarr
     if not np.any(speech_mask):
         speech_mask = np.ones(m_len, dtype=bool)
 
-    # Drop C0 (loudness) so volume/BGM changes never split the same speaker
+    # Drop C0 (loudness) so shouting vs whispering loudness changes NEVER split the same speaker!
     mfcc_timbre = mfcc[1:, speech_mask]
     mfcc_mean = np.mean(mfcc_timbre, axis=1)
     mfcc_std = np.std(mfcc_timbre, axis=1)
 
-    if mfcc_timbre.shape[1] >= 5:
-        delta = librosa.feature.delta(mfcc_timbre, width=min(5, mfcc_timbre.shape[1] | 1))
-        delta_mean = np.mean(delta, axis=1)
-    else:
-        delta_mean = np.zeros_like(mfcc_mean)
-
-    # 3. Formant-band spectral energy ratios (separate vocal tract length & similar voices!)
+    # 3. Formant-band spectral energy ratios (vocal tract length cues — stable across shouts & whispers!)
     S = np.abs(librosa.stft(y_norm, n_fft=512, hop_length=160))[:, :m_len][:, speech_mask]
     freqs = librosa.fft_frequencies(sr=sr, n_fft=512)
     total_spec = float(np.sum(S) + 1e-8)
@@ -124,23 +122,26 @@ def _extract_segment_acoustic_features(y: np.ndarray, sr: int) -> tuple[np.ndarr
     b2 = float(np.sum(S[(freqs >= 850) & (freqs < 2100), :])) / total_spec
     b3 = float(np.sum(S[(freqs >= 2100) & (freqs < 3800), :])) / total_spec
     b4 = float(np.sum(S[(freqs >= 3800) & (freqs < 7200), :])) / total_spec
+    vtl_ratio = (b2 + b3) / max(b1, 0.05)  # Higher for shorter female vocal tract, lower for deeper male tract
 
     centroid = float(np.mean(librosa.feature.spectral_centroid(S=S, sr=sr)))
     bandwidth = float(np.mean(librosa.feature.spectral_bandwidth(S=S, sr=sr)))
+    flatness = float(np.mean(librosa.feature.spectral_flatness(S=S)))
     try:
         contrast = np.mean(librosa.feature.spectral_contrast(S=S, sr=sr, n_bands=5), axis=1)
     except Exception:
         contrast = np.zeros(6, dtype=np.float32)
 
-    log_f0 = float(np.log2(max(70.0, f0_med) / 150.0)) if f0_med > 0 else 0.0
+    # Only include log_f0 when speech is genuinely voiced (avoids whisper=0Hz splitting a speaker!)
+    log_f0 = float(np.log2(max(70.0, f0_med) / 150.0)) if (f0_med > 70.0 and voiced_ratio >= 0.20 and flatness < 0.03) else 0.0
 
-    # Crisp 39-dim speaker timbre embedding (weights applied AFTER standardization!)
+    # Crisp 39-dim vocal-tract speaker embedding (identity separated from pitch/loudness!)
     emb = np.concatenate([
         mfcc_mean,          # 0..18  (19 dims): core vocal-tract timbre (C1..C19)
         contrast,           # 19..24 (6 dims): harmonic vs noise spectral contrast
         np.array([
             b1, b2, b3, b4, # 25..28 (4 dims): formant-band energy ratios
-            log_f0,         # 29     (1 dim):  log pitch register
+            log_f0,         # 29     (1 dim):  damped log pitch register (low weight!)
             centroid,       # 30     (1 dim):  spectral brightness
             bandwidth,      # 31     (1 dim):  vocal tract bandwidth
         ]),
@@ -153,6 +154,8 @@ def _extract_segment_acoustic_features(y: np.ndarray, sr: int) -> tuple[np.ndarr
         "centroid": round(centroid, 1),
         "energy_db": energy_db,
         "voiced_ratio": round(voiced_ratio, 2),
+        "vtl_ratio": round(vtl_ratio, 3),
+        "flatness": round(flatness, 5),
     }
     return emb, stats
 
@@ -161,47 +164,67 @@ def classify_gender_from_acoustics(
     f0_values: list[float],
     centroids: list[float],
     total_duration: float = 0.0,
+    vtl_ratios: list[float] | None = None,
 ) -> tuple[str, float, str, float]:
     """
-    3-class acoustic voice gender presentation classifier:
+    3-class acoustic voice gender presentation classifier combining octave-resistant F0
+    with Vocal Tract Length (VTL) formant cues so shouting males / soft females aren't misclassified:
       - 'female' (high/medium confidence)
       - 'male' (high/medium confidence)
-      - 'uncertain' (low/medium confidence when in ambiguous 148-172Hz zone or insufficient voiced frames)
+      - 'uncertain' (low/medium confidence in ambiguous overlap zone -> forces manual review!)
     Returns (gender_presentation, confidence_0_to_1, confidence_level, median_f0_hz).
     """
-    valid_f0 = [v for v in f0_values if 72.0 <= v <= 355.0]
+    valid_f0 = [v for v in f0_values if 70.0 <= v <= 355.0]
     avg_cent = float(np.median(centroids)) if centroids else 1500.0
+    avg_vtl = float(np.median(vtl_ratios)) if vtl_ratios else 0.0
 
     if not valid_f0:
         return "uncertain", 0.42, "low", 0.0
 
-    med_f0 = float(np.median(valid_f0))
-    dur_bonus = 0.05 if total_duration >= 4.0 else (-0.06 if total_duration < 1.2 else 0.0)
+    # Use trimmed median to resist isolated shout/whisper/octave-error segments
+    if len(valid_f0) >= 5:
+        lo, hi = np.percentile(valid_f0, [15, 85])
+        trimmed = [v for v in valid_f0 if lo <= v <= hi]
+        med_f0 = float(np.median(trimmed)) if trimmed else float(np.median(valid_f0))
+    else:
+        med_f0 = float(np.median(valid_f0))
 
-    # Clear Female register (>= 175 Hz)
-    if med_f0 >= 175.0:
-        conf = max(0.55, min(0.98, 0.76 + (med_f0 - 175.0) / 135.0 + dur_bonus))
+    dur_bonus = 0.05 if total_duration >= 4.0 else (-0.06 if total_duration < 1.2 else 0.0)
+    # VTL formant nudge: shorter female vocal tracts have higher formant energy ratio & centroid
+    vtl_female_hint = (avg_vtl >= 1.25) or (avg_cent >= 1850.0)
+    vtl_male_hint = (0.0 < avg_vtl <= 0.95) or (avg_cent <= 1450.0)
+
+    # Clear Female register (>= 180 Hz)
+    if med_f0 >= 180.0:
+        # Guard against shouting tenor male (high pitch but deep male vocal-tract formants!)
+        if med_f0 < 205.0 and vtl_male_hint and avg_cent < 1350.0:
+            return "uncertain", 0.54, "low", round(med_f0, 1)
+        conf = max(0.58, min(0.98, 0.78 + (med_f0 - 180.0) / 130.0 + dur_bonus))
         level = "high" if conf >= 0.78 else "medium"
         return "female", round(conf, 2), level, round(med_f0, 1)
 
     # Clear Male register (<= 145 Hz)
     if med_f0 <= 145.0:
-        conf = max(0.55, min(0.98, 0.76 + (145.0 - med_f0) / 105.0 + dur_bonus))
+        conf = max(0.58, min(0.98, 0.78 + (145.0 - med_f0) / 100.0 + dur_bonus))
         level = "high" if conf >= 0.78 else "medium"
         return "male", round(conf, 2), level, round(med_f0, 1)
 
-    # Ambiguous overlap zone (145 Hz - 175 Hz): classify as uncertain if close to center (152-168Hz)
-    if 152.0 <= med_f0 <= 168.0:
-        conf = round(max(0.35, min(0.58, 0.50 + dur_bonus)), 2)
+    # Ambiguous overlap zone (145 Hz - 180 Hz): require strong VTL agreement, else mark UNCERTAIN!
+    if 152.0 <= med_f0 <= 170.0:
+        conf = round(max(0.38, min(0.58, 0.50 + dur_bonus)), 2)
         return "uncertain", conf, "low", round(med_f0, 1)
 
-    # Mildly leaning female (168 - 175Hz) or male (145 - 152Hz) -> medium confidence
-    if med_f0 > 168.0:
-        conf = round(max(0.58, min(0.75, 0.64 + (0.04 if avg_cent > 1750 else -0.04) + dur_bonus)), 2)
-        return "female", conf, "medium", round(med_f0, 1)
+    if med_f0 > 170.0:
+        if vtl_female_hint:
+            conf = round(max(0.62, min(0.77, 0.68 + dur_bonus)), 2)
+            return "female", conf, "medium", round(med_f0, 1)
+        return "uncertain", 0.54, "low", round(med_f0, 1)
 
-    conf = round(max(0.58, min(0.75, 0.64 + (0.04 if avg_cent < 1650 else -0.04) + dur_bonus)), 2)
-    return "male", conf, "medium", round(med_f0, 1)
+    # 145 - 152 Hz: male-leaning
+    if vtl_male_hint or med_f0 <= 149.0:
+        conf = round(max(0.62, min(0.77, 0.68 + dur_bonus)), 2)
+        return "male", conf, "medium", round(med_f0, 1)
+    return "uncertain", 0.54, "low", round(med_f0, 1)
 
 
 def summarize_voice_characteristics(f0_med: float, f0_iqr: float, centroid: float, energy_db: float, gender: str) -> dict[str, Any]:
@@ -371,7 +394,7 @@ def evaluate_speaker_compatibility(spk: SpeakerProfile, char_obj: dict[str, Any]
 def assign_distinct_speaker_voices(
     speakers: list[SpeakerProfile],
     target_language: str,
-    preferred_engine: str = "voxcpm2",
+    preferred_engine: str = "edge_tts",
     force_reassign: bool = False,
 ) -> list[SpeakerProfile]:
     """
@@ -547,23 +570,23 @@ def _cluster_embeddings_auto(
     max_speakers: int,
 ) -> tuple[np.ndarray, int]:
     """
-    Cluster segment embeddings cleanly across the full video timeline:
-      - Accurately keeps single-speaker videos as 1 cluster (no false splits)
-      - Separates 2..8 speakers including 3F+2M and similar-timbre voices
-      - Merges recurring speakers appearing at the start & end into one ID
+    Emotion/Shout/Whisper-Resilient Global Speaker Clustering:
+      - Separates vocal-tract identity (MFCC C1..C19 + Formant ratios) from pitch/loudness
+      - A single speaker shouting, whispering, or changing emotion stays ONE persistent speaker!
+      - Separates 2..8 genuinely distinct speakers (e.g. 3M + 3F) and merges returning voices
     """
     n = X_raw.shape[0]
     if n < 2:
         return np.zeros(n, dtype=int), 1
 
-    # Standardize first, THEN apply domain weights (so weights aren't cancelled by StandardScaler!)
+    # Domain-weighted vocal-tract feature space (low pitch weight so shouting/whispering never splits!)
     X_std = StandardScaler().fit_transform(X_raw)
-    X_std[:, 0:19] *= 1.45   # core vocal-tract MFCC C1..C19
-    X_std[:, 19:25] *= 0.65  # spectral contrast
-    X_std[:, 25:29] *= 1.35  # formant-band energy ratios (separates similar-pitch voices!)
-    X_std[:, 29] *= 2.20     # log_f0 pitch register
-    X_std[:, 30:32] *= 0.90  # spectral centroid & bandwidth
-    X_std[:, 32:] *= 0.25    # articulation spread (low weight to avoid noise)
+    X_std[:, 0:19] *= 1.85   # core vocal-tract timbre MFCC C1..C19 (primary speaker identity!)
+    X_std[:, 19:25] *= 0.55  # spectral contrast
+    X_std[:, 25:29] *= 1.45  # formant-band energy ratios (vocal tract length!)
+    X_std[:, 29] *= 0.45     # damped pitch register (kept low so shouts/whispers don't create fake speakers!)
+    X_std[:, 30:32] *= 0.65  # spectral centroid & bandwidth
+    X_std[:, 32:] *= 0.20    # articulation spread
     norms = np.linalg.norm(X_std, axis=1, keepdims=True) + 1e-8
     X = X_std / norms
 
@@ -578,19 +601,22 @@ def _cluster_embeddings_auto(
     if upper_k < 2:
         return np.zeros(n, dtype=int), 1
 
-    # Single-speaker homogeneity guard (prevents over-splitting 1 male or 1 female speaker!)
-    nz_f0 = [v for v in valid_f0s if 72.0 <= v <= 355.0]
-    f0_spread = float(np.percentile(nz_f0, 90) - np.percentile(nz_f0, 10)) if len(nz_f0) >= 3 else 0.0
-
-    # Check raw unstandardized timbre spread (StandardScaler inflates noise when all segments are 1 identical speaker!)
-    raw_mfcc = X_raw[:, :19]
-    raw_mfcc_norm = raw_mfcc / (np.linalg.norm(raw_mfcc, axis=1, keepdims=True) + 1e-8)
-    raw_p90 = float(np.percentile(pdist(raw_mfcc_norm, metric="cosine"), 90)) if len(raw_mfcc_norm) >= 2 else 0.0
-    if raw_p90 < 0.035 and f0_spread < 28.0:
+    # Single-speaker homogeneity guard based on VOCAL-TRACT FORMANT & TIMBRE stability
+    # (invariant to shouting loudness, pitch spikes, or breathy whispering!).
+    raw_vt = np.hstack([X_raw[:, 2:16], X_raw[:, 25:29] * 12.0])
+    raw_vt_norm = raw_vt / (np.linalg.norm(raw_vt, axis=1, keepdims=True) + 1e-8)
+    raw_fmt = X_raw[:, 25:29]
+    raw_fmt_norm = raw_fmt / (np.linalg.norm(raw_fmt, axis=1, keepdims=True) + 1e-8)
+    fmt_p90 = float(np.percentile(pdist(raw_fmt_norm, metric="cosine"), 90)) if len(raw_fmt_norm) >= 2 else 0.0
+    cent_spread = float(np.percentile(X_raw[:, 30], 90) - np.percentile(X_raw[:, 30], 10)) if n >= 3 else 0.0
+    vt_dists = pdist(raw_vt_norm, metric="cosine") if len(raw_vt_norm) >= 2 else np.array([0.0])
+    vt_p90 = float(np.percentile(vt_dists, 90))
+    vt_med = float(np.median(vt_dists))
+    if (vt_p90 < 0.065 and vt_med < 0.032) or (fmt_p90 < 0.015 and cent_spread < 240.0):
         return np.zeros(n, dtype=int), 1
 
     best_k = 1
-    best_score = 0.22  # Calibrated threshold to split only genuinely distinct voices
+    best_score = 0.28  # Conservative silhouette threshold prevents over-splitting emotional speech
     best_labels = np.zeros(n, dtype=int)
 
     for k in range(2, upper_k + 1):
@@ -598,7 +624,6 @@ def _cluster_embeddings_auto(
             clust = AgglomerativeClustering(n_clusters=k, metric="cosine", linkage="average")
             cand = clust.fit_predict(X)
             counts = np.bincount(cand)
-            # Avoid single-utterance splinter noise when there are many segments
             if np.min(counts) == 1 and n >= 7 and k > 2:
                 continue
             sil = float(silhouette_score(X, cand, metric="cosine"))
@@ -609,6 +634,48 @@ def _cluster_embeddings_auto(
         except Exception:
             continue
 
+    # Post-cluster Vocal-Tract Re-Identification Merge:
+    # If two clusters share the same vocal-tract formant envelope (cosine sim >= 0.985 & close spectral centroid)
+    # OR near-identical vocal-tract MFCC centroids (sim >= 0.96), they are the SAME person shouting/whispering -> merge!
+    if best_k > 1:
+        merged = best_labels.copy()
+        changed = True
+        while changed:
+            changed = False
+            uniq = sorted(set(int(v) for v in merged))
+            if len(uniq) <= 1:
+                break
+            centroids_vt = {}
+            centroids_fmt = {}
+            centroids_cent = {}
+            centroids_contrast = {}
+            for cid in uniq:
+                c_vec = np.mean(raw_vt_norm[merged == cid], axis=0)
+                centroids_vt[cid] = c_vec / (np.linalg.norm(c_vec) + 1e-8)
+                f_vec = np.mean(raw_fmt_norm[merged == cid], axis=0)
+                centroids_fmt[cid] = f_vec / (np.linalg.norm(f_vec) + 1e-8)
+                centroids_cent[cid] = float(np.median(X_raw[merged == cid, 30]))
+                centroids_contrast[cid] = float(np.median(np.mean(X_raw[merged == cid, 19:25], axis=1)))
+            for i_idx in range(len(uniq)):
+                for j_idx in range(i_idx + 1, len(uniq)):
+                    c1, c2 = uniq[i_idx], uniq[j_idx]
+                    sim_vt = float(np.dot(centroids_vt[c1], centroids_vt[c2]))
+                    sim_fmt = float(np.dot(centroids_fmt[c1], centroids_fmt[c2]))
+                    cent_diff = abs(centroids_cent[c1] - centroids_cent[c2])
+                    # Whisper / breathy speech has much lower harmonic spectral contrast than voiced speech
+                    one_is_whisper = min(centroids_contrast[c1], centroids_contrast[c2]) < 18.5 and abs(centroids_contrast[c1] - centroids_contrast[c2]) > 4.0
+                    if sim_vt >= 0.96 or (sim_fmt >= 0.985 and cent_diff < 220.0) or (one_is_whisper and sim_fmt >= 0.94):
+                        merged[merged == c2] = c1
+                        changed = True
+                        break
+                if changed:
+                    break
+        # Compact labels 0..K-1
+        final_uniq = sorted(set(int(v) for v in merged))
+        remap_int = {old: idx for idx, old in enumerate(final_uniq)}
+        best_labels = np.array([remap_int[int(v)] for v in merged], dtype=int)
+        best_k = len(final_uniq)
+
     return best_labels, best_k
 
 
@@ -617,7 +684,7 @@ def diarize_and_match_speakers(
     segments: list[Segment],
     voices_dir: Path,
     target_language: str = "km",
-    preferred_engine: str = "voxcpm2",
+    preferred_engine: str = "edge_tts",
     num_speakers: int | None = None,
     max_speakers: int = 8,
     progress_cb: Callable[[float, str], None] | None = None,
@@ -674,8 +741,25 @@ def diarize_and_match_speakers(
         labels = [0] * len(segments)
         seg_confidences = [0.80] * len(segments)
     else:
-        X_raw = np.vstack([embeddings[i] for i in valid_indices])
-        valid_f0s = [f0s[i] for i in valid_indices]
+        # Separate clearly voiced speech segments from breathy/whispered segments
+        # (whispers have softer energy + noisy spectral flatness or unstable F0 -> must NOT spawn fake new speakers!)
+        all_e = [seg_stats[i]["energy_db"] for i in valid_indices]
+        med_e = float(np.median(all_e)) if all_e else -25.0
+        voiced_indices = [
+            i
+            for i in valid_indices
+            if not (
+                seg_stats[i]["f0_iqr"] >= 70.0
+                or seg_stats[i]["voiced_ratio"] < 0.14
+                or (seg_stats[i]["energy_db"] <= med_e - 7.0 and (seg_stats[i].get("flatness", 0.0) >= 0.008 or seg_stats[i]["f0_iqr"] >= 32.0))
+            )
+        ]
+        # Fall back to all valid indices if too few voiced segments exist
+        cluster_indices = voiced_indices if len(voiced_indices) >= 2 else valid_indices
+        whisper_indices = [i for i in valid_indices if i not in set(cluster_indices)]
+
+        X_raw = np.vstack([embeddings[i] for i in cluster_indices])
+        valid_f0s = [f0s[i] for i in cluster_indices]
         valid_labels, best_k = _cluster_embeddings_auto(X_raw, valid_f0s, num_speakers, max_speakers)
 
         # Compute per-segment cosine similarity confidence to its assigned cluster centroid
@@ -688,13 +772,33 @@ def diarize_and_match_speakers(
         for cid, vec in cluster_centers.items():
             cluster_centers[cid] = vec / (np.linalg.norm(vec) + 1e-8)
 
+        # Raw formant+MFCC centroids for attaching whispered segments to their true speaker
+        raw_centers = {
+            cid: np.mean(X_raw[valid_labels == cid, :29], axis=0)
+            for cid in range(best_k)
+        }
+        for cid, vec in raw_centers.items():
+            raw_centers[cid] = vec / (np.linalg.norm(vec) + 1e-8)
+
         labels = [-1] * len(segments)
         seg_confidences = [0.65] * len(segments)
-        for pos, seg_idx in enumerate(valid_indices):
+        for pos, seg_idx in enumerate(cluster_indices):
             lb = int(valid_labels[pos])
             labels[seg_idx] = lb
             sim = float(np.dot(X_norm[pos], cluster_centers[lb]))
             seg_confidences[seg_idx] = round(max(0.45, min(0.99, (sim + 1.0) * 0.5)), 2)
+
+        # Attach whispered segments to the best-matching voiced speaker (keeps speaker identity intact!)
+        for w_idx in whisper_indices:
+            if best_k == 1:
+                labels[w_idx] = 0
+                seg_confidences[w_idx] = 0.78
+            else:
+                w_vec = embeddings[w_idx][:29]
+                w_vec = w_vec / (np.linalg.norm(w_vec) + 1e-8)
+                best_cid = max(raw_centers.keys(), key=lambda c: float(np.dot(w_vec, raw_centers[c])))
+                labels[w_idx] = best_cid
+                seg_confidences[w_idx] = 0.68
 
         # Fill any short/unvoiced segments from closest neighboring segment
         for i in range(len(segments)):
@@ -704,12 +808,12 @@ def diarize_and_match_speakers(
                 else:
                     labels[i] = next((labels[j] for j in range(i + 1, len(segments)) if labels[j] != -1), 0)
 
-    # Chronologically order Speaker IDs by first appearance (SPEAKER_01, SPEAKER_02, ...)
+    # Chronologically order persistent Speaker IDs by first appearance (SPEAKER_0001, SPEAKER_0002, ...)
     first_seen_order: list[int] = []
     for lb in labels:
         if lb not in first_seen_order:
             first_seen_order.append(lb)
-    remap = {old_lb: f"SPEAKER_{idx + 1:02d}" for idx, old_lb in enumerate(first_seen_order)}
+    remap = {old_lb: f"SPEAKER_{idx + 1:04d}" for idx, old_lb in enumerate(first_seen_order)}
 
     for seg, lb, sconf in zip(segments, labels, seg_confidences):
         seg.speaker_id = remap[lb]
@@ -728,6 +832,7 @@ def diarize_and_match_speakers(
         spk_f0s = [f0s[i] for i in spk_indices if f0s[i] > 0]
         spk_iqrs = [seg_stats[i]["f0_iqr"] for i in spk_indices if seg_stats[i]["f0_iqr"] > 0]
         spk_cents = [centroids[i] for i in spk_indices if centroids[i] > 0]
+        spk_vtls = [seg_stats[i].get("vtl_ratio", 0.0) for i in spk_indices if seg_stats[i].get("vtl_ratio", 0.0) > 0]
         spk_energies = [seg_stats[i]["energy_db"] for i in spk_indices]
         spk_embs = [embeddings[i] for i in spk_indices if embeddings[i] is not None]
 
@@ -735,7 +840,7 @@ def diarize_and_match_speakers(
         last_app = round(max(s.end for s in spk_segs), 2)
         total_dur = round(sum(max(0.0, s.end - s.start) for s in spk_segs), 2)
 
-        gender, g_conf, conf_level, med_f0 = classify_gender_from_acoustics(spk_f0s, spk_cents, total_dur)
+        gender, g_conf, conf_level, med_f0 = classify_gender_from_acoustics(spk_f0s, spk_cents, total_dur, spk_vtls)
         med_iqr = float(np.median(spk_iqrs)) if spk_iqrs else 0.0
         med_cent = float(np.median(spk_cents)) if spk_cents else 1500.0
         med_energy = float(np.median(spk_energies)) if spk_energies else -25.0
@@ -847,9 +952,9 @@ def add_manual_speaker(
     display_name: str = "",
     gender: str = "female",
     voice_character_id: str | None = None,
-    voice_engine: str = "voxcpm2",
+    voice_engine: str = "edge_tts",
 ) -> SpeakerProfile:
-    """Manually add a new speaker profile to the project."""
+    """Manually add a new speaker profile to the project with persistent SPEAKER_000X ID."""
     existing_nums = []
     for s in project.speakers:
         try:
@@ -857,7 +962,7 @@ def add_manual_speaker(
         except Exception:
             pass
     next_num = (max(existing_nums) + 1) if existing_nums else 1
-    spk_id = f"SPEAKER_{next_num:02d}"
+    spk_id = f"SPEAKER_{next_num:04d}"
     g = gender if gender in ("female", "male", "uncertain") else "female"
     color = SPEAKER_COLORS[(next_num - 1) % len(SPEAKER_COLORS)]
     g_lbl = "Female" if g == "female" else ("Male" if g == "male" else "Uncertain")

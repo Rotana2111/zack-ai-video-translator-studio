@@ -23,6 +23,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from studio import __app_name__, __version__
+from studio.assignment_manager import (
+    get_tts_engines_status,
+    load_generation_logs,
+    resolve_and_validate_segment,
+    sync_speaker_character_fields,
+    validate_project_assignments,
+)
 from studio.config import (
     BUNDLE_DIR,
     FALLBACK_VOICE_POOLS,
@@ -544,6 +551,7 @@ def api_update_project(project_id: str, payload: dict[str, Any]):
         "workflow_mode",
         "review_approved",
         "voice_mode",
+        "default_tts_engine",
         "single_voice_character_id",
         "single_voice_engine",
         "glossary",
@@ -889,34 +897,39 @@ def api_regenerate_segment_voice(project_id: str, seg_id: int):
 
     settings = load_settings()
     folders = ensure_project_folders(Path(proj.project_dir))
-    if proj.voice_mode == "single":
-        spk = build_speaker_from_character(
+    tpl_map = {t.id: t for t in list_voice_templates()}
+    single_spk = (
+        build_speaker_from_character(
             proj.single_voice_character_id,
-            voice_engine=proj.single_voice_engine,
+            voice_engine=proj.single_voice_engine or proj.default_tts_engine or "edge_tts",
             fallback_lang=proj.target_language,
         )
-        tpl = None
-    else:
-        spk = next((sp for sp in proj.speakers if sp.speaker_id == seg.speaker_id), None)
-        if not spk:
-            spk = SpeakerProfile(speaker_id=seg.speaker_id, display_name=seg.speaker_id)
-            assign_distinct_speaker_voices([spk], proj.target_language, settings.voxcpm2_prefer_engine)
-        tpl = get_voice_template(spk.voice_template_id) if spk.voice_template_id else None
+        if proj.voice_mode == "single"
+        else None
+    )
+
+    res = resolve_and_validate_segment(proj, seg, settings, tpl_map, single_voice_speaker=single_spk)
+    if not res.valid:
+        seg.status = "error"
+        seg.validation_status = res.validation_status
+        seg.error_message = res.error_message
+        seg.selection_reason = res.selection_reason
+        save_project(proj)
+        raise HTTPException(status_code=400, detail=res.error_message)
+
+    spk = single_spk if single_spk else next(sp for sp in proj.speakers if sp.speaker_id == seg.speaker_id)
+    tpl = tpl_map.get(spk.voice_template_id) if spk.voice_template_id else None
 
     try:
         wav_path, dur, engine_used = synthesize_segment_voice(
-            seg, spk, proj.target_language, folders["voices"], settings, tpl
+            seg, spk, proj.target_language, folders["voices"], settings, tpl, project=proj, resolution=res
         )
     except Exception as exc:
+        save_project(proj)
         raise HTTPException(status_code=500, detail=str(exc))
 
-    seg.voice_audio_path = str(wav_path)
-    seg.voice_duration = dur
-    seg.voice_engine_used = engine_used
-    seg.status = "voiced"
-    seg.error_message = None
     save_project(proj)
-    return {"segment": seg.model_dump(), "engine_used": engine_used}
+    return {"segment": seg.model_dump(), "engine_used": engine_used, "selection_reason": res.selection_reason}
 
 
 # ---------------------------------------------------------------------------
@@ -949,21 +962,40 @@ def api_translate(project_id: str, req: TranslateReq):
 def api_update_speakers(project_id: str, req: UpdateSpeakersReq):
     proj = _require_project(project_id)
     settings = load_settings()
-    # Keep distinct fallback voices matched to updated genders
-    old_genders = {s.speaker_id: s.gender for s in proj.speakers}
+    eff_default_engine = proj.default_tts_engine or settings.default_tts_engine or "edge_tts"
+
+    old_by_id = {s.speaker_id: s for s in proj.speakers}
     proj.speakers = req.speakers
+    gender_changed_ids: set[str] = set()
+
     for spk in proj.speakers:
-        spk.manual_override = True
-        if old_genders.get(spk.speaker_id) != spk.gender:
+        old = old_by_id.get(spk.speaker_id)
+        gender_changed = old is not None and old.gender != spk.gender
+        char_changed = old is not None and old.voice_character_id != spk.voice_character_id
+        if gender_changed and not char_changed:
+            # Gender changed by user without picking a new character -> auto-match a compatible character!
+            spk.voice_character_id = None
+            spk.assigned_character_name = ""
+            spk.fallback_voice_id = ""
             spk.pitch_shift_hz = 0
             spk.rate_percent = 0
+            spk.manual_override = False
             spk.voxcpm_style_prompt = (
                 "natural clear female voice, expressive conversational tone"
                 if spk.gender == "female"
                 else "natural clear male voice, expressive conversational tone"
             )
-    if any(old_genders.get(s.speaker_id) != s.gender for s in proj.speakers):
-        assign_distinct_speaker_voices(proj.speakers, proj.target_language, settings.voxcpm2_prefer_engine, force_reassign=False)
+            gender_changed_ids.add(spk.speaker_id)
+        else:
+            spk.manual_override = True
+            # Authoritatively sync Edge voice ID / pitch / rate from the newly chosen Character!
+            sync_speaker_character_fields(spk, proj.target_language)
+
+    if gender_changed_ids:
+        assign_distinct_speaker_voices(proj.speakers, proj.target_language, eff_default_engine, force_reassign=False)
+        for spk in proj.speakers:
+            if spk.speaker_id in gender_changed_ids:
+                spk.manual_override = True
 
     recompute_speaker_stats(proj)
     save_project(proj)
@@ -981,11 +1013,42 @@ class AddSpeakerReq(BaseModel):
     display_name: str = ""
     gender: str = "female"
     voice_character_id: Optional[str] = None
-    voice_engine: str = "voxcpm2"
+    voice_engine: str = "edge_tts"
 
 
 class SplitSpeakerReq(BaseModel):
     segment_ids: Optional[list[int]] = None
+
+
+@app.get("/api/tts/engines")
+def api_tts_engines():
+    """Return live status of PRIMARY (Standard Edge-TTS) and SECONDARY (VoxCPM2) TTS engines."""
+    return get_tts_engines_status(load_settings())
+
+
+@app.get("/api/projects/{project_id}/assignments/validate")
+def api_validate_assignments(project_id: str):
+    """Run Central Speaker Assignment validation across every speaker & segment."""
+    proj = _require_project(project_id)
+    settings = load_settings()
+    tpl_map = {t.id: t for t in list_voice_templates()}
+    single_spk = (
+        build_speaker_from_character(
+            proj.single_voice_character_id,
+            voice_engine=proj.single_voice_engine or proj.default_tts_engine or "edge_tts",
+            fallback_lang=proj.target_language,
+        )
+        if proj.voice_mode == "single"
+        else None
+    )
+    return validate_project_assignments(proj, settings, tpl_map, single_spk)
+
+
+@app.get("/api/projects/{project_id}/tts-debug-log")
+def api_tts_debug_log(project_id: str, limit: int = Query(250, ge=1, le=1000)):
+    """Return per-segment TTS voice selection & generation debug log."""
+    proj = _require_project(project_id)
+    return {"project_id": proj.id, "entries": load_generation_logs(proj.project_dir, limit=limit)}
 
 
 @app.post("/api/projects/{project_id}/auto-pipeline")
@@ -1015,7 +1078,7 @@ def api_speakers_auto_match(project_id: str, force_reassign: bool = Query(False)
     assign_distinct_speaker_voices(
         proj.speakers,
         proj.target_language,
-        preferred_engine=settings.voxcpm2_prefer_engine,
+        preferred_engine=proj.default_tts_engine or settings.default_tts_engine or "edge_tts",
         force_reassign=force_reassign,
     )
     recompute_speaker_stats(proj)

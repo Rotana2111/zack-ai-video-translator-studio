@@ -260,7 +260,7 @@ class PipelineManager:
                     segments=segments,
                     voices_dir=folders["voices"],
                     target_language=project.target_language,
-                    preferred_engine=settings.voxcpm2_prefer_engine,
+                    preferred_engine=project.default_tts_engine or settings.default_tts_engine or "edge_tts",
                     num_speakers=num_speakers,
                     progress_cb=lambda p, m: self._update_job(
                         job_id,
@@ -425,6 +425,7 @@ class PipelineManager:
                 single_voice_speaker=single_spk if not speaker_id else None,
                 progress_cb=lambda p, m: self._update_job(job_id, stage="voicing", progress=p, message=m),
                 cancel_check=cancel_ev.is_set,
+                project=project,
             )
 
             project.status = "voiced"
@@ -433,7 +434,7 @@ class PipelineManager:
             elapsed = round(time.time() - t0, 1)
             msg = (
                 f"Voice generation finished in {elapsed}s: "
-                f"{summary['voxcpm2_segments']} VoxCPM2, {summary['fallback_segments']} fast/fallback, {summary['errors']} errors."
+                f"{summary['primary_segments']} Standard TTS (Primary), {summary['voxcpm2_segments']} VoxCPM2 (Secondary), {summary['errors']} errors."
             )
             self._update_job(job_id, message=msg)
             return {**summary, "elapsed_sec": elapsed}
@@ -505,6 +506,7 @@ class PipelineManager:
                     single_voice_speaker=single_spk,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="voicing", progress=round(5.0 + p * 0.35, 1), message=m),
                     cancel_check=cancel_ev.is_set,
+                    project=project,
                 )
                 save_project(project)
 
@@ -678,7 +680,7 @@ class PipelineManager:
                     segments=project.segments,
                     voices_dir=folders["voices"],
                     target_language=project.target_language,
-                    preferred_engine=settings.voxcpm2_prefer_engine,
+                    preferred_engine=project.default_tts_engine or settings.default_tts_engine or "edge_tts",
                     num_speakers=num_speakers,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="diarizing", progress=round(44.0 + p * 0.14, 1), message=m),
                 )
@@ -688,7 +690,12 @@ class PipelineManager:
                 save_project(project)
             else:
                 # Re-match unassigned speakers without discarding manual edits!
-                assign_distinct_speaker_voices(project.speakers, project.target_language, settings.voxcpm2_prefer_engine, force_reassign=False)
+                assign_distinct_speaker_voices(
+                    project.speakers,
+                    project.target_language,
+                    project.default_tts_engine or settings.default_tts_engine or "edge_tts",
+                    force_reassign=False,
+                )
                 recompute_speaker_stats(project)
                 save_project(project)
 
@@ -760,6 +767,7 @@ class PipelineManager:
                 single_voice_speaker=single_spk,
                 progress_cb=lambda p, m: self._update_job(job_id, stage="voicing", progress=round(78.0 + p * 0.16, 1), message=m),
                 cancel_check=cancel_ev.is_set,
+                project=project,
             )
             project.status = "voiced"
             project.last_completed_stage = "voiced"

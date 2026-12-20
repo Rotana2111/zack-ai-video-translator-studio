@@ -1,6 +1,11 @@
 """
-Primary AI Voice Engine (VoxCPM2) with Voice Cloning, Voice Design, Long-Form Chunking,
-6GB VRAM Safety, Reusable Voice Templates, and Explicit Compatible Fallback (Edge-TTS).
+Multi-Engine AI Voice Synthesis Manager:
+  - PRIMARY ENGINE: Standard Neural TTS Engine (Edge-TTS — fast, stable, consistent multilingual voices)
+  - SECONDARY ENGINE: VoxCPM2 (reference-audio voice cloning & controllable voice design)
+
+Every synthesis task uses an immutable speaker-specific AssignmentResolution from
+`studio.assignment_manager` — zero silent engine swapping, zero silent speaker fallback,
+strict gender & reference validation, and complete per-segment debug audit logging.
 """
 
 from __future__ import annotations
@@ -10,8 +15,8 @@ import gc
 import os
 import re
 import threading
+import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -19,12 +24,18 @@ import numpy as np
 import soundfile as sf
 import soxr
 
-from studio.config import CACHE_DIR, FALLBACK_VOICE_POOLS, LANGUAGES, VOICE_CHARACTERS, VOICE_CHARACTERS_BY_ID
+from studio.assignment_manager import (
+    AssignmentResolution,
+    record_generation_log,
+    resolve_and_validate_segment,
+    set_engine_runtime_state,
+    sync_speaker_character_fields,
+)
+from studio.config import CACHE_DIR, FALLBACK_VOICE_POOLS, LANGUAGES, VOICE_CHARACTERS
 from studio.hardware import check_hf_model_cached, recommend_hardware_config, update_model_status
 from studio.logging_utils import get_logger
-from studio.media_engine import run_ffmpeg_simple
-from studio.models import AppSettings, Segment, SpeakerProfile, VoiceTemplate
-from studio.media_engine import unload_demucs_model
+from studio.media_engine import run_ffmpeg_simple, unload_demucs_model
+from studio.models import AppSettings, Project, Segment, SpeakerProfile, VoiceTemplate
 from studio.transcription_engine import unload_whisper_model
 
 log = get_logger("voice")
@@ -358,21 +369,40 @@ def _synthesize_with_voxcpm2(
     out_wav: Path,
     settings: AppSettings,
     template: VoiceTemplate | None = None,
+    resolution: AssignmentResolution | None = None,
 ) -> tuple[Path, str]:
-    """Generate natural multilingual cloned/designed speech via VoxCPM2."""
-    model, device_used = get_voxcpm2_model(settings)
-    update_model_status("voxcpm2", True, settings.voxcpm2_model_id, device_used, "synthesizing")
+    """Generate natural multilingual cloned/designed speech via SECONDARY VoxCPM2 engine."""
+    set_engine_runtime_state("voxcpm2", "loading")
+    try:
+        model, device_used = get_voxcpm2_model(settings)
+    except Exception as exc:
+        set_engine_runtime_state("voxcpm2", "failed", str(exc))
+        raise
 
-    ref_wav = (template.reference_audio_path if template and template.reference_audio_path else speaker.reference_audio_path)
-    ref_text = (template.reference_text if template and template.reference_text else speaker.reference_text) or ""
-    vox_mode = template.voxcpm_mode if template else speaker.voxcpm_mode
-    style_prompt = (template.style_prompt if template and template.style_prompt else speaker.voxcpm_style_prompt) or ""
-    cfg_val = float(template.cfg_value if template else settings.voxcpm2_cfg_value)
-    steps = int(template.inference_timesteps if template else settings.voxcpm2_inference_timesteps)
+    update_model_status("voxcpm2", True, settings.voxcpm2_model_id, device_used, "synthesizing")
+    set_engine_runtime_state("voxcpm2", "processing")
+
+    if resolution is not None:
+        ref_wav = resolution.voice_reference_path or None
+        ref_text = resolution.voice_reference_text or ""
+        vox_mode = resolution.voxcpm_mode or "clone"
+        style_prompt = resolution.voxcpm_style_prompt or ""
+        cfg_val = float(resolution.cfg_value)
+        steps = int(resolution.inference_timesteps)
+        eff_gender = resolution.speaker_gender
+    else:
+        ref_wav = (template.reference_audio_path if template and template.reference_audio_path else speaker.reference_audio_path)
+        ref_text = (template.reference_text if template and template.reference_text else speaker.reference_text) or ""
+        vox_mode = template.voxcpm_mode if template else speaker.voxcpm_mode
+        style_prompt = (template.style_prompt if template and template.style_prompt else speaker.voxcpm_style_prompt) or ""
+        cfg_val = float(template.cfg_value if template else settings.voxcpm2_cfg_value)
+        steps = int(template.inference_timesteps if template else settings.voxcpm2_inference_timesteps)
+        eff_gender = speaker.gender
 
     has_ref = bool(ref_wav and os.path.exists(ref_wav))
     chunks = split_long_speech_text(text, max_chars=180)
     if not chunks:
+        set_engine_runtime_state("voxcpm2", "ready")
         raise ValueError("Empty text for VoxCPM2 synthesis")
 
     generated_arrays: list[np.ndarray] = []
@@ -394,15 +424,13 @@ def _synthesize_with_voxcpm2(
                 gen_kwargs["prompt_text"] = ref_text.strip()
             elif vox_mode in ("clone", "ultimate_clone") and has_ref:
                 gen_kwargs["reference_wav_path"] = ref_wav
-                # Only prepend style cue if user customized it beyond generic default (preserves natural multilingual cloning!)
                 sp_clean = style_prompt.strip()
                 if sp_clean and sp_clean.lower() not in _DEFAULT_STYLE_PROMPTS:
                     gen_text = f"({sp_clean}) {chunk}"
             else:
-                # Voice Design mode using natural-language gender/style prompt
                 desc = style_prompt.strip() or (
                     "natural clear female voice, warm conversational tone"
-                    if speaker.gender == "female"
+                    if eff_gender == "female"
                     else "natural clear male voice, warm conversational tone"
                 )
                 gen_text = f"({desc}) {chunk}"
@@ -411,7 +439,6 @@ def _synthesize_with_voxcpm2(
                 import torch
 
                 tts = getattr(mdl, "tts_model", None)
-                # Fast path: reuse cached speaker prompt embedding + disable wasteful 4x retry loops + tight max_len!
                 est_max_len = max(45, min(320, int(len(txt) * 2.2) + 40))
                 if tts is not None and hasattr(tts, "generate_with_prompt_cache"):
                     pc = _get_or_build_prompt_cache(
@@ -466,7 +493,6 @@ def _synthesize_with_voxcpm2(
         if peak > 0.01:
             full_audio = (full_audio / peak) * 0.92
 
-        # Fast in-memory C-based soxr resample (avoids spawning FFmpeg subprocess per segment!)
         target_sr = int(settings.audio_sample_rate or 24000)
         if sample_rate != target_sr and len(full_audio) > 0:
             full_audio = soxr.resample(full_audio, sample_rate, target_sr, quality="HQ").astype(np.float32)
@@ -474,7 +500,11 @@ def _synthesize_with_voxcpm2(
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(out_wav), full_audio, target_sr)
 
+        set_engine_runtime_state("voxcpm2", "ready")
         return out_wav, f"voxcpm2 ({device_used}, {vox_mode})"
+    except Exception as exc:
+        set_engine_runtime_state("voxcpm2", "failed", str(exc))
+        raise
     finally:
         if device_used == "cuda":
             try:
@@ -538,31 +568,51 @@ def _synthesize_with_edge_tts(
     settings: AppSettings,
     template: VoiceTemplate | None = None,
     seg: Segment | None = None,
+    resolution: AssignmentResolution | None = None,
 ) -> tuple[Path, str]:
-    fallback_id = (
-        (template.fallback_voice_id if template and template.fallback_voice_id else speaker.fallback_voice_id)
-        or FALLBACK_VOICE_POOLS.get(target_language, FALLBACK_VOICE_POOLS["en"])[speaker.gender][0]["id"]
-    )
-    voice_id = _resolve_script_safe_edge_voice(text, str(fallback_id), speaker.gender)
-    adaptive_rate = _compute_adaptive_edge_rate(text, seg, speaker.rate_percent)
+    """Generate fast, stable, consistent multilingual speech via PRIMARY Standard Neural TTS (Edge-TTS)."""
+    set_engine_runtime_state("edge_tts", "processing")
+    try:
+        if resolution is not None:
+            eff_gender = resolution.speaker_gender
+            base_voice_id = resolution.edge_voice_id
+            pitch_hz = resolution.pitch_shift_hz
+            base_rate = resolution.rate_percent
+        else:
+            sync_speaker_character_fields(speaker, target_language)
+            eff_gender = speaker.gender if speaker.gender in ("female", "male") else "male"
+            pool_g = "female" if eff_gender == "female" else "male"
+            base_voice_id = (
+                (template.fallback_voice_id if template and template.fallback_voice_id else speaker.fallback_voice_id)
+                or FALLBACK_VOICE_POOLS.get(target_language, FALLBACK_VOICE_POOLS["en"])[pool_g][0]["id"]
+            )
+            pitch_hz = int(speaker.pitch_shift_hz or 0)
+            base_rate = int(speaker.rate_percent or 0)
 
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
-    tmp_mp3 = out_wav.with_suffix(".edge.mp3")
-    ok = _run_async(_edge_tts_save(text, voice_id, adaptive_rate, speaker.pitch_shift_hz, tmp_mp3))
-    if not ok:
-        raise RuntimeError(f"Edge-TTS failed synthesizing with voice {voice_id}")
+        voice_id = _resolve_script_safe_edge_voice(text, str(base_voice_id), eff_gender)
+        adaptive_rate = _compute_adaptive_edge_rate(text, seg, base_rate)
 
-    target_sr = int(settings.audio_sample_rate or 24000)
-    run_ffmpeg_simple(
-        ["ffmpeg", "-y", "-i", str(tmp_mp3), "-ar", str(target_sr), "-ac", "1", str(out_wav)],
-        "Edge-TTS wav decode failed",
-    )
-    tmp_mp3.unlink(missing_ok=True)
-    return out_wav, f"edge_tts ({voice_id})"
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        tmp_mp3 = out_wav.with_suffix(".edge.mp3")
+        ok = _run_async(_edge_tts_save(text, voice_id, adaptive_rate, pitch_hz, tmp_mp3))
+        if not ok:
+            raise RuntimeError(f"Standard TTS (Edge-TTS) failed synthesizing with voice {voice_id}")
+
+        target_sr = int(settings.audio_sample_rate or 24000)
+        run_ffmpeg_simple(
+            ["ffmpeg", "-y", "-i", str(tmp_mp3), "-ar", str(target_sr), "-ac", "1", str(out_wav)],
+            "Standard TTS wav decode failed",
+        )
+        tmp_mp3.unlink(missing_ok=True)
+        set_engine_runtime_state("edge_tts", "ready")
+        return out_wav, f"edge_tts ({voice_id})"
+    except Exception as exc:
+        set_engine_runtime_state("edge_tts", "failed", str(exc))
+        raise
 
 
 # ---------------------------------------------------------------------------
-# Unified Voice Synthesis Entry Points
+# Unified Multi-Engine Voice Synthesis Entry Points (No Silent Engine Swapping!)
 # ---------------------------------------------------------------------------
 def synthesize_segment_voice(
     seg: Segment,
@@ -571,37 +621,95 @@ def synthesize_segment_voice(
     voices_dir: Path,
     settings: AppSettings,
     template: VoiceTemplate | None = None,
+    project: Project | None = None,
+    resolution: AssignmentResolution | None = None,
 ) -> tuple[Path, float, str]:
     """
-    Synthesize a single segment using VoxCPM2 as primary engine.
-    If VoxCPM2 does not support a language or fails, falls back cleanly ONLY when
-    configured (`voxcpm2_allow_fallback=True`) and explicitly reports the fallback reason.
+    Synthesize a single segment strictly using its validated AssignmentResolution.
+    PRIMARY: Standard Neural TTS (edge_tts)
+    SECONDARY: VoxCPM2 (voxcpm2)
+    Never silently swaps engines or genders if validation or the selected engine fails!
     """
     text = (seg.translated_text or seg.original_text or "").strip()
     if not text:
         raise ValueError(f"Segment {seg.id} has no text to synthesize.")
 
-    out_wav = voices_dir / f"seg_{seg.id:04d}.wav"
-    want_engine = template.engine if template else (speaker.voice_engine or settings.voxcpm2_prefer_engine)
-    lang_vox_ok = bool(LANGUAGES.get(target_language, {}).get("voxcpm2", True))
+    t0 = time.time()
+    if resolution is None:
+        sync_speaker_character_fields(speaker, target_language)
+        eff_proj = project or Project(
+            id="standalone",
+            name="standalone",
+            project_dir=str(voices_dir.parent),
+            target_language=target_language,
+            default_tts_engine=settings.default_tts_engine or "edge_tts",
+            speakers=[speaker],
+            segments=[seg],
+        )
+        tpl_map = {template.id: template} if template else {}
+        resolution = resolve_and_validate_segment(eff_proj, seg, settings, tpl_map)
 
-    engine_used = ""
-    if want_engine == "voxcpm2" and lang_vox_ok:
-        try:
-            _, engine_used = _synthesize_with_voxcpm2(text, speaker, out_wav, settings, template)
-        except Exception as exc:
-            log.warning("VoxCPM2 synthesis failed for segment %d: %s", seg.id, exc)
-            if not settings.voxcpm2_allow_fallback:
-                raise RuntimeError(f"VoxCPM2 failed (fallback disabled): {exc}") from exc
-            _, fb_tag = _synthesize_with_edge_tts(text, speaker, target_language, out_wav, settings, template, seg=seg)
-            engine_used = f"{fb_tag} [fallback: VoxCPM2 unavailable]"
-    else:
-        _, fb_tag = _synthesize_with_edge_tts(text, speaker, target_language, out_wav, settings, template, seg=seg)
-        reason = "language unsupported by VoxCPM2" if (want_engine == "voxcpm2" and not lang_vox_ok) else "selected"
-        engine_used = f"{fb_tag} [{reason}]"
+    if not resolution.valid:
+        seg.status = "error"
+        seg.validation_status = resolution.validation_status
+        seg.error_message = resolution.error_message
+        seg.selection_reason = resolution.selection_reason
+        if project is not None:
+            record_generation_log(
+                project.project_dir,
+                resolution,
+                generation_status="blocked",
+                processing_time_ms=int((time.time() - t0) * 1000),
+                error_message=resolution.error_message,
+            )
+        raise RuntimeError(resolution.error_message)
+
+    out_wav = voices_dir / f"seg_{seg.id:04d}.wav"
+    try:
+        if resolution.selected_engine == "voxcpm2":
+            _, engine_used = _synthesize_with_voxcpm2(text, speaker, out_wav, settings, template, resolution=resolution)
+        else:
+            _, engine_used = _synthesize_with_edge_tts(text, speaker, target_language, out_wav, settings, template, seg=seg, resolution=resolution)
+    except Exception as exc:
+        elapsed_ms = int((time.time() - t0) * 1000)
+        seg.status = "error"
+        seg.validation_status = resolution.validation_status
+        seg.error_message = f"{resolution.selected_engine} failed (no silent engine switch): {exc}"
+        seg.selection_reason = resolution.selection_reason
+        seg.generation_time_ms = elapsed_ms
+        if project is not None:
+            record_generation_log(
+                project.project_dir,
+                resolution,
+                generation_status="failed",
+                processing_time_ms=elapsed_ms,
+                error_message=seg.error_message,
+            )
+        raise RuntimeError(seg.error_message) from exc
 
     info = sf.info(str(out_wav))
     duration = round(float(info.duration), 3)
+    elapsed_ms = int((time.time() - t0) * 1000)
+
+    seg.voice_audio_path = str(out_wav)
+    seg.voice_duration = duration
+    seg.voice_engine_used = engine_used
+    seg.character_id_used = resolution.character_id or "direct_clone"
+    seg.voice_assignment = f"{resolution.selected_engine}:{resolution.character_id or resolution.speaker_id}"
+    seg.validation_status = "ok"
+    seg.generation_time_ms = elapsed_ms
+    seg.selection_reason = resolution.selection_reason
+    seg.status = "voiced"
+    seg.error_message = None
+
+    if project is not None:
+        record_generation_log(
+            project.project_dir,
+            resolution,
+            generation_status="voiced",
+            processing_time_ms=elapsed_ms,
+            engine_detail=engine_used,
+        )
     return out_wav, duration, engine_used
 
 
@@ -613,61 +721,62 @@ def synthesize_speaker_preview(
     settings: AppSettings,
     template: VoiceTemplate | None = None,
 ) -> tuple[Path, str]:
-    dummy_seg = Segment(id=0, speaker_id=speaker.speaker_id, start=0.0, end=3.0, translated_text=sample_text)
-    want_engine = template.engine if template else (speaker.voice_engine or settings.voxcpm2_prefer_engine)
+    sync_speaker_character_fields(speaker, target_language)
+    want_engine = (
+        (template.engine if template and template.engine else None)
+        or speaker.voice_engine
+        or settings.default_tts_engine
+        or "edge_tts"
+    )
     if want_engine == "voxcpm2":
-        try:
-            return _synthesize_with_voxcpm2(sample_text, speaker, preview_wav, settings, template)
-        except Exception as exc:
-            if not settings.voxcpm2_allow_fallback:
-                raise
-            path, fb_tag = _synthesize_with_edge_tts(sample_text, speaker, target_language, preview_wav, settings, template)
-            return path, f"{fb_tag} [fallback: {str(exc)[:60]}]"
+        return _synthesize_with_voxcpm2(sample_text, speaker, preview_wav, settings, template)
     return _synthesize_with_edge_tts(sample_text, speaker, target_language, preview_wav, settings, template)
 
 
 async def _edge_tts_batch_parallel(
-    tasks: list[tuple[Segment, SpeakerProfile, VoiceTemplate | None, Path]],
-    target_language: str,
+    tasks: list[tuple[Segment, AssignmentResolution, Path]],
     target_sr: int,
     max_concurrent: int = 8,
     on_one_done: Callable[[int], None] | None = None,
-) -> dict[int, tuple[Path, float, str] | Exception]:
-    """Synthesize up to 8 Edge-TTS segments concurrently in a single event loop (8x faster!)."""
+) -> dict[int, tuple[Path, float, str, int] | Exception]:
+    """
+    Synthesize up to 8 PRIMARY Standard TTS (Edge-TTS) segments concurrently.
+    Each task receives its own immutable speaker-specific AssignmentResolution so
+    concurrent workers can NEVER overwrite another speaker's voice settings!
+    """
     sem = asyncio.Semaphore(max_concurrent)
-    results: dict[int, tuple[Path, float, str] | Exception] = {}
+    results: dict[int, tuple[Path, float, str, int] | Exception] = {}
+    set_engine_runtime_state("edge_tts", "processing")
 
-    async def _run_one(seg: Segment, spk: SpeakerProfile, tpl: VoiceTemplate | None, out_wav: Path):
+    async def _run_one(seg: Segment, res: AssignmentResolution, out_wav: Path):
         async with sem:
+            t0 = time.time()
             try:
                 text = (seg.translated_text or seg.original_text or "").strip()
-                fallback_id = (
-                    (tpl.fallback_voice_id if tpl and tpl.fallback_voice_id else spk.fallback_voice_id)
-                    or FALLBACK_VOICE_POOLS.get(target_language, FALLBACK_VOICE_POOLS["en"])[spk.gender][0]["id"]
-                )
-                voice_id = _resolve_script_safe_edge_voice(text, str(fallback_id), spk.gender)
-                adaptive_rate = _compute_adaptive_edge_rate(text, seg, spk.rate_percent)
+                voice_id = _resolve_script_safe_edge_voice(text, res.edge_voice_id, res.speaker_gender)
+                adaptive_rate = _compute_adaptive_edge_rate(text, seg, res.rate_percent)
                 out_wav.parent.mkdir(parents=True, exist_ok=True)
                 tmp_mp3 = out_wav.with_suffix(".edge.mp3")
-                ok = await _edge_tts_save(text, voice_id, adaptive_rate, spk.pitch_shift_hz, tmp_mp3)
+                ok = await _edge_tts_save(text, voice_id, adaptive_rate, res.pitch_shift_hz, tmp_mp3)
                 if not ok:
-                    raise RuntimeError(f"Edge-TTS failed synthesizing with voice {voice_id}")
-                # Decode mp3 -> wav in threadpool so event loop never blocks
+                    raise RuntimeError(f"Standard TTS failed synthesizing with voice {voice_id}")
                 await asyncio.to_thread(
                     run_ffmpeg_simple,
                     ["ffmpeg", "-y", "-i", str(tmp_mp3), "-ar", str(target_sr), "-ac", "1", str(out_wav)],
-                    "Edge-TTS wav decode failed",
+                    "Standard TTS wav decode failed",
                 )
                 tmp_mp3.unlink(missing_ok=True)
                 dur = round(float(sf.info(str(out_wav)).duration), 3)
-                results[seg.id] = (out_wav, dur, f"edge_tts ({voice_id}) [parallel]")
+                ms = int((time.time() - t0) * 1000)
+                results[seg.id] = (out_wav, dur, f"edge_tts ({voice_id}) [primary]", ms)
             except Exception as exc:
                 results[seg.id] = exc
             finally:
                 if on_one_done:
                     on_one_done(seg.id)
 
-    await asyncio.gather(*(_run_one(seg, spk, tpl, wav) for seg, spk, tpl, wav in tasks))
+    await asyncio.gather(*(_run_one(seg, res, wav) for seg, res, wav in tasks))
+    set_engine_runtime_state("edge_tts", "ready")
     return results
 
 
@@ -676,7 +785,7 @@ def build_speaker_from_character(
     voice_engine: str | None = None,
     fallback_lang: str = "km",
 ) -> SpeakerProfile:
-    """Create a SpeakerProfile from SQLite Voice Character Library (with static fallback)."""
+    """Create a SpeakerProfile from SQLite Voice Character Library (PRIMARY default: edge_tts)."""
     from studio.voice_library import get_character, list_characters, mark_character_used
 
     char = get_character(char_id) if char_id else None
@@ -702,6 +811,7 @@ def build_speaker_from_character(
         voxcpm_mode=vmode,
         voxcpm_style_prompt=str(char.get("voxcpm_prompt") or ""),
         voice_character_id=str(char["id"]),
+        assigned_character_name=str(char["name"]),
         fallback_voice_id=str(char.get("edge_voice_id") or ""),
         pitch_shift_hz=int(char.get("pitch_hz", char.get("pitch", 0))),
         rate_percent=int(char.get("rate_percent", char.get("rate", 0))),
@@ -717,7 +827,7 @@ def synthesize_character_preview(
 ) -> tuple[Path, str, str, bool]:
     """
     Audition any Voice Character from the SQLite Voice Library with disk caching.
-    Returns (wav_path, engine_used, text_spoken, from_cache).
+    Defaults to PRIMARY Standard TTS (edge_tts) unless VoxCPM2 is explicitly requested.
     """
     from studio.voice_library import VOICE_PREVIEWS_DIR, get_character, mark_character_used, update_character
 
@@ -727,7 +837,7 @@ def synthesize_character_preview(
 
     sample = (custom_text or "").strip() or str(char.get("sample_text") or "Hello, this is a voice preview.")
     use_default_sample = not (custom_text or "").strip()
-    safe_eng = "voxcpm2" if (engine or char.get("engine")) == "voxcpm2" else "edge_tts"
+    safe_eng = "voxcpm2" if (engine or settings.default_tts_engine or "edge_tts") == "voxcpm2" else "edge_tts"
 
     VOICE_PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
     if use_default_sample:
@@ -739,7 +849,6 @@ def synthesize_character_preview(
         out_wav = VOICE_PREVIEWS_DIR / f"{char_id}_{safe_eng}_custom.wav"
 
     spk = build_speaker_from_character(char_id, voice_engine=safe_eng, fallback_lang=str(char["language"]))
-    # Respect character-specific VoxCPM2 consistency & quality_steps during preview!
     eff_settings = settings.model_copy(
         update={
             "voxcpm2_cfg_value": float(char.get("consistency") or settings.voxcpm2_cfg_value),
@@ -764,104 +873,161 @@ def synthesize_all_segments(
     single_voice_speaker: SpeakerProfile | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    project: Project | None = None,
 ) -> tuple[list[Segment], dict[str, Any]]:
+    """
+    Authoritative Multi-Engine Batch Voice Generation:
+      1. Validates EVERY segment via Central Speaker Assignment Manager before generation.
+      2. Invalid/unassigned/incompatible segments are STOPPED with clear error (never silently guessed!).
+      3. Routes PRIMARY Standard TTS (edge_tts) tasks into fast 8x parallel batch (zero GPU VRAM needed).
+      4. Routes SECONDARY VoxCPM2 tasks sequentially with GPU VRAM protection & reference caching.
+      5. Never silently switches engines on failure; logs complete per-segment audit trace.
+    """
+    eff_proj = project or Project(
+        id="batch",
+        name="batch",
+        project_dir=str(voices_dir.parent),
+        target_language=target_language,
+        voice_mode=voice_mode,
+        default_tts_engine=settings.default_tts_engine or "edge_tts",
+        speakers=speakers,
+        segments=segments,
+    )
     spk_map = {s.speaker_id: s for s in speakers}
-    default_spk = speakers[0] if speakers else SpeakerProfile(speaker_id="SPEAKER_01", display_name="Speaker 1")
 
+    primary_count = 0
     vox_count = 0
-    fb_count = 0
     err_count = 0
+    blocked_count = 0
 
-    pending_vox: list[tuple[Segment, SpeakerProfile, VoiceTemplate | None]] = []
-    pending_edge: list[tuple[Segment, SpeakerProfile, VoiceTemplate | None, Path]] = []
-    lang_vox_ok = bool(LANGUAGES.get(target_language, {}).get("voxcpm2", True))
-
-    use_single = voice_mode == "single" and single_voice_speaker is not None
+    pending_edge: list[tuple[Segment, AssignmentResolution, Path]] = []
+    pending_vox: list[tuple[Segment, SpeakerProfile, VoiceTemplate | None, AssignmentResolution]] = []
 
     for seg in segments:
         if only_missing and seg.voice_audio_path and os.path.exists(seg.voice_audio_path) and seg.status == "voiced":
             continue
-        if use_single:
-            spk = single_voice_speaker
-            tpl = None
-        else:
-            spk = spk_map.get(seg.speaker_id, default_spk)
-            tpl = templates_map.get(spk.voice_template_id) if spk.voice_template_id else None
-        want_engine = tpl.engine if tpl else (spk.voice_engine or settings.voxcpm2_prefer_engine)
-        if want_engine == "voxcpm2" and lang_vox_ok:
-            pending_vox.append((seg, spk, tpl))
-        else:
-            pending_edge.append((seg, spk, tpl, voices_dir / f"seg_{seg.id:04d}.wav"))
+        res = resolve_and_validate_segment(
+            eff_proj,
+            seg,
+            settings,
+            templates_map,
+            single_voice_speaker=single_voice_speaker if voice_mode == "single" else None,
+        )
+        if not res.valid:
+            seg.status = "error"
+            seg.validation_status = res.validation_status
+            seg.error_message = res.error_message
+            seg.selection_reason = res.selection_reason
+            seg.character_id_used = res.character_id or None
+            blocked_count += 1
+            err_count += 1
+            record_generation_log(
+                eff_proj.project_dir,
+                res,
+                generation_status="blocked",
+                processing_time_ms=0,
+                error_message=res.error_message,
+            )
+            continue
 
-    total = max(1, len(pending_vox) + len(pending_edge))
+        if res.selected_engine == "voxcpm2":
+            spk = single_voice_speaker if (voice_mode == "single" and single_voice_speaker) else spk_map[res.speaker_id]
+            tpl = templates_map.get(spk.voice_template_id) if spk.voice_template_id else None
+            pending_vox.append((seg, spk, tpl, res))
+        else:
+            pending_edge.append((seg, res, voices_dir / f"seg_{seg.id:04d}.wav"))
+
+    total = max(1, len(pending_edge) + len(pending_vox))
     done = 0
 
-    # 1. Fast parallel batch for all Edge-TTS segments (8x faster!)
+    # 1. PRIMARY ENGINE: Fast parallel batch for all Standard Neural TTS segments (8x concurrent!)
     if pending_edge:
         if progress_cb:
-            progress_cb(5.0, f"Synthesizing {len(pending_edge)} neural voice segments in parallel...")
+            progress_cb(5.0, f"Primary Standard TTS: generating {len(pending_edge)} segments in parallel...")
         target_sr = int(settings.audio_sample_rate or 24000)
 
         def _on_edge_done(_seg_id: int):
             nonlocal done
             done += 1
             if progress_cb:
-                progress_cb(round((done / total) * 100.0, 1), f"Generated {done}/{total} voice clips (parallel)")
+                progress_cb(round((done / total) * 100.0, 1), f"Standard TTS (Primary): {done}/{total} clips ready")
 
-        edge_res = _run_async(_edge_tts_batch_parallel(pending_edge, target_language, target_sr, 8, _on_edge_done))
-        for seg, spk, _, _ in pending_edge:
+        edge_res = _run_async(_edge_tts_batch_parallel(pending_edge, target_sr, 8, _on_edge_done))
+        for seg, res, _ in pending_edge:
             outcome = edge_res.get(seg.id)
             if isinstance(outcome, Exception) or outcome is None:
+                err_msg = f"edge_tts failed: {outcome}"
                 seg.status = "error"
-                seg.error_message = str(outcome)
+                seg.validation_status = res.validation_status
+                seg.error_message = err_msg
+                seg.selection_reason = res.selection_reason
                 err_count += 1
+                record_generation_log(
+                    eff_proj.project_dir,
+                    res,
+                    generation_status="failed",
+                    processing_time_ms=0,
+                    error_message=err_msg,
+                )
             else:
-                wav_path, dur, engine_tag = outcome
+                wav_path, dur, engine_tag, elapsed_ms = outcome
                 seg.voice_audio_path = str(wav_path)
                 seg.voice_duration = dur
                 seg.voice_engine_used = engine_tag
-                seg.voice_assignment = f"{spk.voice_engine}:{spk.speaker_id}"
+                seg.character_id_used = res.character_id or "standard"
+                seg.voice_assignment = f"edge_tts:{res.character_id or res.speaker_id}"
+                seg.validation_status = "ok"
+                seg.generation_time_ms = elapsed_ms
+                seg.selection_reason = res.selection_reason
                 seg.status = "voiced"
                 seg.error_message = None
-                fb_count += 1
+                primary_count += 1
+                record_generation_log(
+                    eff_proj.project_dir,
+                    res,
+                    generation_status="voiced",
+                    processing_time_ms=elapsed_ms,
+                    engine_detail=engine_tag,
+                )
 
-    # 2. Sequential GPU-safe VoxCPM2 generation (with explicit download notice if model isn't cached yet)
+    # 2. SECONDARY ENGINE: Sequential GPU-safe VoxCPM2 cloning/design (only loaded when actually requested!)
     if pending_vox:
         cache_info = check_hf_model_cached(settings.voxcpm2_model_id or "openbmb/VoxCPM2", settings.model_storage_dir)
         if not cache_info["cached"] and progress_cb:
             progress_cb(
                 round((done / total) * 100.0, 1),
-                "Downloading VoxCPM2 weights (~4.7GB, one-time) — please wait...",
+                "Downloading Secondary VoxCPM2 model (~4.7GB, one-time)...",
             )
         elif progress_cb:
-            progress_cb(round((done / total) * 100.0, 1), "Loading VoxCPM2 onto GPU...")
+            progress_cb(round((done / total) * 100.0, 1), "Loading Secondary VoxCPM2 onto GPU...")
 
-        for seg, spk, tpl in pending_vox:
+        for seg, spk, tpl, res in pending_vox:
             if cancel_check and cancel_check():
                 raise RuntimeError("Voice generation cancelled by user.")
             seg.status = "synthesizing"
             seg.error_message = None
             if progress_cb:
-                progress_cb(round((done / total) * 100.0, 1), f"VoxCPM2 cloning {done + 1}/{total} ({spk.display_name})")
+                progress_cb(round((done / total) * 100.0, 1), f"VoxCPM2 (Secondary): {done + 1}/{total} ({res.speaker_name})")
             try:
-                wav_path, dur, engine_tag = synthesize_segment_voice(seg, spk, target_language, voices_dir, settings, tpl)
-                seg.voice_audio_path = str(wav_path)
-                seg.voice_duration = dur
-                seg.voice_engine_used = engine_tag
-                seg.voice_assignment = f"{spk.voice_engine}:{spk.speaker_id}"
-                seg.status = "voiced"
-                if engine_tag.startswith("voxcpm2"):
-                    vox_count += 1
-                else:
-                    fb_count += 1
+                synthesize_segment_voice(
+                    seg, spk, target_language, voices_dir, settings, tpl, project=eff_proj, resolution=res
+                )
+                vox_count += 1
             except Exception as exc:
-                seg.status = "error"
-                seg.error_message = str(exc)
                 err_count += 1
-                log.error("Segment %d voice synthesis error: %s", seg.id, exc)
+                log.error("Segment #%d VoxCPM2 synthesis error: %s", seg.id, exc)
             done += 1
 
     if progress_cb:
-        progress_cb(100.0, f"Voice generation done: {vox_count} VoxCPM2, {fb_count} fallback, {err_count} errors.")
+        progress_cb(
+            100.0,
+            f"Voice generation complete: {primary_count} Standard TTS (Primary), {vox_count} VoxCPM2 (Secondary), {err_count} errors ({blocked_count} validation blocked).",
+        )
 
-    return segments, {"voxcpm2_segments": vox_count, "fallback_segments": fb_count, "errors": err_count}
+    return segments, {
+        "primary_segments": primary_count,
+        "fallback_segments": primary_count,  # legacy key preserved for existing callers
+        "voxcpm2_segments": vox_count,
+        "errors": err_count,
+        "blocked": blocked_count,
+    }

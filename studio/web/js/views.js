@@ -470,10 +470,26 @@ window.StudioViews = (function () {
             <div class="field">
               <label>Speaker</label>
               <select id="ins-seg-spk">
-                ${(spks.length ? spks : [{ speaker_id: "SPEAKER_01", display_name: "Speaker 1", gender: "male" }])
-                  .map((s) => `<option value="${esc(s.speaker_id)}" ${s.speaker_id === seg.speaker_id ? "selected" : ""}>${s.gender === "female" ? "♀" : "♂"} ${esc(s.display_name)}</option>`).join("")}
+                ${(spks.length ? spks : [{ speaker_id: "SPEAKER_0001", display_name: "Speaker 1", gender: "male" }])
+                  .map((s) => `<option value="${esc(s.speaker_id)}" ${s.speaker_id === seg.speaker_id ? "selected" : ""}>${s.gender === "female" ? "♀" : "♂"} ${esc(s.display_name)} (${esc(s.speaker_id)})</option>`).join("")}
               </select>
             </div>
+            <div class="field">
+              <label>TTS Engine (Per-Segment Override)</label>
+              <select id="ins-seg-eng">
+                <option value="" ${!seg.tts_engine_override ? "selected" : ""}>Inherit Speaker / Project Default</option>
+                <option value="edge_tts" ${seg.tts_engine_override === "edge_tts" ? "selected" : ""}>⚡ Standard TTS (Primary)</option>
+                <option value="voxcpm2" ${seg.tts_engine_override === "voxcpm2" ? "selected" : ""}>🧬 VoxCPM2 Cloning (Secondary)</option>
+              </select>
+            </div>
+            ${
+              seg.selection_reason || seg.error_message
+                ? `<div class="small ${seg.error_message ? "compat-warning" : "muted"}" style="margin-bottom:8px;">
+                     ${seg.error_message ? `<strong>⚠ ${esc(seg.validation_status || "error")}:</strong> ${esc(seg.error_message)}` : `<strong>Voice:</strong> ${esc(seg.selection_reason)}`}
+                     ${seg.generation_time_ms ? ` · ${seg.generation_time_ms}ms` : ""}
+                   </div>`
+                : ""
+            }
             <div class="field"><label>Original Text</label><textarea id="ins-seg-orig" rows="3">${esc(seg.original_text)}</textarea></div>
             <div class="field"><label>Translated Dialogue</label><textarea id="ins-seg-trans" rows="3">${esc(seg.translated_text)}</textarea></div>
             <div class="grid-2 adv-only" style="gap:8px;">
@@ -597,6 +613,8 @@ window.StudioViews = (function () {
           seg.start = Math.max(0, parseFloat(document.getElementById("ins-seg-start").value) || 0);
           seg.end = Math.max(seg.start + 0.1, parseFloat(document.getElementById("ins-seg-end").value) || seg.start + 1);
           seg.speaker_id = document.getElementById("ins-seg-spk").value;
+          const engEl = document.getElementById("ins-seg-eng");
+          if (engEl) seg.tts_engine_override = engEl.value || null;
           seg.original_text = document.getElementById("ins-seg-orig").value;
           seg.translated_text = document.getElementById("ins-seg-trans").value;
           seg.user_edited_orig = true;
@@ -609,7 +627,7 @@ window.StudioViews = (function () {
           W().refreshVisiblePanels(["transcription", "translation"]);
           A().drawStudioWaveform();
         };
-        ["ins-seg-start","ins-seg-end","ins-seg-spk","ins-seg-orig","ins-seg-trans","ins-seg-off","ins-seg-spd"].forEach((id) => {
+        ["ins-seg-start","ins-seg-end","ins-seg-spk","ins-seg-eng","ins-seg-orig","ins-seg-trans","ins-seg-off","ins-seg-spd"].forEach((id) => {
           document.getElementById(id)?.addEventListener("change", saveSeg);
         });
         document.getElementById("ins-nudge-l").onclick = () => { document.getElementById("ins-seg-start").value = round2(Math.max(0, seg.start - 0.1)); saveSeg(); };
@@ -749,8 +767,8 @@ window.StudioViews = (function () {
                  <select id="sm-single-char">${allChars.map((c) => `<option value="${esc(c.id)}" ${c.id === p.single_voice_character_id ? "selected" : ""}>${c.gender === "female" ? "♀" : "♂"} ${esc(c.name)} (${esc(c.language.toUpperCase())} · ${esc(c.speaking_style)})</option>`).join("")}</select>
                </div>
                <div class="field">
-                 <label>AI Voice Engine</label>
-                 <select id="sm-single-eng"><option value="edge_tts" ${p.single_voice_engine === "edge_tts" ? "selected" : ""}>⚡ Fast Neural TTS</option><option value="voxcpm2" ${p.single_voice_engine !== "edge_tts" ? "selected" : ""}>🧬 VoxCPM2 Voice Engine</option></select>
+                 <label>TTS Engine</label>
+                 <select id="sm-single-eng"><option value="edge_tts" ${(p.single_voice_engine || "edge_tts") === "edge_tts" ? "selected" : ""}>⚡ Standard TTS (Primary)</option><option value="voxcpm2" ${p.single_voice_engine === "voxcpm2" ? "selected" : ""}>🧬 VoxCPM2 Cloning (Secondary)</option></select>
                </div>
                <div class="toolbar" style="margin:6px 0 0;">
                  <button class="btn btn-sm btn-primary" id="sm-single-prev" style="flex:1;">🔊 Preview Voice</button>
@@ -758,7 +776,7 @@ window.StudioViews = (function () {
                <div id="sm-single-slot"></div>
              </div>`
           : `
-            <!-- Overall Detected Speakers & Assignment Status Banner -->
+            <!-- Multi-Engine Status & Project Default Engine Bar -->
             <div class="studio-card" style="padding:10px 12px;margin-bottom:10px;">
               <div class="meta-kv" style="padding:0 0 6px;">
                 <strong>Detected Speakers: ${spks.length}</strong>
@@ -766,11 +784,21 @@ window.StudioViews = (function () {
                   ${spks.length === 0 ? "Not Detected" : reviewCnt === 0 ? `✓ ${assignedCnt}/${spks.length} Ready` : `⚠ ${reviewCnt} Needs Review`}
                 </span>
               </div>
-              <div class="toolbar-group" style="gap:5px;">
+              <div class="field" style="margin-bottom:6px;">
+                <label>Project Default TTS Engine</label>
+                <select id="sm-proj-eng">
+                  <option value="edge_tts" ${(p.default_tts_engine || "edge_tts") === "edge_tts" ? "selected" : ""}>⚡ Standard TTS Engine — PRIMARY (Fast &amp; Consistent)</option>
+                  <option value="voxcpm2" ${p.default_tts_engine === "voxcpm2" ? "selected" : ""}>🧬 VoxCPM2 Cloning — SECONDARY (Reference Audio)</option>
+                </select>
+              </div>
+              <div id="sm-eng-status" class="small muted" style="margin-bottom:8px;">Loading engine status...</div>
+              <div class="toolbar-group" style="gap:5px;flex-wrap:wrap;">
                 <button class="btn btn-xs btn-primary" id="sm-add-spk" title="Manually add a new speaker">＋ Add</button>
                 <button class="btn btn-xs" id="sm-auto-match" title="Intelligently match speakers to Voice Library">⚡ Auto-Match</button>
                 <button class="btn btn-xs" id="sm-merge-spk" ${spks.length < 2 ? "disabled" : ""} title="Merge two duplicate speakers">🔗 Merge</button>
                 <button class="btn btn-xs" id="sm-review-btn" title="Open full Review Summary">📋 Review</button>
+                <button class="btn btn-xs" id="sm-validate-btn" title="Validate all speaker & voice assignments">✓ Validate</button>
+                <button class="btn btn-xs" id="sm-debug-btn" title="Inspect per-segment TTS selection & debug log">🔍 Debug Log</button>
               </div>
             </div>
 
@@ -861,10 +889,10 @@ window.StudioViews = (function () {
 
                         <div class="grid-2" style="gap:8px;margin-bottom:8px;">
                           <div class="field" style="margin-bottom:0;">
-                            <label>AI Engine</label>
+                            <label>TTS Engine</label>
                             <select class="sm-e">
-                              <option value="voxcpm2" ${s.voice_engine === "voxcpm2" ? "selected" : ""}>🧬 VoxCPM2</option>
-                              <option value="edge_tts" ${s.voice_engine === "edge_tts" ? "selected" : ""}>⚡ Fast Neural</option>
+                              <option value="edge_tts" ${(s.voice_engine || "edge_tts") === "edge_tts" ? "selected" : ""}>⚡ Standard TTS (Primary)</option>
+                              <option value="voxcpm2" ${s.voice_engine === "voxcpm2" ? "selected" : ""}>🧬 VoxCPM2 (Secondary)</option>
                             </select>
                           </div>
                           <div class="field" style="margin-bottom:0;">
@@ -953,6 +981,27 @@ window.StudioViews = (function () {
       A().toast("Matched all speakers to compatible Voice Library characters!", "ok");
       renderSpeakerManager(el, state);
     });
+    document.getElementById("sm-proj-eng")?.addEventListener("change", async (e) => {
+      await A().saveProjectConfig({ default_tts_engine: e.target.value });
+      A().toast(`Project default TTS engine set to ${e.target.value === "edge_tts" ? "Standard TTS (Primary)" : "VoxCPM2 (Secondary)"}.`, "ok");
+    });
+    document.getElementById("sm-validate-btn")?.addEventListener("click", async () => {
+      const rep = await A().api(`/api/projects/${p.id}/assignments/validate`);
+      if (rep.valid) A().toast(`All ${rep.valid_segments} segment assignments validated OK!`, "ok");
+      else A().toast(`Validation found ${rep.invalid_segments} issue(s): ${rep.issues[0]?.error || "Check Speaker Manager"}`, "warn");
+    });
+    document.getElementById("sm-debug-btn")?.addEventListener("click", () => openTtsDebugLogModal());
+
+    // Fetch live Multi-Engine status badges asynchronously (non-blocking)
+    A().api("/api/tts/engines").then((res) => {
+      const box = document.getElementById("sm-eng-status");
+      if (!box || !res?.engines) return;
+      const e1 = res.engines.edge_tts;
+      const e2 = res.engines.voxcpm2;
+      const badge = (st) => st === "ready" || st === "available" ? "tag-ok" : st === "processing" || st === "loading" ? "tag-accent" : "tag-warn";
+      box.innerHTML = `<span class="tag ${badge(e1.status)}">PRIMARY Standard TTS: ${esc(e1.status)}</span> <span class="tag ${badge(e2.status)}">SECONDARY VoxCPM2: ${esc(e2.status)}</span>`;
+    }).catch(() => {});
+
     document.getElementById("sm-review-btn")?.addEventListener("click", () => openReviewSummaryModal());
     document.getElementById("sm-merge-spk")?.addEventListener("click", () => {
       if (spks.length < 2) return;
@@ -2204,12 +2253,12 @@ window.StudioViews = (function () {
             <div>
               <div class="field"><label>VoxCPM2 Model ID</label><input type="text" id="ms-vid" value="${esc(cfg.voxcpm2_model_id)}" /></div>
               <div class="grid-2">
-                <div class="field"><label>Preferred Engine</label><select id="ms-vp"><option value="voxcpm2" ${cfg.voxcpm2_prefer_engine === "voxcpm2" ? "selected" : ""}>VoxCPM2</option><option value="edge_tts" ${cfg.voxcpm2_prefer_engine === "edge_tts" ? "selected" : ""}>Edge-TTS Fast</option></select></div>
+                <div class="field"><label>Default Primary Engine</label><select id="ms-vp"><option value="edge_tts" ${(cfg.default_tts_engine || cfg.voxcpm2_prefer_engine || "edge_tts") === "edge_tts" ? "selected" : ""}>⚡ Standard TTS (Primary)</option><option value="voxcpm2" ${(cfg.default_tts_engine || cfg.voxcpm2_prefer_engine) === "voxcpm2" ? "selected" : ""}>🧬 VoxCPM2 (Secondary)</option></select></div>
                 <div class="field"><label>VoxCPM2 Device</label><select id="ms-vd"><option value="auto" ${cfg.voxcpm2_device === "auto" ? "selected" : ""}>Auto</option><option value="cuda" ${cfg.voxcpm2_device === "cuda" ? "selected" : ""}>CUDA</option><option value="cpu" ${cfg.voxcpm2_device === "cpu" ? "selected" : ""}>CPU</option></select></div>
                 <div class="field"><label>CFG</label><input type="number" step="0.1" id="ms-cfg" value="${cfg.voxcpm2_cfg_value}" /></div>
                 <div class="field"><label>Steps (4=Fast, 6=Balanced)</label><input type="number" id="ms-stp" value="${cfg.voxcpm2_inference_timesteps}" /></div>
               </div>
-              <label class="small"><input type="checkbox" id="ms-fb" ${cfg.voxcpm2_allow_fallback ? "checked" : ""} /> Allow Edge-TTS fallback if VoxCPM2 fails</label>
+              <label class="small"><input type="checkbox" id="ms-fb" ${cfg.voxcpm2_allow_fallback ? "checked" : ""} /> Allow automatic fallback if selected engine fails (OFF recommended)</label>
             </div>
           </div>
           <div class="toolbar" style="margin:14px 0 0;">
@@ -2263,6 +2312,7 @@ window.StudioViews = (function () {
             llm_model: document.getElementById("ms-lmdl").value.trim(),
             llm_api_key: document.getElementById("ms-lkey").value.trim(),
             voxcpm2_model_id: document.getElementById("ms-vid").value.trim(),
+            default_tts_engine: document.getElementById("ms-vp").value,
             voxcpm2_prefer_engine: document.getElementById("ms-vp").value,
             voxcpm2_device: document.getElementById("ms-vd").value,
             voxcpm2_cfg_value: parseFloat(document.getElementById("ms-cfg").value) || 2.0,
@@ -2349,6 +2399,45 @@ window.StudioViews = (function () {
         A().trackJob(job);
       };
       document.getElementById("rv-go-export").onclick = () => { A().closeModal(); A().activateStep("export"); };
+    });
+  }
+
+  async function openTtsDebugLogModal() {
+    const p = A().state.project;
+    if (!p) { A().toast("Open a project first.", "warn"); return; }
+    const [valRep, logRep] = await Promise.all([
+      A().api(`/api/projects/${p.id}/assignments/validate`),
+      A().api(`/api/projects/${p.id}/tts-debug-log?limit=150`),
+    ]);
+    const rows = logRep.entries || [];
+    A().openModal("TTS Voice Assignment & Debug Inspector", (body) => {
+      body.innerHTML = `
+        <div class="studio-card" style="margin-bottom:12px;">
+          <div class="section-heading"><span>Pre-Generation Validation</span><span class="tag ${valRep.valid ? "tag-ok" : "tag-warn"}">${valRep.valid ? "✓ All Valid" : `⚠ ${valRep.invalid_segments} Blocked`}</span></div>
+          <div class="small muted">Valid Segments: <strong>${valRep.valid_segments} / ${valRep.total_segments}</strong> · Primary Engine: <strong>Standard TTS (edge_tts)</strong> · Secondary Engine: <strong>VoxCPM2</strong></div>
+        </div>
+        ${
+          rows.length === 0
+            ? `<div class="muted" style="padding:18px;text-align:center;">No voice generation log entries yet. Generate voices or preview segments to record audit traces.</div>`
+            : `<div style="max-height:420px;overflow:auto;">
+                <table class="seg-table">
+                  <thead><tr><th>Seg</th><th>Speaker</th><th>Character</th><th>Engine &amp; Voice/Ref</th><th>Valid / Status</th><th>Time</th><th>Reason / Error</th></tr></thead>
+                  <tbody>
+                    ${rows.map((r) => `
+                      <tr>
+                        <td class="mono">#${r.segment_id}</td>
+                        <td><strong>${esc(r.speaker_id)}</strong><div class="small muted">${esc(r.speaker_gender)}</div></td>
+                        <td>${esc(r.character_name)}<div class="small muted">${esc(r.character_id)}</div></td>
+                        <td class="small"><strong>${esc(r.selected_engine)}</strong><div class="muted">${esc((r.voice_reference || "").split(/[\\/]/).pop() || "-")}</div></td>
+                        <td><span class="tag ${r.generation_status === "voiced" ? "tag-ok" : "tag-err"}">${esc(r.validation_status)} / ${esc(r.generation_status)}</span></td>
+                        <td class="mono small">${r.processing_time_ms}ms</td>
+                        <td class="small">${esc(r.error_message || r.selection_reason)}</td>
+                      </tr>`).join("")}
+                  </tbody>
+                </table>
+               </div>`
+        }
+      `;
     });
   }
 

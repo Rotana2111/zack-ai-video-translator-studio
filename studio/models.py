@@ -60,6 +60,11 @@ class Segment(BaseModel):
     voice_audio_path: Optional[str] = None
     voice_duration: Optional[float] = None
     voice_engine_used: Optional[str] = None
+    tts_engine_override: Optional[str] = None  # None (use speaker/project default) | edge_tts | voxcpm2
+    character_id_used: Optional[str] = None
+    validation_status: str = ""  # ok | unassigned | incompatible_gender | missing_speaker | missing_reference | engine_unavailable | model_missing
+    generation_time_ms: Optional[int] = None
+    selection_reason: str = ""
     error_message: Optional[str] = None
 
 
@@ -80,7 +85,7 @@ class SpeakerProfile(BaseModel):
     color: str = "#3b82f6"
     reference_audio_path: Optional[str] = None
     reference_text: str = ""
-    voice_engine: str = "voxcpm2"  # voxcpm2 | edge_tts
+    voice_engine: str = "edge_tts"  # edge_tts (PRIMARY) | voxcpm2 (SECONDARY)
     voxcpm_mode: str = "clone"  # clone | ultimate_clone | voice_design
     voxcpm_style_prompt: str = ""
     voice_template_id: Optional[str] = None
@@ -211,8 +216,9 @@ class Project(BaseModel):
     review_approved: bool = False
     separation_report: dict[str, Any] = Field(default_factory=dict)
     voice_mode: str = "multi"  # multi | single
+    default_tts_engine: str = "edge_tts"  # edge_tts (PRIMARY) | voxcpm2 (SECONDARY)
     single_voice_character_id: str = "km_m_piseth_natural"
-    single_voice_engine: str = "voxcpm2"  # voxcpm2 | edge_tts
+    single_voice_engine: str = "edge_tts"  # edge_tts (PRIMARY) | voxcpm2 (SECONDARY)
     glossary: dict[str, str] = Field(default_factory=dict)
     video: VideoMetadata = Field(default_factory=VideoMetadata)
     segments: list[Segment] = Field(default_factory=list)
@@ -244,8 +250,9 @@ class AppSettings(BaseModel):
     voxcpm2_inference_timesteps: int = 4
     voxcpm2_load_denoiser: bool = False
     voxcpm2_optimize: bool = False
-    voxcpm2_allow_fallback: bool = True
-    voxcpm2_prefer_engine: str = "voxcpm2"  # voxcpm2 | edge_tts
+    voxcpm2_allow_fallback: bool = False  # Never silently swap TTS engines on failure!
+    default_tts_engine: str = "edge_tts"  # edge_tts (PRIMARY) | voxcpm2 (SECONDARY)
+    voxcpm2_prefer_engine: str = "edge_tts"  # Legacy alias kept in sync with default_tts_engine
     model_storage_dir: str = ""
     # Audio Settings
     audio_sample_rate: int = 24000
