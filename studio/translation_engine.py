@@ -32,6 +32,7 @@ from studio.cache_manager import (
     make_cache_key,
 )
 from studio.config import LANGUAGES, TM_FILE, TRANSLATION_STYLES
+from studio.emotion_engine import analyze_segments_emotions
 from studio.logging_utils import get_logger
 from studio.models import AppSettings, Segment, SpeakerProfile
 
@@ -748,6 +749,7 @@ def _translate_batch_via_llm(
         lines_payload.append({
             "id": s.id,
             "speaker": f"{name} ({gender})",
+            "emotion": getattr(s, "emotion", "neutral") or "neutral",
             "duration_sec": dur,
             "text": s.original_text,
         })
@@ -1134,6 +1136,18 @@ def translate_segments(
 
         to_translate.append(seg)
 
+    # Pre-analyze emotions from original dialogue so context-aware LLM/dubbing preserves tone
+    analyze_segments_emotions(segments)
+
+    # Deduplicate by segment ID so no segment is ever translated twice in one run
+    seen_tr_ids: set[int] = set()
+    to_translate_dedup: list[Segment] = []
+    for seg in to_translate:
+        if seg.id not in seen_tr_ids:
+            seen_tr_ids.add(seg.id)
+            to_translate_dedup.append(seg)
+    to_translate = to_translate_dedup
+
     batch_size = 20 if provider_used in ("openai_compatible", "ollama") else 24
     total = max(1, len(to_translate))
     done_count = 0
@@ -1208,6 +1222,9 @@ def translate_segments(
         respect_user_edits=respect_user_edits,
     )
 
+    # Final emotion pass combining original + translated cues
+    emo_counts = analyze_segments_emotions(segments)
+
     if proj_cache is not None:
         proj_cache.save()
     elapsed = round(time.time() - t0, 2)
@@ -1231,6 +1248,7 @@ def translate_segments(
         "tm_hits": tm_hits,
         "refined": refine_stats["refined_count"],
         "duplicate_suspects": refine_stats["duplicate_suspects"],
+        "emotions": emo_counts,
         "elapsed_sec": elapsed,
     }
 

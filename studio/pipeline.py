@@ -65,13 +65,42 @@ def _build_story_context(project: Project) -> str:
     return " ".join(p.strip() for p in parts if p and p.strip())[:320]
 
 
+_PIPELINE_STAGE_ALIAS: dict[str, str] = {
+    "audio_prep": "audio_extraction",
+    "stems": "audio_extraction",
+    "vad": "speech_detection",
+    "speech_detection": "speech_detection",
+    "transcribing": "transcription",
+    "recheck": "transcription_verification",
+    "transcription_verification": "transcription_verification",
+    "diarizing": "speaker_detection",
+    "scenes": "speaker_detection",
+    "translating": "translation",
+    "voicing": "voice_generation",
+    "autofit": "timeline_sync",
+    "syncing": "timeline_sync",
+    "mixing": "audio_mixing",
+    "rendering": "final_export",
+    "verifying": "final_export",
+}
+
+
 class PipelineManager:
     def __init__(self, max_workers: int = 2):
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="studio_job")
         self._jobs: dict[str, JobStatus] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._project_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
         self._active_render_speed: str = ""
+
+    def _get_project_lock(self, project_id: str) -> threading.Lock:
+        with self._lock:
+            lk = self._project_locks.get(project_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._project_locks[project_id] = lk
+            return lk
 
     def active_render_speed(self) -> str:
         return self._active_render_speed
@@ -106,8 +135,44 @@ class PipelineManager:
             job = self._jobs.get(job_id)
             if not job:
                 return
+            # Never show fake 100% completion while background processing is still running!
+            if "progress" in kwargs:
+                want_status = kwargs.get("status", job.status)
+                if want_status in ("queued", "running"):
+                    kwargs["progress"] = min(99.0, max(0.0, float(kwargs["progress"])))
+            prev_stage = _PIPELINE_STAGE_ALIAS.get(job.stage, job.stage)
+            new_stage_raw = kwargs.get("stage", job.stage)
+            new_stage = _PIPELINE_STAGE_ALIAS.get(new_stage_raw, new_stage_raw)
+
+            if prev_stage and prev_stage != new_stage and prev_stage in job.stage_history:
+                if job.stage_history[prev_stage].get("status") == "running":
+                    job.stage_history[prev_stage]["status"] = "completed"
+                    job.stage_history[prev_stage]["progress"] = 100.0
+
             for k, v in kwargs.items():
                 setattr(job, k, v)
+
+            if new_stage and new_stage not in ("queued", "starting", "completed", "cancelled", "error"):
+                st_state = "failed" if job.status == "failed" else ("completed" if job.status == "completed" else "running")
+                job.stage_history[new_stage] = {
+                    "status": st_state,
+                    "progress": round(float(job.progress or 0.0), 1),
+                    "message": str(job.message or ""),
+                }
+            elif job.status == "completed":
+                for st_rec in job.stage_history.values():
+                    if st_rec.get("status") == "running":
+                        st_rec["status"] = "completed"
+                        st_rec["progress"] = 100.0
+
+            msg = kwargs.get("message")
+            if msg:
+                ts = time.strftime("%H:%M:%S")
+                entry = f"[{ts}] [{new_stage or job.stage}] {msg}"
+                if not job.logs or job.logs[-1] != entry:
+                    job.logs.append(entry)
+                    if len(job.logs) > 80:
+                        job.logs = job.logs[-80:]
 
     def submit_job(
         self,
@@ -130,40 +195,43 @@ class PipelineManager:
             self._cancel_flags[job_id] = cancel_ev
 
         def _runner():
-            self._update_job(job_id, status="running", stage="starting", progress=1.0)
-            try:
-                res = fn(job_id, cancel_ev)
-                if cancel_ev.is_set():
+            # Per-project isolation lock prevents simultaneous jobs on the SAME project from mixing data!
+            proj_lock = self._get_project_lock(project_id)
+            with proj_lock:
+                self._update_job(job_id, status="running", stage="starting", progress=1.0)
+                try:
+                    res = fn(job_id, cancel_ev)
+                    if cancel_ev.is_set():
+                        self._update_job(
+                            job_id,
+                            status="cancelled",
+                            stage="cancelled",
+                            message="Cancelled by user.",
+                            finished_at=utc_now_iso(),
+                        )
+                    else:
+                        self._update_job(
+                            job_id,
+                            status="completed",
+                            stage="completed",
+                            progress=100.0,
+                            eta_seconds=0.0,
+                            result=res or {},
+                            finished_at=utc_now_iso(),
+                        )
+                except Exception as exc:
+                    log.exception("Job %s (%s) failed: %s", job_id, task_type, exc)
+                    is_cancel = cancel_ev.is_set() or "cancelled by user" in str(exc).lower()
                     self._update_job(
                         job_id,
-                        status="cancelled",
-                        stage="cancelled",
-                        message="Cancelled by user.",
+                        status="cancelled" if is_cancel else "failed",
+                        stage="cancelled" if is_cancel else "error",
+                        message=str(exc),
+                        error=None if is_cancel else str(exc),
                         finished_at=utc_now_iso(),
                     )
-                else:
-                    self._update_job(
-                        job_id,
-                        status="completed",
-                        stage="completed",
-                        progress=100.0,
-                        eta_seconds=0.0,
-                        result=res or {},
-                        finished_at=utc_now_iso(),
-                    )
-            except Exception as exc:
-                log.exception("Job %s (%s) failed: %s", job_id, task_type, exc)
-                is_cancel = cancel_ev.is_set() or "cancelled by user" in str(exc).lower()
-                self._update_job(
-                    job_id,
-                    status="cancelled" if is_cancel else "failed",
-                    stage="cancelled" if is_cancel else "error",
-                    message=str(exc),
-                    error=None if is_cancel else str(exc),
-                    finished_at=utc_now_iso(),
-                )
-            finally:
-                self._active_render_speed = ""
+                finally:
+                    self._active_render_speed = ""
 
         self._executor.submit(_runner)
         return job.model_dump()

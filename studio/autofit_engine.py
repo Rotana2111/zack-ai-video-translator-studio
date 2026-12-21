@@ -188,8 +188,9 @@ def compute_segment_timing_windows(
 # ---------------------------------------------------------------------------
 def khmer_safe_trim_edges(y: np.ndarray, sr: int, threshold_db: float = -46.0, pad_ms: int = 55) -> tuple[np.ndarray, float]:
     """
-    Remove unnecessary dead air at start/end while preserving soft Khmer vowels,
-    aspirated consonants, and final syllable releases (-46 dB + 55 ms breath pad).
+    Remove unnecessary dead air at start/end while strictly protecting final words,
+    soft Khmer vowels, aspirated consonants, and syllable tails (uses a lower -50 dB
+    tail threshold + >= 72 ms final release cushion so ending syllables are NEVER clipped!).
     Returns (trimmed_audio, seconds_saved).
     """
     if len(y) < int(sr * 0.15):
@@ -197,13 +198,16 @@ def khmer_safe_trim_edges(y: np.ndarray, sr: int, threshold_db: float = -46.0, p
     peak = float(np.max(np.abs(y)))
     if peak < 1e-5:
         return y, 0.0
-    amp_thresh = peak * (10.0 ** (threshold_db / 20.0))
-    active = np.where(np.abs(y) > amp_thresh)[0]
-    if len(active) == 0:
+    lead_thresh = peak * (10.0 ** (threshold_db / 20.0))
+    tail_thresh = peak * (10.0 ** (min(threshold_db - 4.0, -50.0) / 20.0))
+    active_lead = np.where(np.abs(y) > lead_thresh)[0]
+    active_tail = np.where(np.abs(y) > tail_thresh)[0]
+    if len(active_lead) == 0:
         return y, 0.0
-    pad = int(sr * pad_ms / 1000.0)
-    s_idx = max(0, int(active[0]) - pad)
-    e_idx = min(len(y), int(active[-1]) + pad)
+    lead_pad = int(sr * pad_ms / 1000.0)
+    tail_pad = int(sr * max(pad_ms + 18, 72) / 1000.0)
+    s_idx = max(0, int(active_lead[0]) - lead_pad)
+    e_idx = min(len(y), int(active_tail[-1] if len(active_tail) else active_lead[-1]) + tail_pad)
     trimmed = y[s_idx:e_idx]
     saved = max(0.0, (len(y) - len(trimmed)) / float(sr))
     return trimmed.astype(np.float32), round(saved, 4)
@@ -783,3 +787,163 @@ def reset_project_autofit(project: Project, segment_ids: list[int] | None = None
     report = analyze_project_autofit_status(project)
     report["reset_count"] = reset_count
     return report
+
+
+# ---------------------------------------------------------------------------
+# 7. Synchronization Verification, Auto-Repair & Structured Sync Report
+# ---------------------------------------------------------------------------
+def verify_and_repair_timeline_sync(
+    project: Project,
+    settings: AppSettings,
+    templates_map: dict[str, VoiceTemplate] | None = None,
+    auto_repair: bool = True,
+) -> dict[str, Any]:
+    """
+    Section 4 Synchronization Verification & Auto-Repair:
+      1. Inspects every segment against its assigned timeline window:
+         - Detects missing or corrupted WAV files (<= 128 bytes or 0s)
+         - Detects digital clipping (peak >= 0.985)
+         - Detects overlaps, overflows, and start-time drift
+      2. When auto_repair=True, automatically:
+         - Re-synthesizes missing/corrupted voice segments
+         - Runs measured Auto-Fit on overflowing or clipped segments
+      3. Produces and saves the complete structured Synchronization Report on `project.sync_report`.
+    """
+    from studio.voice_engine import build_speaker_from_character, synthesize_segment_voice
+
+    voices_dir = Path(project.project_dir) / "voices"
+    voices_dir.mkdir(parents=True, exist_ok=True)
+    tpl_map = templates_map or {}
+
+    repaired_missing: list[int] = []
+    repaired_autofit: list[int] = []
+    repair_errors: list[dict[str, Any]] = []
+
+    def _is_wav_corrupt_or_missing(path_str: str | None) -> bool:
+        if not path_str or not os.path.exists(path_str):
+            return True
+        try:
+            if os.path.getsize(path_str) <= 128:
+                return True
+            return probe_audio_duration_exact(path_str) <= 0.05
+        except Exception:
+            return True
+
+    def _is_wav_clipped(path_str: str | None) -> bool:
+        if not path_str or not os.path.exists(path_str):
+            return False
+        try:
+            y_c, _ = sf.read(str(path_str), dtype="float32")
+            return bool(len(y_c) > 0 and float(np.max(np.abs(y_c))) >= 0.985)
+        except Exception:
+            return False
+
+    # Pass A: Detect & optionally auto-repair missing / corrupted voice WAVs
+    if auto_repair:
+        single_spk = (
+            build_speaker_from_character(
+                project.single_voice_character_id,
+                voice_engine=project.single_voice_engine or project.default_tts_engine or "edge_tts",
+                fallback_lang=project.target_language,
+            )
+            if project.voice_mode == "single"
+            else None
+        )
+        spk_map = {s.speaker_id: s for s in project.speakers or []}
+        for seg in sorted(project.segments or [], key=lambda x: (x.start, x.id)):
+            if _is_wav_corrupt_or_missing(seg.voice_audio_path):
+                res = resolve_and_validate_segment(project, seg, settings, tpl_map, single_voice_speaker=single_spk)
+                if res.valid:
+                    spk = single_spk if single_spk else spk_map.get(res.speaker_id)
+                    if spk is not None:
+                        tpl = tpl_map.get(spk.voice_template_id) if spk.voice_template_id else None
+                        try:
+                            synthesize_segment_voice(
+                                seg, spk, project.target_language, voices_dir, settings, tpl, project=project, resolution=res
+                            )
+                            repaired_missing.append(seg.id)
+                        except Exception as exc:
+                            repair_errors.append({"segment_id": seg.id, "issue": "missing_or_corrupt", "error": str(exc)})
+
+    # Pass B: Analyze current status & auto-repair overflowing or clipped segments
+    analyze_project_autofit_status(project)
+    if auto_repair:
+        need_fix: list[int] = []
+        for seg in project.segments or []:
+            eff_path = seg.autofit_audio_path if (seg.autofit_audio_path and os.path.exists(seg.autofit_audio_path)) else seg.voice_audio_path
+            if seg.autofit_status == "OVERFLOW" or _is_wav_clipped(eff_path):
+                need_fix.append(seg.id)
+        if need_fix:
+            autofit_project_segments(project, settings=settings, templates_map=tpl_map, segment_ids=need_fix)
+            repaired_autofit = need_fix
+
+    # Final verification scan & Synchronization Report generation
+    final_status = analyze_project_autofit_status(project)
+    windows = compute_segment_timing_windows(
+        project.segments,
+        video_duration=project.video.duration,
+        safety_margin_ms=project.audio_mix.autofit_safety_margin_ms,
+        allow_gap_extension=project.audio_mix.autofit_allow_gap_extension,
+        global_offset_ms=project.audio_mix.global_offset_ms,
+    )
+
+    report_rows: list[dict[str, Any]] = []
+    missing_ids: list[int] = []
+    clipped_ids: list[int] = []
+    overlap_ids: list[int] = []
+    early_late_ids: list[int] = []
+
+    for seg in sorted(project.segments or [], key=lambda x: (x.start, x.id)):
+        win = windows.get(seg.id, {})
+        avail = float(win.get("available_duration", max(0.2, seg.end - seg.start)))
+        raw_d = probe_audio_duration_exact(seg.voice_audio_path) if (seg.voice_audio_path and os.path.exists(seg.voice_audio_path)) else 0.0
+        eff_p = seg.autofit_audio_path if (seg.autofit_audio_path and os.path.exists(seg.autofit_audio_path)) else seg.voice_audio_path
+        fin_d = probe_audio_duration_exact(eff_p) if (eff_p and os.path.exists(eff_p)) else 0.0
+
+        is_miss = _is_wav_corrupt_or_missing(eff_p)
+        is_clip = False if is_miss else _is_wav_clipped(eff_p)
+        is_ov = bool(not is_miss and fin_d > avail + 0.025)
+        drift_s = round(abs((seg.scheduled_start if seg.scheduled_start is not None else seg.start) - seg.start), 3)
+        is_drift = drift_s > 0.35
+
+        if is_miss:
+            missing_ids.append(seg.id)
+        if is_clip:
+            clipped_ids.append(seg.id)
+        if is_ov:
+            overlap_ids.append(seg.id)
+        if is_drift:
+            early_late_ids.append(seg.id)
+
+        report_rows.append(
+            {
+                "segment_number": seg.id,
+                "speaker_id": seg.speaker_id,
+                "emotion": getattr(seg, "emotion", "neutral") or "neutral",
+                "original_start": round(seg.start, 3),
+                "original_end": round(seg.end, 3),
+                "available_duration": round(avail, 3),
+                "generated_duration": round(raw_d, 3),
+                "final_duration": round(fin_d, 3),
+                "speed_adjustment": round(float(seg.actual_playback_speed or seg.autofit_applied_speed or 1.0), 3),
+                "drift_sec": drift_s,
+                "sync_status": "MISSING" if is_miss else (seg.autofit_status or ("OVERFLOW" if is_ov else "MATCHED")),
+                "clipped": is_clip,
+            }
+        )
+
+    sync_report = {
+        "preset": project.audio_mix.autofit_preset,
+        "total_segments": len(report_rows),
+        "counts": final_status.get("counts", {}),
+        "missing_or_corrupt_ids": missing_ids,
+        "clipped_ids": clipped_ids,
+        "overflow_or_overlap_ids": overlap_ids,
+        "early_or_late_ids": early_late_ids,
+        "repaired_missing_ids": repaired_missing,
+        "repaired_autofit_ids": repaired_autofit,
+        "repair_errors": repair_errors,
+        "segments": report_rows,
+    }
+    project.sync_report = sync_report
+    return sync_report

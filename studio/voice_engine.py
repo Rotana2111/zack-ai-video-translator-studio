@@ -32,6 +32,7 @@ from studio.assignment_manager import (
     set_engine_runtime_state,
     sync_speaker_character_fields,
 )
+from studio.emotion_engine import get_emotion_prosody
 from studio.cache_manager import (
     CACHE_SCHEMA_VERSION,
     compute_file_fingerprint,
@@ -688,6 +689,11 @@ def _synthesize_with_edge_tts(
             raise ValueError("Empty text after TTS pronunciation cleanup")
         voice_id = _resolve_script_safe_edge_voice(clean_text, str(base_voice_id), eff_gender)
         adaptive_rate = _compute_adaptive_edge_rate(clean_text, seg, base_rate, target_language)
+        # Subtle, non-exaggerated emotional prosody modulation when segment emotion confidence >= 0.65
+        if seg is not None and getattr(seg, "emotion", "neutral") != "neutral":
+            ep = get_emotion_prosody(seg.emotion, getattr(seg, "emotion_confidence", 0.5))
+            pitch_hz = max(-12, min(12, int(pitch_hz) + int(ep.get("pitch_hz", 0))))
+            adaptive_rate = max(-12, min(14, int(adaptive_rate) + int(ep.get("rate_pct", 0))))
 
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         tmp_mp3 = out_wav.with_suffix(".edge.mp3")
@@ -889,9 +895,15 @@ async def _edge_tts_batch_parallel(
                 if not clean_text:
                     raise ValueError(f"Segment {seg.id} has empty text after cleanup")
                 voice_id = _resolve_script_safe_edge_voice(clean_text, res.edge_voice_id, res.speaker_gender)
+                eff_pitch = int(res.pitch_shift_hz)
+                eff_rate = int(adaptive_rate)
+                if getattr(seg, "emotion", "neutral") != "neutral":
+                    ep = get_emotion_prosody(seg.emotion, getattr(seg, "emotion_confidence", 0.5))
+                    eff_pitch = max(-12, min(12, eff_pitch + int(ep.get("pitch_hz", 0))))
+                    eff_rate = max(-12, min(14, eff_rate + int(ep.get("rate_pct", 0))))
                 out_wav.parent.mkdir(parents=True, exist_ok=True)
                 tmp_mp3 = out_wav.with_suffix(".edge.mp3")
-                ok = await _edge_tts_save(clean_text, voice_id, adaptive_rate, res.pitch_shift_hz, tmp_mp3)
+                ok = await _edge_tts_save(clean_text, voice_id, eff_rate, eff_pitch, tmp_mp3)
                 if not ok:
                     raise RuntimeError(f"Standard TTS failed synthesizing with voice {voice_id}")
                 await asyncio.to_thread(

@@ -469,7 +469,13 @@ def _extract_raw_to_segment(
         return None
     avg_lp = float(getattr(raw, "avg_logprob", -0.35) or -0.35)
     no_speech = float(getattr(raw, "no_speech_prob", 0.0) or 0.0)
-    if no_speech > 0.85 and avg_lp < -0.95:
+    # Never silently discard uncertain segments that actually contain active speech energy!
+    raw_s_chk = max(0.0, float(raw.start) + time_offset)
+    raw_e_chk = max(raw_s_chk + 0.1, float(raw.end) + time_offset)
+    clip_chk = y_16k[int(raw_s_chk * sr) : int(raw_e_chk * sr)] if sr > 0 else np.zeros(0, dtype=np.float32)
+    clip_db = 20.0 * math.log10(float(np.sqrt(np.mean(clip_chk**2) + 1e-12))) if len(clip_chk) >= 32 else -90.0
+    has_active_energy = (clip_db - noise_floor_db) >= 8.0
+    if no_speech > 0.90 and avg_lp < -1.15 and not has_active_energy:
         return None
 
     total_audio_dur = len(y_16k) / float(sr) if sr > 0 else 0.0
@@ -553,12 +559,18 @@ def _decode_window(
             "best_of": 2,
             "temperature": 0.0,
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.58,
+            "no_speech_threshold": 0.62,
             "compression_ratio_threshold": 2.2,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
-        vad_params = {"threshold": 0.40, "min_silence_duration_ms": 280, "speech_pad_ms": 280, "max_speech_duration_s": 14}
+        vad_params = {
+            "threshold": 0.34,
+            "min_speech_duration_ms": 140,
+            "min_silence_duration_ms": 260,
+            "speech_pad_ms": 280,
+            "max_speech_duration_s": 14,
+        }
     elif mode == "high_accuracy":
         kwargs = {
             "language": whisper_lang,
@@ -566,27 +578,39 @@ def _decode_window(
             "best_of": 5,
             "temperature": (0.0, 0.2, 0.4),
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.50,
-            "log_prob_threshold": -1.1,
-            "compression_ratio_threshold": 2.2,
+            "no_speech_threshold": 0.56,
+            "log_prob_threshold": -1.25,
+            "compression_ratio_threshold": 2.25,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
-        vad_params = {"threshold": 0.30, "min_silence_duration_ms": 200, "speech_pad_ms": 340, "max_speech_duration_s": 15}
+        vad_params = {
+            "threshold": 0.22,
+            "min_speech_duration_ms": 120,
+            "min_silence_duration_ms": 190,
+            "speech_pad_ms": 340,
+            "max_speech_duration_s": 15,
+        }
     else:
-        # balanced (fast + studio accuracy on GPU/CPU)
+        # balanced (fast + studio accuracy on GPU/CPU, sensitive to quiet/short speech)
         kwargs = {
             "language": whisper_lang,
             "beam_size": 5,
             "best_of": 5,
             "temperature": (0.0, 0.2),
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.55,
+            "no_speech_threshold": 0.58,
             "compression_ratio_threshold": 2.2,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
-        vad_params = {"threshold": 0.35, "min_silence_duration_ms": 240, "speech_pad_ms": 300, "max_speech_duration_s": 15}
+        vad_params = {
+            "threshold": 0.28,
+            "min_speech_duration_ms": 130,
+            "min_silence_duration_ms": 220,
+            "speech_pad_ms": 300,
+            "max_speech_duration_s": 15,
+        }
 
     if use_vad:
         kwargs["vad_parameters"] = vad_params
@@ -1053,7 +1077,107 @@ def transcribe_audio(
     if progress_cb:
         progress_cb(96.0, f"Detected {len(segments)} segments ({detected_lang}, mode={eff_mode})")
 
+    # Stage 9: Compare final transcript against original audio (QC: missing speech, duplicates, language mismatch)
+    verify_transcript_against_audio(segments, y_16k, sr, noise_floor_db, detected_lang, source_language)
+
     return segments, detected_lang, device_used
+
+
+def verify_transcript_against_audio(
+    segments: list[Segment],
+    y_16k: np.ndarray,
+    sr: int,
+    noise_floor_db: float,
+    detected_lang: str,
+    explicit_source_lang: str = "auto",
+) -> dict[str, Any]:
+    """
+    Stage 9 Transcription Quality Control & Audio Comparison:
+      1. Scans full original audio against transcript timestamps for un-transcribed active speech gaps
+      2. Detects duplicate adjacent/near transcripts (flags only, never silently deletes!)
+      3. Detects language/script mismatches (incorrect language detection warnings)
+      4. Counts low-confidence / unclear segments honestly (never pretends 100% accuracy!)
+    """
+    total_dur = len(y_16k) / float(sr) if (sr > 0 and len(y_16k) > 0) else 0.0
+    ordered = sorted(segments or [], key=lambda s: (s.start, s.id))
+
+    missing_regions: list[dict[str, float]] = []
+    duplicate_ids: list[int] = []
+    lang_warning_ids: list[int] = []
+    low_conf_ids: list[int] = []
+
+    # 1. Compare transcript coverage against original audio energy
+    if total_dur > 0.5 and len(y_16k) > 0:
+        prev_t = 0.0
+        for idx, seg in enumerate(ordered):
+            gap_len = seg.start - prev_t
+            if gap_len >= 1.1:
+                clip = y_16k[int(prev_t * sr) : int(seg.start * sr)]
+                if len(clip) >= int(sr * 0.4):
+                    rms = float(np.sqrt(np.mean(clip**2) + 1e-12))
+                    g_db = 20.0 * math.log10(rms)
+                    if (g_db - noise_floor_db) >= 10.5 and g_db > -38.0:
+                        missing_regions.append({"start": round(prev_t, 2), "end": round(seg.start, 2), "snr_db": round(g_db - noise_floor_db, 1)})
+                        seg.missing_speech_warning = True
+                        seg.needs_review = True
+            prev_t = max(prev_t, seg.end)
+        if total_dur - prev_t >= 1.2:
+            clip = y_16k[int(prev_t * sr) : int(total_dur * sr)]
+            if len(clip) >= int(sr * 0.4):
+                rms = float(np.sqrt(np.mean(clip**2) + 1e-12))
+                g_db = 20.0 * math.log10(rms)
+                if (g_db - noise_floor_db) >= 10.5 and g_db > -38.0:
+                    missing_regions.append({"start": round(prev_t, 2), "end": round(total_dur, 2), "snr_db": round(g_db - noise_floor_db, 1)})
+
+    # 2. Duplicate transcript & language/script mismatch checks
+    base_lang = (detected_lang or "en").lower().split("-")[0]
+    exp_base = (explicit_source_lang or "auto").lower().split("-")[0]
+    prev_norm = ""
+    for seg in ordered:
+        seg.duplicate_transcript_warning = False
+        seg.language_warning = ""
+        txt = (seg.original_text or "").strip()
+        norm = _normalize_for_dedupe(txt)
+
+        if seg.confidence < 0.70 or seg.unclear_flag:
+            low_conf_ids.append(seg.id)
+
+        if norm and prev_norm and len(norm) >= 4 and norm == prev_norm:
+            seg.duplicate_transcript_warning = True
+            seg.needs_review = True
+            duplicate_ids.append(seg.id)
+        prev_norm = norm
+
+        # Script vs detected/explicit language mismatch warning
+        if len(norm) >= 4:
+            n_kh = len(re.findall(r"[\u1780-\u17FF]", norm))
+            n_zh = len(re.findall(r"[\u4e00-\u9fff]", norm))
+            n_lat = len(re.findall(r"[a-z]", norm))
+            tot_ch = max(1, len(norm))
+            check_lang = exp_base if exp_base != "auto" else base_lang
+            if check_lang == "km" and n_kh / tot_ch < 0.20 and (n_lat / tot_ch > 0.50 or n_zh / tot_ch > 0.40):
+                seg.language_warning = f"Expected Khmer script but transcribed non-Khmer text (lang={detected_lang})"
+            elif check_lang == "zh" and n_zh / tot_ch < 0.20 and (n_lat / tot_ch > 0.55 or n_kh / tot_ch > 0.40):
+                seg.language_warning = f"Expected Chinese script but transcribed non-Chinese text (lang={detected_lang})"
+            elif check_lang == "en" and (n_zh / tot_ch > 0.45 or n_kh / tot_ch > 0.45):
+                seg.language_warning = f"Detected English but segment contains non-Latin script"
+            if seg.language_warning:
+                seg.needs_review = True
+                lang_warning_ids.append(seg.id)
+
+        _assign_confidence_indicators(seg)
+
+    return {
+        "total_segments": len(ordered),
+        "detected_language": detected_lang,
+        "explicit_language": explicit_source_lang,
+        "missing_speech_regions": missing_regions[:30],
+        "missing_speech_count": len(missing_regions),
+        "duplicate_transcript_ids": duplicate_ids[:30],
+        "language_warning_ids": lang_warning_ids[:30],
+        "low_confidence_ids": low_conf_ids[:50],
+        "avg_confidence": round(sum(s.confidence for s in ordered) / max(1, len(ordered)), 3),
+    }
 
 
 def transcribe_audio_range(

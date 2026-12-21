@@ -124,6 +124,10 @@ class Segment(BaseModel):
     character_id: str = ""
     source_text_hash: str = ""
     cache_key: str = ""
+    emotion: str = "neutral"  # happy | sad | angry | excited | calm | surprised | serious | fearful | neutral
+    emotion_confidence: float = 0.5
+    language_warning: str = ""
+    duplicate_transcript_warning: bool = False
     unclear_flag: bool = False
     error_message: Optional[str] = None
 
@@ -283,6 +287,8 @@ class Project(BaseModel):
     diarization_done: bool = False
     review_approved: bool = False
     separation_report: dict[str, Any] = Field(default_factory=dict)
+    transcription_qc: dict[str, Any] = Field(default_factory=dict)
+    sync_report: dict[str, Any] = Field(default_factory=dict)
     voice_mode: str = "multi"  # multi | single
     default_tts_engine: str = "edge_tts"  # edge_tts (PRIMARY) | voxcpm2 (SECONDARY)
     single_voice_character_id: str = "km_m_piseth_natural"
@@ -359,4 +365,6 @@ class JobStatus(BaseModel):
     started_at: str = Field(default_factory=utc_now_iso)
     finished_at: Optional[str] = None
     error: Optional[str] = None
+    stage_history: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    logs: list[str] = Field(default_factory=list)
     result: dict[str, Any] = Field(default_factory=dict)

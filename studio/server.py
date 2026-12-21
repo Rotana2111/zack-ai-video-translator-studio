@@ -34,12 +34,15 @@ from studio.audio_qc import build_audio_qc_report
 from studio.autofit_engine import (
     AUTOFIT_PRESETS,
     analyze_project_autofit_status,
+    autofit_project_segments,
     reset_project_autofit,
+    verify_and_repair_timeline_sync,
 )
 from studio.cache_manager import (
     clear_all_app_cache,
     clear_current_project_data,
     clear_project_cache,
+    clear_project_stage_cache,
     get_cache_storage_info,
     revalidate_project_integrity,
 )
@@ -1915,6 +1918,114 @@ def api_approve_concise_rewrite(project_id: str, seg_id: int, req: ApproveRewrit
     seg.autofit_status = "NEEDS REVIEW"
     save_project(proj)
     return {"segment": seg.model_dump(), "project": proj.model_dump()}
+
+
+class StageCacheClearReq(BaseModel):
+    stage: str = "all"  # transcription | translation | tts | all
+
+
+@app.post("/api/projects/{project_id}/cache/clear-stage")
+def api_clear_stage_cache(project_id: str, req: StageCacheClearReq):
+    """Section 6 Granular Cache Management: clear transcription, translation, tts, or all project cache safely."""
+    proj = _require_project(project_id)
+    try:
+        res = clear_project_stage_cache(proj, req.stage)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    save_project(proj)
+    return {**res, "project": proj.model_dump()}
+
+
+@app.get("/api/projects/{project_id}/sync-report")
+def api_get_sync_report(project_id: str):
+    """Section 4 Synchronization Verification Report across all segments."""
+    proj = _require_project(project_id)
+    settings = load_settings()
+    tpl_map = {t.id: t for t in list_voice_templates()}
+    rep = verify_and_repair_timeline_sync(proj, settings=settings, templates_map=tpl_map, auto_repair=False)
+    save_project(proj)
+    return rep
+
+
+@app.post("/api/projects/{project_id}/sync-report/repair")
+def api_repair_sync_report(project_id: str):
+    """Section 4 Synchronization Auto-Repair: re-synthesizes missing/corrupt clips and auto-fits overflowing/clipped audio."""
+    proj = _require_project(project_id)
+    settings = load_settings()
+    tpl_map = {t.id: t for t in list_voice_templates()}
+    rep = verify_and_repair_timeline_sync(proj, settings=settings, templates_map=tpl_map, auto_repair=True)
+    save_project(proj)
+    return {"report": rep, "project": proj.model_dump()}
+
+
+class ReprocessSegReq(BaseModel):
+    re_translate: bool = True
+    re_voice: bool = True
+    force_overwrite_edited: bool = False
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/reprocess")
+def api_reprocess_segment(project_id: str, seg_id: int, req: ReprocessSegReq):
+    """Section 6: Reprocess a single selected segment end-to-end (translate -> voice -> measured auto-fit)."""
+    from studio.translation_engine import translate_segments
+
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    settings = load_settings()
+    folders = ensure_project_folders(Path(proj.project_dir))
+    tpl_map = {t.id: t for t in list_voice_templates()}
+
+    if req.re_translate:
+        translate_segments(
+            [seg],
+            proj.speakers,
+            source_language=proj.detected_language or proj.source_language,
+            target_language=proj.target_language,
+            style_key=proj.translation_style,
+            glossary=proj.glossary,
+            settings=settings,
+            respect_user_edits=not req.force_overwrite_edited,
+            story_context=proj.name,
+            project_id=proj.id,
+            project_dir=proj.project_dir,
+            video_fingerprint=proj.video_fingerprint,
+            audio_fingerprint=proj.audio_fingerprint,
+        )
+
+    if req.re_voice:
+        single_spk = (
+            build_speaker_from_character(
+                proj.single_voice_character_id,
+                voice_engine=proj.single_voice_engine or proj.default_tts_engine or "edge_tts",
+                fallback_lang=proj.target_language,
+            )
+            if proj.voice_mode == "single"
+            else None
+        )
+        res = resolve_and_validate_segment(proj, seg, settings, tpl_map, single_voice_speaker=single_spk)
+        if not res.valid:
+            save_project(proj)
+            raise HTTPException(status_code=400, detail=res.error_message)
+        spk = single_spk if single_spk else next(sp for sp in proj.speakers if sp.speaker_id == seg.speaker_id)
+        tpl = tpl_map.get(spk.voice_template_id) if spk.voice_template_id else None
+        synthesize_segment_voice(seg, spk, proj.target_language, folders["voices"], settings, tpl, project=proj, resolution=res)
+        if proj.audio_mix.sync_mode == "auto":
+            autofit_project_segments(proj, settings=settings, templates_map=tpl_map, segment_ids=[seg_id])
+
+    save_project(proj)
+    return {"segment": seg.model_dump(), "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/reprocess")
+def api_reprocess_entire_project(project_id: str):
+    """Section 6: Clear stale project caches cleanly and re-run the full isolated pipeline."""
+    proj = _require_project(project_id)
+    clear_project_stage_cache(proj, "all")
+    clear_current_project_data(proj)
+    save_project(proj)
+    return PIPELINE.start_auto_mode_job(project_id, mode=proj.workflow_mode or "auto_review", resume=False)
 
 
 # ---------------------------------------------------------------------------

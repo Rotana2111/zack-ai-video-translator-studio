@@ -1677,7 +1677,14 @@ window.StudioViews = (function () {
                       <input type="checkbox" class="tl-ck" data-id="${s.id}" ${state.checkedSegIds.has(s.id) ? "checked" : ""} />
                       <strong>#${s.id}</strong>
                       <span class="small mono muted">${A().formatDuration(s.start, true)} → ${A().formatDuration(s.end, true)}</span>
-                      <span class="tag">${esc(s.speaker_id)}</span>
+                      <select class="compact-select tl-spk-sel" data-id="${s.id}" style="height:24px;font-size:11px;padding:0 6px;max-width:125px;" title="Change speaker">
+                        ${(p.speakers || []).map((sp) => `<option value="${esc(sp.speaker_id)}" ${sp.speaker_id === s.speaker_id ? "selected" : ""}>${esc(sp.display_name || sp.speaker_id)}</option>`).join("") || `<option value="${esc(s.speaker_id)}">${esc(s.speaker_id)}</option>`}
+                      </select>
+                      <span class="tag ${s.confidence >= 0.72 ? "tag-ok" : s.confidence >= 0.50 ? "tag-warn" : "tag-err"}" title="ASR confidence">${Math.round((s.confidence || 0) * 100)}%</span>
+                      ${s.emotion && s.emotion !== "neutral" ? `<span class="tag tag-accent" title="Detected emotion (${Math.round((s.emotion_confidence || 0.5) * 100)}%)">🎭 ${esc(s.emotion)}</span>` : ""}
+                      ${s.voice_duration ? `<span class="tag mono" title="Raw TTS -> Adjusted audio duration">${Number(s.voice_duration).toFixed(1)}s${s.autofit_adjusted_duration && Math.abs(s.autofit_adjusted_duration - s.voice_duration) > 0.05 ? ` → ${Number(s.autofit_adjusted_duration).toFixed(1)}s` : ""}</span>` : ""}
+                      ${s.language_warning ? `<span class="tag tag-err" title="${esc(s.language_warning)}">⚠ Lang?</span>` : ""}
+                      ${s.duplicate_transcript_warning ? `<span class="tag tag-warn" title="Duplicate transcript detected">⚠ Dup ASR</span>` : ""}
                       ${s.user_edited_trans ? `<span class="tag tag-ok">🔒 Edited</span>` : ""}
                       ${s.duplicate_suspect ? `<span class="tag tag-warn" title="Adjacent identical line — flagged for review (never auto-deleted)">⚠ Dup?</span>` : ""}
                       ${
@@ -1698,6 +1705,7 @@ window.StudioViews = (function () {
                       <button class="btn btn-xs" data-tla="play" data-id="${s.id}">▶ Orig</button>
                       ${s.voice_audio_path || s.autofit_audio_path ? `<button class="btn btn-xs btn-primary" data-tla="afprev" data-id="${s.id}" title="Preview Adjusted Khmer Voice">🔊 Adjusted</button>` : ""}
                       ${s.autofit_status === "OVERFLOW" ? `<button class="btn btn-xs btn-warn" data-tla="shorten" data-id="${s.id}" title="Suggest shorter spoken wording (requires your approval)">✨ Shorten</button><button class="btn btn-xs" data-tla="fitone" data-id="${s.id}" title="Fit this line to its timeline window using Timeline Lock">🎯 Fit</button>` : ""}
+                      <button class="btn btn-xs" data-tla="reproc" data-id="${s.id}" title="Reprocess this segment (re-translate + voice + timeline fit)">♻</button>
                       <button class="btn btn-xs" data-tla="regen" data-id="${s.id}" title="Regenerate & auto-fit voice for this line">🔄 Voice</button>
                     </div>
                   </div>
@@ -1843,6 +1851,34 @@ window.StudioViews = (function () {
                 renderTranslation(el, A().state);
               } catch (e2) { A().toast(e2.message, "err"); ev.target.disabled = false; }
             };
+          } catch (err) { A().toast(err.message, "err"); }
+          finally { b.disabled = false; }
+        };
+      });
+      el.querySelectorAll(".tl-spk-sel").forEach((sel) => {
+        sel.onchange = async () => {
+          const id = parseInt(sel.dataset.id, 10);
+          const seg = p.segments.find((x) => x.id === id);
+          if (!seg) return;
+          A().pushUndo();
+          seg.speaker_id = sel.value;
+          seg.manual_speaker_override = true;
+          await A().saveSegmentsImmediate();
+          A().toast(`Segment #${id} reassigned to ${sel.value}`, "ok");
+        };
+      });
+      el.querySelectorAll("[data-tla='reproc']").forEach((b) => {
+        b.onclick = async () => {
+          const id = parseInt(b.dataset.id, 10);
+          b.disabled = true;
+          try {
+            const res = await A().api(`/api/projects/${p.id}/segments/${id}/reprocess`, {
+              method: "POST",
+              body: { re_translate: true, re_voice: true, force_overwrite_edited: false },
+            });
+            A().state.project = res.project;
+            A().toast(`Segment #${id} reprocessed & synced!`, "ok");
+            renderTranslation(el, A().state);
           } catch (err) { A().toast(err.message, "err"); }
           finally { b.disabled = false; }
         };
@@ -2604,30 +2640,139 @@ window.StudioViews = (function () {
   }
 
   // ========================================================================
-  // PANEL 11 & 12: PROCESSING MONITOR & SYSTEM PERFORMANCE
+  // PANEL 11 & 12: 10-STAGE LIVE PROCESSING DASHBOARD + CACHE CONTROLS
   // ========================================================================
   function renderProcessingMonitor(el, state) {
+    const p = state.project;
     const j = state.activeJob;
     const jobs = state.jobs || [];
+    const stages = [
+      ["audio_extraction", "1. Audio Extraction"],
+      ["speech_detection", "2. Speech Detection"],
+      ["transcription", "3. Transcription"],
+      ["transcription_verification", "4. Transcript Verify"],
+      ["speaker_detection", "5. Speaker Detection"],
+      ["translation", "6. Translation"],
+      ["voice_generation", "7. Voice Generation"],
+      ["timeline_sync", "8. Timeline Sync"],
+      ["audio_mixing", "9. Audio Mixing"],
+      ["final_export", "10. Final Export"],
+    ];
+    const hist = j?.stage_history || {};
+    const stageState = (key) => {
+      if (hist[key]) return hist[key].status;
+      if (!p) return "waiting";
+      if (key === "audio_extraction" && p.waveform_ready) return "completed";
+      if (["speech_detection", "transcription", "transcription_verification"].includes(key) && (p.segments || []).length > 0) return "completed";
+      if (key === "speaker_detection" && p.diarization_done) return "completed";
+      if (key === "translation" && (p.segments || []).some((s) => s.translated_text)) return "completed";
+      if (key === "voice_generation" && (p.segments || []).some((s) => s.voice_audio_path)) return "completed";
+      if (key === "timeline_sync" && (p.segments || []).some((s) => s.autofit_status === "MATCHED" || s.autofit_status === "AUTO-FITTED")) return "completed";
+      if (["audio_mixing", "final_export"].includes(key) && (p.exports || []).length > 0) return "completed";
+      return "waiting";
+    };
+
     el.innerHTML = `
       ${
         j && ["queued", "running"].includes(j.status)
           ? `<div class="studio-card">
                <div class="section-heading"><span>⚡ ${esc(j.task_type.toUpperCase())}</span><button class="btn btn-xs btn-danger" id="pm-cancel">Cancel</button></div>
                <div class="small muted" style="margin-bottom:6px;">${esc(j.message)}</div>
-               <div class="progress-rail"><div class="progress-bar" style="width:${Math.round(j.progress || 0)}%"></div></div>
-               <div class="meta-kv" style="margin-top:6px;"><span>Progress</span><strong>${Math.round(j.progress || 0)}% ${j.speed ? `· ${esc(j.speed)}` : ""}</strong></div>
+               <div class="progress-rail"><div class="progress-bar" style="width:${Math.min(99, Math.round(j.progress || 0))}%"></div></div>
+               <div class="meta-kv" style="margin-top:6px;"><span>Real Progress</span><strong>${Math.min(99, Math.round(j.progress || 0))}% ${j.speed ? `· ${esc(j.speed)}` : ""}</strong></div>
              </div>`
-          : `<div class="studio-card"><div class="small muted">No active job running. Queue idle.</div></div>`
+          : `<div class="studio-card" style="padding:10px 12px;"><div class="small muted">Queue idle · Ready for processing.</div></div>`
       }
+
+      <div class="studio-card" style="padding:10px 12px;">
+        <div class="section-heading">
+          <span>10-Stage AI Pipeline</span>
+          ${p ? `<button class="btn btn-xs btn-primary" id="pm-sync-repair" title="Verify all segments & auto-repair missing/clipped/overflowing audio">🩺 Verify &amp; Repair Sync</button>` : ""}
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;">
+          ${stages.map(([k, lbl]) => {
+            const st = stageState(k);
+            const cls = st === "completed" ? "tag-ok" : st === "running" ? "tag-accent" : st === "failed" ? "tag-err" : "";
+            const ic = st === "completed" ? "✓" : st === "running" ? "⏳" : st === "failed" ? "✕" : "○";
+            return `<div class="small" style="display:flex;justify-content:space-between;align-items:center;padding:3px 0;border-bottom:1px solid var(--border);"><span>${esc(lbl)}</span><span class="tag ${cls}" style="font-size:10px;padding:1px 6px;">${ic}</span></div>`;
+          }).join("")}
+        </div>
+      </div>
+
+      ${
+        p
+          ? `<div class="studio-card" style="padding:10px 12px;">
+               <div class="section-heading"><span>Cache &amp; Reprocess Controls</span></div>
+               <div class="toolbar-group" style="gap:5px;flex-wrap:wrap;">
+                 <button class="btn btn-xs" data-pm-cache="transcription">🗑 Clear ASR Cache</button>
+                 <button class="btn btn-xs" data-pm-cache="translation">🗑 Clear Trans Cache</button>
+                 <button class="btn btn-xs" data-pm-cache="tts">🗑 Clear TTS Cache</button>
+                 <button class="btn btn-xs btn-warn" data-pm-cache="all">🧹 Clear All Cache</button>
+                 <button class="btn btn-xs" id="pm-reproc-seg" ${state.selectedSegmentId ? "" : "disabled"}>♻ Reprocess Seg #${state.selectedSegmentId || "—"}</button>
+                 <button class="btn btn-xs btn-danger" id="pm-reproc-all">🔄 Reprocess Project</button>
+               </div>
+             </div>`
+          : ""
+      }
+
+      ${
+        (j?.logs || []).length
+          ? `<div class="studio-card" style="padding:8px 10px;">
+               <div class="section-heading"><span>Live Processing Logs</span></div>
+               <pre class="small mono" style="max-height:110px;overflow:auto;margin:0;white-space:pre-wrap;opacity:0.85;">${esc((j.logs || []).slice(-12).join("\n"))}</pre>
+             </div>`
+          : ""
+      }
+
       <div class="section-heading"><span>Recent Jobs (${jobs.length})</span></div>
-      ${jobs.slice(0, 8).map((item) => `
-        <div class="meta-kv" style="padding:6px 0;border-bottom:1px solid var(--border);">
+      ${jobs.slice(0, 6).map((item) => `
+        <div class="meta-kv" style="padding:5px 0;border-bottom:1px solid var(--border);">
           <span>${esc(item.task_type)}</span>
           <span class="tag ${item.status === "completed" ? "tag-ok" : item.status === "failed" ? "tag-err" : "tag-accent"}">${esc(item.status)}</span>
         </div>`).join("") || `<div class="small muted">No completed jobs yet.</div>`}
     `;
+
     document.getElementById("pm-cancel")?.addEventListener("click", () => A().api(`/api/jobs/${j.job_id}/cancel`, { method: "POST" }));
+    el.querySelectorAll("[data-pm-cache]").forEach((btn) => {
+      btn.onclick = async () => {
+        const st = btn.dataset.pmCache;
+        if (!confirm(`Clear '${st}' cache for this project? Original video & Voice Library will NOT be deleted.`)) return;
+        try {
+          const res = await A().api(`/api/projects/${p.id}/cache/clear-stage`, { method: "POST", body: { stage: st } });
+          A().state.project = res.project;
+          A().toast(`Cleared ${st} cache (${res.removed_files} files, ${res.freed_human}).`, "ok");
+          W().refreshVisiblePanels(["translation", "transcription", "speaker_manager", "audio_editor", "processing_monitor"]);
+        } catch (err) { A().toast(err.message, "err"); }
+      };
+    });
+    document.getElementById("pm-reproc-seg")?.addEventListener("click", async () => {
+      const sid = state.selectedSegmentId;
+      if (!sid) return;
+      try {
+        const res = await A().api(`/api/projects/${p.id}/segments/${sid}/reprocess`, { method: "POST", body: { re_translate: true, re_voice: true } });
+        A().state.project = res.project;
+        A().toast(`Reprocessed segment #${sid} cleanly!`, "ok");
+        W().refreshVisiblePanels(["translation", "transcription", "audio_editor"]);
+      } catch (err) { A().toast(err.message, "err"); }
+    });
+    document.getElementById("pm-reproc-all")?.addEventListener("click", async () => {
+      if (!confirm("Clear stale project data & reprocess this entire project from scratch? Your original video is safe.")) return;
+      try {
+        const job = await A().api(`/api/projects/${p.id}/reprocess`, { method: "POST" });
+        A().trackJob(job);
+      } catch (err) { A().toast(err.message, "err"); }
+    });
+    document.getElementById("pm-sync-repair")?.addEventListener("click", async (ev) => {
+      ev.target.disabled = true;
+      try {
+        const res = await A().api(`/api/projects/${p.id}/sync-report/repair`, { method: "POST" });
+        A().state.project = res.project;
+        const r = res.report || {};
+        A().toast(`Sync verified: repaired ${r.repaired_missing_ids?.length || 0} missing + ${r.repaired_autofit_ids?.length || 0} overflow/clipped clips.`, "ok");
+        W().refreshVisiblePanels(["translation", "audio_editor", "processing_monitor"]);
+      } catch (err) { A().toast(err.message, "err"); }
+      finally { ev.target.disabled = false; }
+    });
   }
 
   function renderSystemPerformance(el, state) {

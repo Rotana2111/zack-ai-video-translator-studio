@@ -416,6 +416,79 @@ def clear_project_cache(project: Project, clear_stems: bool = False) -> dict[str
     }
 
 
+def clear_project_stage_cache(project: Project, stage: str) -> dict[str, Any]:
+    """
+    Section 6 Granular Cache Management:
+      stage='transcription' -> clears transcription cache & temp files (preserves video & voice library)
+      stage='translation'   -> clears translation cache & temp files
+      stage='tts'           -> clears TTS cache, generated voice WAVs & autofit WAVs, resets voice refs
+      stage='all'           -> clears all project cache, temp files, stems & previews
+    """
+    st = (stage or "all").strip().lower()
+    pdir = Path(project.project_dir)
+    store = ProjectCacheStore(project.project_dir, project.id)
+    removed = 0
+    freed = 0
+    skipped: list[str] = []
+
+    if st == "all":
+        res = clear_project_cache(project, clear_stems=True)
+        res["stage"] = "all"
+        return res
+
+    if st == "transcription":
+        store.clear_namespace("transcription")
+        r = _safe_clean_directory(pdir / "transcription")
+        removed += r["removed_files"]
+        freed += r["freed_bytes"]
+        skipped.extend(r["skipped"])
+        project.transcription_qc = {}
+    elif st == "translation":
+        store.clear_namespace("translation")
+        r = _safe_clean_directory(pdir / "translation")
+        removed += r["removed_files"]
+        freed += r["freed_bytes"]
+        skipped.extend(r["skipped"])
+    elif st == "tts":
+        store.clear_namespace("tts")
+        r1 = _safe_clean_directory(pdir / "voices", ["seg_*.wav", "autofit_seg_*.wav", "*.edge.mp3", "_af_*.mp3", "_af_*.wav"])
+        r2 = _safe_clean_directory(pdir / "preview", ["synced_mix*.wav", "preview_*.wav"])
+        removed += r1["removed_files"] + r2["removed_files"]
+        freed += r1["freed_bytes"] + r2["freed_bytes"]
+        skipped.extend(r1["skipped"] + r2["skipped"])
+        for seg in project.segments or []:
+            seg.voice_audio_path = None
+            seg.voice_duration = None
+            seg.autofit_audio_path = None
+            seg.autofit_adjusted_duration = None
+            seg.autofit_status = ""
+            seg.scheduled_start = None
+            seg.scheduled_end = None
+            if seg.status == "voiced":
+                seg.status = "translated" if seg.translated_text else "transcribed"
+        project.sync_report = {}
+        try:
+            from studio.voice_engine import clear_voxcpm2_prompt_cache
+
+            clear_voxcpm2_prompt_cache()
+        except Exception:
+            pass
+    else:
+        raise ValueError(f"Unknown cache stage '{stage}'. Expected transcription | translation | tts | all.")
+
+    log.info("Cleared '%s' cache for project %s: %d files (%s)", st, project.id, removed, format_bytes_human(freed))
+    return {
+        "scope": "stage",
+        "stage": st,
+        "project_id": project.id,
+        "removed_files": removed,
+        "freed_bytes": freed,
+        "freed_human": format_bytes_human(freed),
+        "skipped_in_use": skipped,
+        "success": True,
+    }
+
+
 def clear_all_app_cache() -> dict[str, Any]:
     """Safely clear all application cache, legacy shared TM file, and per-project cache/temp files."""
     removed = 0
