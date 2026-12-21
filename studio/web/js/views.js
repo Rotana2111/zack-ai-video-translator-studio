@@ -1636,6 +1636,7 @@ window.StudioViews = (function () {
     const spkColors = Object.fromEntries((p.speakers || []).map((s) => [s.speaker_id, s.color || "#6366f1"]));
     const origBulk = p.segments.map((s) => `${s.id}. [${s.start.toFixed(2)}s - ${s.end.toFixed(2)}s] ${s.original_text}`).join("\n");
     const transBulk = p.segments.map((s) => `${s.id}. ${s.translated_text}`).join("\n");
+    const overflowSegIds = p.segments.filter((s) => s.autofit_status === "OVERFLOW").map((s) => s.id);
 
     document.documentElement.style.setProperty("--orig-col-pct", `${state.origColPct || 48}%`);
 
@@ -1646,6 +1647,11 @@ window.StudioViews = (function () {
           <select id="tl-sty" class="compact-select">${styleOptions(p.translation_style)}</select>
           <button class="btn btn-sm btn-primary" id="tl-all">🌐 Translate All</button>
           <button class="btn btn-sm" id="tl-sel" ${state.checkedSegIds.size ? "" : "disabled"}>✨ Selected (${state.checkedSegIds.size})</button>
+          ${
+            overflowSegIds.length > 0
+              ? `<button class="btn btn-sm btn-warn" id="tl-fit-ov" title="Fit all ${overflowSegIds.length} overflowing line(s) to the exact video timeline using Timeline Lock">⚡ Fit Overflow (${overflowSegIds.length})</button>`
+              : ""
+          }
           <button class="btn btn-sm adv-only" id="tl-regen">🔄 Regenerate</button>
         </div>
         <div class="toolbar-group">
@@ -1691,7 +1697,8 @@ window.StudioViews = (function () {
                     <div class="script-row-actions">
                       <button class="btn btn-xs" data-tla="play" data-id="${s.id}">▶ Orig</button>
                       ${s.voice_audio_path || s.autofit_audio_path ? `<button class="btn btn-xs btn-primary" data-tla="afprev" data-id="${s.id}" title="Preview Adjusted Khmer Voice">🔊 Adjusted</button>` : ""}
-                      <button class="btn btn-xs" data-tla="regen" data-id="${s.id}" title="Regenerate voice">🔄 Voice</button>
+                      ${s.autofit_status === "OVERFLOW" ? `<button class="btn btn-xs btn-warn" data-tla="shorten" data-id="${s.id}" title="Suggest shorter spoken wording (requires your approval)">✨ Shorten</button><button class="btn btn-xs" data-tla="fitone" data-id="${s.id}" title="Fit this line to its timeline window using Timeline Lock">🎯 Fit</button>` : ""}
+                      <button class="btn btn-xs" data-tla="regen" data-id="${s.id}" title="Regenerate & auto-fit voice for this line">🔄 Voice</button>
                     </div>
                   </div>
                   <div class="script-cols-wrap">
@@ -1719,6 +1726,15 @@ window.StudioViews = (function () {
     };
     document.getElementById("tl-all").onclick = () => runTr(false, false);
     document.getElementById("tl-sel").onclick = () => runTr(true, true);
+    document.getElementById("tl-fit-ov")?.addEventListener("click", async () => {
+      try {
+        const job = await A().api(`/api/projects/${p.id}/autofit/run`, {
+          method: "POST",
+          body: { preset: "timeline_lock", segment_ids: overflowSegIds, allow_gap_extension: true, allow_tts_regen: true },
+        });
+        A().trackJob(job);
+      } catch (err) { A().toast(err.message, "err"); }
+    });
     document.getElementById("tl-regen")?.addEventListener("click", () => { if (confirm("Overwrite all translations?")) runTr(true, false); });
     document.getElementById("tl-m-side").onclick = () => { state.translationMode = "side"; renderTranslation(el, state); };
     document.getElementById("tl-m-bulk").onclick = () => { state.translationMode = "bulk"; renderTranslation(el, state); };
@@ -1772,6 +1788,61 @@ window.StudioViews = (function () {
         b.onclick = () => {
           const id = parseInt(b.dataset.id, 10);
           A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/autofit-audio`, `Adjusted Voice #${id}`);
+        };
+      });
+      el.querySelectorAll("[data-tla='fitone']").forEach((b) => {
+        b.onclick = async () => {
+          const id = parseInt(b.dataset.id, 10);
+          b.disabled = true;
+          try {
+            const job = await A().api(`/api/projects/${p.id}/autofit/run`, {
+              method: "POST",
+              body: { preset: "timeline_lock", segment_ids: [id], allow_gap_extension: true, allow_tts_regen: true },
+            });
+            A().trackJob(job);
+          } catch (err) { A().toast(err.message, "err"); }
+          finally { b.disabled = false; }
+        };
+      });
+      el.querySelectorAll("[data-tla='shorten']").forEach((b) => {
+        b.onclick = async () => {
+          const id = parseInt(b.dataset.id, 10);
+          b.disabled = true;
+          try {
+            const res = await A().api(`/api/projects/${p.id}/segments/${id}/suggest-rewrite`, { method: "POST" });
+            const modal = document.createElement("div");
+            modal.className = "modal-backdrop";
+            modal.innerHTML = `
+              <div class="modal-card" style="max-width:600px;">
+                <div class="section-heading"><span>✨ Shorten Overflow Line #${id} (Approval Required)</span><button class="btn btn-xs btn-ghost" id="tlrw-x">✕</button></div>
+                <div class="small muted" style="margin-bottom:8px;">
+                  Available: <strong>${(res.available_sec || 0).toFixed(2)}s</strong> · Current audio: <strong style="color:var(--err);">${(res.actual_dur_sec || 0).toFixed(2)}s</strong> · Method: ${esc(res.method || "")}
+                </div>
+                <div class="field"><label>Current Translation</label><textarea rows="2" readonly style="opacity:0.75;">${esc(res.current_text || "")}</textarea></div>
+                <div class="field"><label>Proposed Shorter Translation (Editable)</label><textarea id="tlrw-new" rows="3">${esc(res.suggestion || res.current_text || "")}</textarea></div>
+                <div class="toolbar" style="margin-top:10px;">
+                  <button class="btn btn-sm" id="tlrw-cancel">Cancel</button>
+                  <button class="btn btn-sm btn-primary" id="tlrw-ok">✓ Approve, Re-Voice &amp; Fit</button>
+                </div>
+              </div>`;
+            document.body.appendChild(modal);
+            const close = () => modal.remove();
+            modal.querySelector("#tlrw-x").onclick = close;
+            modal.querySelector("#tlrw-cancel").onclick = close;
+            modal.querySelector("#tlrw-ok").onclick = async (ev) => {
+              const txt = modal.querySelector("#tlrw-new").value.trim();
+              if (!txt) return;
+              ev.target.disabled = true;
+              try {
+                const up = await A().api(`/api/projects/${p.id}/segments/${id}/approve-rewrite`, { method: "POST", body: { rewritten_text: txt } });
+                A().state.project = up.project;
+                close();
+                await regenerateSingleSegment(id);
+                renderTranslation(el, A().state);
+              } catch (e2) { A().toast(e2.message, "err"); ev.target.disabled = false; }
+            };
+          } catch (err) { A().toast(err.message, "err"); }
+          finally { b.disabled = false; }
         };
       });
       el.querySelectorAll("[data-tla='regen']").forEach((b) => { b.onclick = () => regenerateSingleSegment(parseInt(b.dataset.id, 10)); });

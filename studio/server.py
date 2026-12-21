@@ -955,6 +955,9 @@ def api_regenerate_segment_voice(project_id: str, seg_id: int):
         wav_path, dur, engine_used = synthesize_segment_voice(
             seg, spk, proj.target_language, folders["voices"], settings, tpl, project=proj, resolution=res
         )
+        # Immediately run measured Auto-Fit on this segment when auto sync is enabled so badge & Adjusted audio stay fresh!
+        if proj.audio_mix.sync_mode == "auto":
+            autofit_project_segments(proj, settings=settings, templates_map=tpl_map, segment_ids=[seg_id])
     except Exception as exc:
         save_project(proj)
         raise HTTPException(status_code=500, detail=str(exc))

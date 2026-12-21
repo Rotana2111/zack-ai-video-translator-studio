@@ -270,18 +270,17 @@ _ZH_IDIOM_SUBS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"出局"), "输了"),
     (re.compile(r"早安"), "早上好"),
     (re.compile(r"幸运快乐"), "新年快乐"),
-    # Documentary / story narration idioms & Whisper Chinese ASR homophones
-    (re.compile(r"临门变了脸|临门变脸"), "突然变卦反悔了"),
-    (re.compile(r"风吹日晒"), "日晒雨淋辛苦劳作"),
-    (re.compile(r"核荡|荷荡"), "荷塘"),
-    (re.compile(r"贴进去"), "亏本赔进去"),
-    (re.compile(r"翻了船"), "出了大岔子"),
-    (re.compile(r"卡咱们脖子|卡我们脖子|卡脖子"), "故意刁难不让我们出货"),
-    (re.compile(r"捏着我们"), "控制着我们"),
-    (re.compile(r"放话"), "放出狠话说"),
-    (re.compile(r"块把钱"), "一两块钱"),
-    (re.compile(r"纹丝不动"), "一点都没动过"),
-    (re.compile(r"压价"), "故意压低价格"),
+    # Documentary / story narration idioms & Whisper Chinese ASR homophones (kept concise for dubbing!)
+    (re.compile(r"临门变了脸|临门变脸"), "突然反悔"),
+    (re.compile(r"核荡|荷荡|核档|河荡"), "河塘"),
+    (re.compile(r"贴进去|贴心去"), "投进"),
+    (re.compile(r"翻了船"), "出了岔子"),
+    (re.compile(r"卡咱们脖子|卡我们脖子|卡脖子"), "故意卡我们"),
+    (re.compile(r"捏着我们"), "拿捏我们"),
+    (re.compile(r"放话"), "放话说"),
+    (re.compile(r"块把钱"), "一两块"),
+    (re.compile(r"纹丝不动"), "一动不动"),
+    (re.compile(r"压价"), "压低价格"),
     # Common Chinese story ASR homophone repairs (prevents absurd literal MT like "perfume" / "fuel tank"!)
     (re.compile(r"网香水"), "网箱水"),
     (re.compile(r"石口网箱"), "十口网箱"),
@@ -368,6 +367,22 @@ def _naturalize_khmer_dialogue(
     if not t:
         return t
 
+    # 1B. Fix broken mixed Khmer/Arabic numbers & spaced commas (e.g. "200, 000" -> "200000", "២៥, 000កន្លះគីឡូ" -> "25000 ជីន")
+    _kh_digit_map = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
+    t = re.sub(
+        r"([០-៩0-9]+)\s*,\s*([០-៩0-9]{3})",
+        lambda m: (m.group(1) + m.group(2)).translate(_kh_digit_map),
+        t,
+    )
+    # Catch 2nd comma group for millions (e.g. 1,000,000)
+    t = re.sub(
+        r"([0-9]+)\s*,\s*([0-9]{3})",
+        lambda m: m.group(1) + m.group(2),
+        t,
+    )
+    t = re.sub(r"([0-9])(?=[\u1780-\u17FF])", r"\1 ", t)
+    t = t.replace("កន្លះគីឡូ", "ជីន")
+
     # 2. Fix leaked English titles/names inside Khmer (e.g. "Boss Li", "Boss Liu", "Brother Qiang", "Mama")
     def _kh_boss(m: re.Match[str]) -> str:
         raw_name = m.group(1).strip()
@@ -448,10 +463,40 @@ def _naturalize_khmer_dialogue(
         ("ខ្ញុំពិតជារំភើបណាស់", "ខ្ញុំរំភើបណាស់"),
         ("ខ្ញុំចង់ឱ្យអ្នកណាគេ", "ខ្ញុំចង់ឱ្យគេ"),
         ("តោះត្រឡប់ទៅវិញ", "តោះ! ទៅវិញ"),
+        # Concise natural Movie-Dubbing Khmer tightening (reduces bloated Google-Translate syllables by 25-40%!)
+        ("ខ្ញុំបានធ្វើការយ៉ាងលំបាក", "ខំធ្វើការ"),
+        ("បានធ្វើការយ៉ាងលំបាក", "ខំធ្វើការ"),
+        ("វាត្រូវចំណាយពេល", "ចំណាយពេល"),
+        ("អស់រយៈពេល", "អស់"),
+        ("ដោយមិនខ្ជះខ្ជាយពេលណាមួយឡើយ", "មិនបង្អង់ឡើយ"),
+        ("រហូតដល់វាធាត់ពេញខ្លួន", "ដល់ធាត់ល្អ"),
+        ("ដល់កម្រិតកំពូលនៃខ្លាញ់", "ដល់ធាត់ល្អ"),
+        ("រហូតដល់វា", "ដល់"),
+        ("ទ្រព្យសម្បត្តិចំនួន", "ទ្រព្យ"),
+        ("ភ្លាមៗនោះបានផ្លាស់ប្តូរចិត្ត", "ស្រាប់តែដូរចិត្ត"),
+        ("ក្នុងរយៈពេលត្រឹមតែ", "ត្រឹមតែ"),
+        ("ប៉ុណ្ណោះក្នុងចំណោម", "ពី"),
+        ("ប្រញាប់ប្រញាល់ដឹកជញ្ជូន", "ប្រញាប់ដឹក"),
     ]
     for old, new in spoken_replacements:
         if old in t:
             t = t.replace(old, new)
+
+    # Duration-aware extra condensation when Movie Dubbing line is still significantly longer than its slot
+    if duration_sec > 0.4 and len(t) > max(48, int(duration_sec * 16.5)):
+        for old, new in (
+            ("នៅក្នុង", "ក្នុង"),
+            ("ដើម្បីចិញ្ចឹម", "ចិញ្ចឹម"),
+            ("ដែលមាន", "មាន"),
+            ("បានផ្លាស់ប្តូរ", "ដូរ"),
+            ("បានធ្វើការ", "ធ្វើការ"),
+            ("ហើយសោកស្ដាយចំពោះ", "សោកស្ដាយ"),
+            ("ទាំងអស់គ្នា", "ទាំងអស់"),
+            ("ពួកយើង", "យើង"),
+            ("ពួកគេ", "គេ"),
+        ):
+            if old in t:
+                t = t.replace(old, new)
 
     # 4. Family pronoun naturalization: never call Mom/Dad formal "អ្នក" ("you") in Khmer!
     if "ម៉ាក់" in t and "អ្នក" in t:
@@ -1249,7 +1294,21 @@ def suggest_concise_rewrite(
     # 2. Spoken filler condensation (preserves all core meaning & names, tightens verbose phrases)
     cand = current
     if tgt_code == "km":
+        _kh_d = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
+        cand = re.sub(r"([០-៩0-9]+)\s*,\s*([០-៩0-9]{3})", lambda m: (m.group(1) + m.group(2)).translate(_kh_d), cand)
+        cand = re.sub(r"([0-9])(?=[\u1780-\u17FF])", r"\1 ", cand)
         condense_pairs = [
+            ("កន្លះគីឡូ", "ជីន"),
+            ("ខ្ញុំបានធ្វើការយ៉ាងលំបាក", "ខំធ្វើការ"),
+            ("បានធ្វើការយ៉ាងលំបាក", "ខំធ្វើការ"),
+            ("វាត្រូវចំណាយពេល", "ចំណាយពេល"),
+            ("អស់រយៈពេល", "អស់"),
+            ("រហូតដល់វាធាត់ពេញខ្លួន", "ដល់ធាត់ល្អ"),
+            ("ដល់កម្រិតកំពូលនៃខ្លាញ់", "ដល់ធាត់ល្អ"),
+            ("រហូតដល់វា", "ដល់"),
+            ("ទ្រព្យសម្បត្តិចំនួន", "ទ្រព្យ"),
+            ("ដោយមើលថែគ្រួសារមួយដែលមាន", "ដាក់"),
+            ("ដោយមិនខ្ជះខ្ជាយពេលណាមួយឡើយ", "មិនបង្អង់ឡើយ"),
             ("កាលពីយប់មិញ", "យប់មិញ"),
             ("នៅក្នុងពេលដែល", "ពេល"),
             ("នៅក្នុងស្រុក", "ក្នុងស្រុក"),
