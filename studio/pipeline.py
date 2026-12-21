@@ -50,7 +50,7 @@ from studio.speaker_engine import (
 )
 from studio.subtitle_engine import write_project_subtitles
 from studio.sync_engine import build_synchronized_mix
-from studio.transcription_engine import recheck_unclear_segments, transcribe_audio
+from studio.transcription_engine import build_audio_validation_report, recheck_unclear_segments, transcribe_audio
 from studio.translation_engine import translate_segments
 from studio.voice_engine import build_speaker_from_character, synthesize_all_segments
 
@@ -381,6 +381,8 @@ class PipelineManager:
 
             project.segments = segments
             recompute_speaker_stats(project)
+            self._update_job(job_id, stage="transcription_verification", progress=82.0, message="Running Pre-Translation Verification & Real Audio Validation...")
+            validation_report = build_audio_validation_report(project, str(wav_16k))
             self._update_job(job_id, stage="scenes", progress=85.0, message="Mapping visual scenes to speaking characters...")
             build_scenes_and_characters(project, analyze_visuals=True)
             project.status = "transcribed"
@@ -427,6 +429,7 @@ class PipelineManager:
                 "device": device_used,
                 "elapsed_sec": elapsed,
                 "translation": trans_summary,
+                "audio_validation": project.transcription_qc,
             }
 
         return self.submit_job(project_id, "transcribe", _task)
@@ -905,6 +908,9 @@ class PipelineManager:
                     progress_cb=lambda p, m: self._update_job(job_id, stage="diarizing", progress=round(44.0 + p * 0.14, 1), message=m),
                 )
                 project.diarization_done = True
+                recompute_speaker_stats(project)
+                self._update_job(job_id, stage="transcription_verification", progress=56.0, message="Running Pre-Translation Verification & Real Audio Validation...")
+                build_audio_validation_report(project, str(wav_16k))
                 build_scenes_and_characters(project, analyze_visuals=True)
                 project.status = "transcribed"
                 project.last_completed_stage = "transcribed"

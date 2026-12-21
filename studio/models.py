@@ -129,6 +129,9 @@ class Segment(BaseModel):
     language_warning: str = ""
     duplicate_transcript_warning: bool = False
     unclear_flag: bool = False
+    voice_classification: str = ""  # female | male | neutral | uncertain
+    classification_confidence: float = 0.0
+    verification_status: str = ""  # verified | needs_review | low_confidence | uncertain_speaker
     error_message: Optional[str] = None
 
 
@@ -136,7 +139,7 @@ class SpeakerProfile(BaseModel):
     speaker_id: str
     display_name: str
     detected_gender: str = "uncertain"  # female | male | uncertain
-    gender: str = "uncertain"  # effective gender: female | male | uncertain
+    gender: str = "uncertain"  # effective gender: female | male | neutral | uncertain
     gender_confidence: float = 0.5
     confidence_level: str = "medium"  # high | medium | low
     avg_pitch_hz: float = 0.0

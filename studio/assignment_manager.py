@@ -311,12 +311,14 @@ def resolve_and_validate_segment(
         )
 
     # 3. Validate Speaker Gender Presentation is confirmed (unless VoxCPM2 direct original voice clone!)
+    # Note: "neutral" is a valid manual override; "uncertain" / "unknown" require user confirmation.
     has_valid_ref = bool(ref_wav and os.path.exists(ref_wav))
-    if spk.gender == "uncertain" and not (selected_engine == "voxcpm2" and has_valid_ref):
+    eff_gender = (spk.gender or "uncertain").lower()
+    if eff_gender in ("uncertain", "unknown") and not (selected_engine == "voxcpm2" and has_valid_ref):
         return _fail(
             "unassigned",
-            f"Speaker '{spk.display_name}' ({spk.speaker_id}) has UNCERTAIN gender presentation. "
-            "Confirm Male or Female and select a voice character before generating.",
+            f"Speaker '{spk.display_name}' ({spk.speaker_id}) has UNCERTAIN/UNKNOWN gender presentation. "
+            "Confirm Male, Female, or Neutral voice and select a voice character before generating.",
         )
 
     # 4. Validate Character Assignment exists

@@ -48,8 +48,16 @@ window.StudioViews = (function () {
 
   function pickCompatibleCharacter(gender, targetLang, excludeIds = new Set()) {
     const chars = allLibraryCharacters();
-    const g = (gender || "female").toLowerCase();
+    const g = (gender || "").toLowerCase();
+    if (g === "uncertain" || g === "unknown") return null;
     const lang = (targetLang || "km").toLowerCase();
+    if (g === "neutral") {
+      return (
+        chars.find((c) => c.language === lang && !excludeIds.has(c.id)) ||
+        chars.find((c) => !excludeIds.has(c.id)) ||
+        chars[0]
+      );
+    }
     return (
       chars.find((c) => c.gender === g && c.language === lang && !excludeIds.has(c.id)) ||
       chars.find((c) => c.gender === g && !excludeIds.has(c.id)) ||
@@ -516,7 +524,7 @@ window.StudioViews = (function () {
           <div class="studio-card">
             <div class="section-heading">
               <span>${esc(spk.display_name)}</span>
-              <span class="tag tag-${spk.gender}">${spk.gender === "female" ? "♀ Female" : "♂ Male"} · ${spk.avg_pitch_hz}Hz</span>
+              <span class="tag ${spk.gender === "female" ? "tag-female" : spk.gender === "male" ? "tag-male" : spk.gender === "neutral" ? "tag-accent" : "tag-warn"}">${spk.gender === "female" ? "♀ Female" : spk.gender === "male" ? "♂ Male" : spk.gender === "neutral" ? "⚪ Neutral" : "❓ Unknown"} · ${spk.avg_pitch_hz}Hz</span>
             </div>
             ${
               !compat.ok
@@ -532,8 +540,13 @@ window.StudioViews = (function () {
               </select>
             </div>
             <div class="grid-2" style="gap:8px;">
-              <div class="field"><label>AI Engine</label><select id="ins-spk-eng"><option value="voxcpm2" ${spk.voice_engine === "voxcpm2" ? "selected" : ""}>VoxCPM2 Clone</option><option value="edge_tts" ${spk.voice_engine === "edge_tts" ? "selected" : ""}>Fast Neural</option></select></div>
-              <div class="field"><label>Presentation</label><select id="ins-spk-gen"><option value="female" ${spk.gender === "female" ? "selected" : ""}>♀ Female</option><option value="male" ${spk.gender === "male" ? "selected" : ""}>♂ Male</option></select></div>
+              <div class="field"><label>AI Engine</label><select id="ins-spk-eng"><option value="edge_tts" ${(spk.voice_engine || "edge_tts") === "edge_tts" ? "selected" : ""}>⚡ Standard TTS</option><option value="voxcpm2" ${spk.voice_engine === "voxcpm2" ? "selected" : ""}>🧬 VoxCPM2 Clone</option></select></div>
+              <div class="field"><label>Presentation</label><select id="ins-spk-gen">
+                <option value="male" ${spk.gender === "male" ? "selected" : ""}>♂ Male Voice</option>
+                <option value="female" ${spk.gender === "female" ? "selected" : ""}>♀ Female Voice</option>
+                <option value="neutral" ${spk.gender === "neutral" ? "selected" : ""}>⚪ Neutral Voice</option>
+                <option value="uncertain" ${spk.gender === "uncertain" || spk.gender === "unknown" ? "selected" : ""}>❓ Unknown / Auto</option>
+              </select></div>
             </div>
             <div class="field adv-only"><label>VoxCPM2 Style / Emotion Prompt</label><input type="text" id="ins-spk-prompt" value="${esc(spk.voxcpm_style_prompt || "")}" placeholder="e.g., warm expressive storyteller" /></div>
             <div class="toolbar-group" style="margin-top:8px;">
@@ -811,6 +824,7 @@ window.StudioViews = (function () {
                 <button class="btn btn-xs" id="sm-review-btn" title="Open full Review Summary">📋 Review</button>
                 <button class="btn btn-xs" id="sm-validate-btn" title="Validate all speaker & voice assignments">✓ Validate</button>
                 <button class="btn btn-xs" id="sm-debug-btn" title="Inspect per-segment TTS selection & debug log">🔍 Debug Log</button>
+                <button class="btn btn-xs" id="sm-asr-report-btn" title="Real Audio Validation & 10-Metric ASR/Speaker Report">🔬 ASR Report</button>
               </div>
             </div>
 
@@ -844,8 +858,8 @@ window.StudioViews = (function () {
                         : `<span class="tag">Pending</span>`;
                       const confLvl = s.confidence_level || (s.gender_confidence >= 0.78 ? "high" : s.gender_confidence >= 0.58 ? "medium" : "low");
                       const confTag = confLvl === "high" ? "tag-ok" : confLvl === "medium" ? "tag-accent" : "tag-warn";
-                      const gTag = s.gender === "female" ? "tag-female" : s.gender === "male" ? "tag-male" : "tag-warn";
-                      const gTxt = s.gender === "female" ? "♀ Female" : s.gender === "male" ? "♂ Male" : "❓ Uncertain";
+                      const gTag = s.gender === "female" ? "tag-female" : s.gender === "male" ? "tag-male" : s.gender === "neutral" ? "tag-accent" : "tag-warn";
+                      const gTxt = s.gender === "female" ? "♀ Female" : s.gender === "male" ? "♂ Male" : s.gender === "neutral" ? "⚪ Neutral" : "❓ Unknown";
                       const tone = s.voice_characteristics?.tone_summary ? ` · ${s.voice_characteristics.tone_summary}` : "";
                       const isMoreOpen = state.expandedSpeakerIds.has(s.speaker_id);
                       const isSel = state.selectedSpeakerId === s.speaker_id;
@@ -870,13 +884,14 @@ window.StudioViews = (function () {
                         </div>
 
                         ${
-                          s.gender === "uncertain"
+                          s.gender === "uncertain" || s.gender === "unknown"
                             ? `<div class="compat-warning">
-                                 <strong>❓ Uncertain Voice Presentation</strong><br/>
-                                 ${esc(s.recommendation || "Confirm Female or Male presentation below, or switch TTS Engine to VoxCPM2 to clone original audio.")}
-                                 <div class="toolbar-group" style="margin-top:8px;gap:6px;">
+                                 <strong>❓ Unknown / Uncertain Voice Presentation</strong><br/>
+                                 ${esc(s.recommendation || "Confirm Male, Female, or Neutral presentation below, or switch TTS Engine to VoxCPM2 to clone original audio.")}
+                                 <div class="toolbar-group" style="margin-top:8px;gap:6px;flex-wrap:wrap;">
                                    <button class="btn btn-xs btn-primary" data-sma="confirm-male">♂ Confirm Male</button>
                                    <button class="btn btn-xs btn-primary" data-sma="confirm-female">♀ Confirm Female</button>
+                                   <button class="btn btn-xs" data-sma="confirm-neutral">⚪ Neutral</button>
                                    <button class="btn btn-xs" data-sma="use-vox-clone" title="Clone original voice directly using VoxCPM2">🧬 Clone Audio</button>
                                  </div>
                                </div>`
@@ -916,9 +931,10 @@ window.StudioViews = (function () {
                           <div class="field" style="margin-bottom:0;">
                             <label>Gender Presentation</label>
                             <select class="sm-g">
-                              <option value="female" ${s.gender === "female" ? "selected" : ""}>♀ Female</option>
-                              <option value="male" ${s.gender === "male" ? "selected" : ""}>♂ Male</option>
-                              <option value="uncertain" ${s.gender === "uncertain" ? "selected" : ""}>❓ Uncertain</option>
+                              <option value="male" ${s.gender === "male" ? "selected" : ""}>♂ Male Voice</option>
+                              <option value="female" ${s.gender === "female" ? "selected" : ""}>♀ Female Voice</option>
+                              <option value="neutral" ${s.gender === "neutral" ? "selected" : ""}>⚪ Neutral Voice</option>
+                              <option value="uncertain" ${s.gender === "uncertain" || s.gender === "unknown" ? "selected" : ""}>❓ Unknown / Auto</option>
                             </select>
                           </div>
                         </div>
@@ -1127,6 +1143,7 @@ window.StudioViews = (function () {
       else A().toast(`Validation found ${rep.invalid_segments} issue(s): ${rep.issues[0]?.error || "Check Speaker Manager"}`, "warn");
     });
     document.getElementById("sm-debug-btn")?.addEventListener("click", () => openTtsDebugLogModal());
+    document.getElementById("sm-asr-report-btn")?.addEventListener("click", () => openAudioValidationReportModal());
 
     // Fetch live Multi-Engine status badges asynchronously (non-blocking)
     A().api("/api/tts/engines").then((res) => {
@@ -1247,9 +1264,11 @@ window.StudioViews = (function () {
       };
       card.querySelector(".sm-g").onchange = async (e) => {
         spk.gender = e.target.value;
-        // Auto-match compatible character on gender presentation change!
+        // Never silently force-assign a gender-specific character when set to Unknown/Uncertain!
         const usedIds = new Set(spks.filter((x) => x.speaker_id !== spkId).map((x) => x.voice_character_id));
-        const match = pickCompatibleCharacter(spk.gender, p.target_language, usedIds);
+        const match = (spk.gender === "uncertain" || spk.gender === "unknown")
+          ? null
+          : pickCompatibleCharacter(spk.gender, p.target_language, usedIds);
         A().state.project = await A().api(`/api/projects/${p.id}/speakers`, { method: "PUT", body: { speakers: spks } });
         if (match) {
           A().state.project = await A().api(`/api/projects/${p.id}/speakers/${spkId}/apply-character`, { method: "POST", body: { character_id: match.id } });
@@ -1265,7 +1284,8 @@ window.StudioViews = (function () {
       const confirmGender = async (g) => {
         spk.gender = g;
         if ((spk.display_name || "").includes("(Uncertain)")) {
-          spk.display_name = spk.display_name.replace("(Uncertain)", g === "female" ? "(Female)" : "(Male)");
+          const lbl = g === "female" ? "(Female)" : g === "male" ? "(Male)" : "(Neutral)";
+          spk.display_name = spk.display_name.replace("(Uncertain)", lbl);
         }
         const usedIds = new Set(spks.filter((x) => x.speaker_id !== spkId).map((x) => x.voice_character_id));
         const match = pickCompatibleCharacter(g, p.target_language, usedIds);
@@ -1281,6 +1301,7 @@ window.StudioViews = (function () {
       };
       card.querySelector("[data-sma='confirm-male']")?.addEventListener("click", () => confirmGender("male"));
       card.querySelector("[data-sma='confirm-female']")?.addEventListener("click", () => confirmGender("female"));
+      card.querySelector("[data-sma='confirm-neutral']")?.addEventListener("click", () => confirmGender("neutral"));
       card.querySelector("[data-sma='use-vox-clone']")?.addEventListener("click", async () => {
         spk.voice_engine = "voxcpm2";
         spk.voxcpm_mode = "clone";
@@ -3347,6 +3368,127 @@ window.StudioViews = (function () {
     });
   }
 
+  async function openAudioValidationReportModal() {
+    const p = A().state.project;
+    if (!p) { A().toast("Open a project first.", "warn"); return; }
+    A().openModal("🔬 Real Audio Validation & Pre-Translation Verification Report", async (body) => {
+      body.innerHTML = `<div class="muted" style="padding:16px;">Analyzing real audio duration, VAD speech regions, suspicious gaps, and speaker acoustic features...</div>`;
+      try {
+        const rep = await A().api(`/api/projects/${p.id}/audio-validation-report?recompute=true`);
+        const gaps = rep.suspicious_speech_gaps || [];
+        const spks = rep.speaker_classification_results || [];
+        const errs = rep.processing_errors || [];
+        const segs = rep.segment_verifications || [];
+
+        body.innerHTML = `
+          ${rep.audio_quality_warning ? `<div class="compat-warning" style="margin-bottom:10px;"><strong>⚠ Audio / Coverage Notice:</strong> ${esc(rep.audio_quality_warning)}</div>` : ""}
+
+          <div class="grid-4" style="gap:8px;margin-bottom:10px;">
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">1. Audio Duration</div><strong>${A().formatDuration(rep.original_audio_duration_sec || 0, true)}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">2. Sample Rate</div><strong>${rep.audio_sample_rate_hz || 0} Hz</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">3. VAD Speech</div><strong>${rep.vad_speech_duration_sec || 0}s (${rep.speech_coverage_pct || 0}% cov)</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">4. VAD Regions</div><strong>${rep.total_detected_speech_segments || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">5. ASR Segments</div><strong>${rep.total_asr_segments || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">6. Suspicious Gaps</div><strong style="color:${gaps.length > 0 ? "var(--warn)" : "var(--ok)"}">${rep.suspicious_speech_gaps_count || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">7. Low-Conf Segs</div><strong style="color:${(rep.low_confidence_segments_count || 0) > 0 ? "var(--warn)" : "var(--ok)"}">${rep.low_confidence_segments_count || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">9. Unknown Speakers</div><strong style="color:${(rep.unknown_speakers_count || 0) > 0 ? "var(--warn)" : "var(--ok)"}">${rep.unknown_speakers_count || 0}</strong></div>
+          </div>
+
+          <div class="section-heading"><span>8. Speaker Acoustic Classification Results (${spks.length})</span><button class="btn btn-xs" id="avr-refresh">🔄 Re-Run</button></div>
+          <div style="overflow:auto;margin-bottom:10px;">
+            <table class="seg-table">
+              <thead><tr><th>Speaker</th><th>Detected → Effective</th><th>Conf</th><th>F0 p50 / p25</th><th>LPC F3</th><th>Low/Hi F0</th><th>Lines</th><th>Assigned</th></tr></thead>
+              <tbody>
+                ${spks.map((s) => `
+                  <tr>
+                    <td><strong>${esc(s.display_name)}</strong> <span class="mono small muted">${esc(s.speaker_id)}</span></td>
+                    <td><span class="tag">${esc(s.detected_gender)}</span> → <span class="tag ${s.effective_gender === "male" ? "tag-male" : s.effective_gender === "female" ? "tag-female" : "tag-warn"}">${esc(s.effective_gender)}</span>${s.manual_override ? ` <span class="tag tag-accent">Manual</span>` : ""}</td>
+                    <td>${Math.round((s.confidence || 0) * 100)}% (${esc(s.confidence_level || "")})</td>
+                    <td class="mono small">${s.avg_pitch_hz || 0}Hz / ${s.f0_p25_hz || 0}Hz</td>
+                    <td class="mono small">${s.lpc_f3_hz || 0}Hz</td>
+                    <td class="mono small">${s.low_hi_f0_ratio ?? 0}</td>
+                    <td>${s.segment_count} (${s.total_duration_sec}s)</td>
+                    <td class="small">${esc(s.assigned_character || s.assignment_status)}</td>
+                  </tr>`).join("") || `<tr><td colspan="8" class="muted">No speakers detected.</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+
+          ${
+            gaps.length
+              ? `<div class="section-heading"><span>6. Suspicious Active-Speech Gaps (${gaps.length})</span></div>
+                 <div style="max-height:160px;overflow:auto;margin-bottom:10px;">
+                   <table class="seg-table">
+                     <thead><tr><th>Start</th><th>End</th><th>Duration</th><th>SNR</th><th>Actions</th></tr></thead>
+                     <tbody>
+                       ${gaps.map((g) => `
+                         <tr>
+                           <td class="mono small">${A().formatDuration(g.start, true)}</td>
+                           <td class="mono small">${A().formatDuration(g.end, true)}</td>
+                           <td class="mono small">${round2(g.end - g.start)}s</td>
+                           <td class="mono small">${g.snr_db} dB</td>
+                           <td style="white-space:nowrap;">
+                             <button class="btn btn-xs" data-gap-play="${g.start},${g.end}">▶ Play</button>
+                             <button class="btn btn-xs btn-primary" data-gap-re="${g.start},${g.end}">🎙 Re-Transcribe</button>
+                           </td>
+                         </tr>`).join("")}
+                     </tbody>
+                   </table>
+                 </div>`
+              : ""
+          }
+
+          <div class="section-heading"><span>10. Processing Errors (${errs.length})</span></div>
+          ${errs.length ? `<div class="compat-warning" style="margin-bottom:10px;">${errs.map((e) => `<div>• ${esc(e)}</div>`).join("")}</div>` : `<div class="small muted" style="margin-bottom:10px;">✅ Zero processing errors recorded.</div>`}
+
+          <details>
+            <summary style="cursor:pointer;font-weight:700;font-size:12.5px;">Pre-Translation Segment Verification Table (${rep.verified_segments_count || 0} verified / ${rep.needs_review_segments_count || 0} needs review)</summary>
+            <div style="max-height:220px;overflow:auto;margin-top:8px;">
+              <table class="seg-table">
+                <thead><tr><th>#</th><th>Time</th><th>Speaker</th><th>Class</th><th>ASR Conf</th><th>Status</th><th>Original Transcript</th></tr></thead>
+                <tbody>
+                  ${segs.slice(0, 150).map((r) => `
+                    <tr>
+                      <td>#${r.segment_id}</td>
+                      <td class="mono small">${A().formatDuration(r.start_time, true)}–${A().formatDuration(r.end_time, true)}</td>
+                      <td class="mono small">${esc(r.speaker_id)}</td>
+                      <td class="small">${esc(r.voice_classification)} (${Math.round((r.classification_confidence || 0) * 100)}%)</td>
+                      <td class="mono small">${Math.round((r.asr_confidence || 0) * 100)}%</td>
+                      <td><span class="tag ${r.verification_status === "verified" ? "tag-ok" : "tag-warn"}">${esc(r.verification_status)}</span></td>
+                      <td class="small">${esc((r.original_transcript || "").slice(0, 90))}</td>
+                    </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        `;
+
+        document.getElementById("avr-refresh")?.addEventListener("click", () => openAudioValidationReportModal());
+        body.querySelectorAll("[data-gap-play]").forEach((b) => {
+          b.onclick = () => {
+            const [s, e] = b.dataset.gapPlay.split(",").map(Number);
+            A().playAudioUrl(`/api/projects/${p.id}/audio/range-preview?start_sec=${s}&end_sec=${e}`, `Gap ${s}s–${e}s`);
+          };
+        });
+        body.querySelectorAll("[data-gap-re]").forEach((b) => {
+          b.onclick = async () => {
+            const [s, e] = b.dataset.gapRe.split(",").map(Number);
+            b.disabled = true;
+            try {
+              const res = await A().api(`/api/projects/${p.id}/transcribe-range`, { method: "POST", body: { start_sec: s, end_sec: e } });
+              A().state.project = res.project;
+              A().toast(`Recovered ${res.added} segment(s) in ${s}s–${e}s!`, "ok");
+              W().refreshVisiblePanels(["transcription", "translation", "speaker_manager"]);
+              openAudioValidationReportModal();
+            } catch (err) { A().toast(err.message, "err"); b.disabled = false; }
+          };
+        });
+      } catch (err) {
+        body.innerHTML = `<div class="compat-warning">Failed to load Audio Validation Report: ${esc(err.message)}</div>`;
+      }
+    });
+  }
+
   return {
     registerAllPanels,
     runCurrentStepAction,
@@ -3357,6 +3499,7 @@ window.StudioViews = (function () {
     openClearWorkspaceDialog,
     openAudioQcModal,
     openCacheManagerModal,
+    openAudioValidationReportModal,
     splitSegment,
     mergeSegments,
     addSegmentAfter,

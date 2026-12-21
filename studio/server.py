@@ -108,7 +108,7 @@ from studio.speaker_engine import (
 )
 from studio.subtitle_engine import generate_ass, generate_srt, generate_vtt, write_project_subtitles
 from studio.sync_engine import build_synchronized_mix
-from studio.transcription_engine import transcribe_audio_range
+from studio.transcription_engine import build_audio_validation_report, transcribe_audio_range
 from studio.translation_engine import get_tm_stats, record_user_translation_edit, suggest_concise_rewrite
 from studio.voice_engine import (
     build_speaker_from_character,
@@ -1007,11 +1007,21 @@ def api_update_speakers(project_id: str, req: UpdateSpeakersReq):
 
     for spk in proj.speakers:
         old = old_by_id.get(spk.speaker_id)
-        gender_changed = old is not None and old.gender != spk.gender
+        # Support "auto" (reset to detected_gender) and "unknown" (alias for "uncertain")
+        req_gender = (spk.gender or "uncertain").lower()
+        reset_to_auto = False
+        if req_gender == "auto":
+            spk.gender = spk.detected_gender or "uncertain"
+            spk.manual_override = False
+            reset_to_auto = True
+        elif req_gender == "unknown":
+            spk.gender = "uncertain"
+
+        gender_changed = reset_to_auto or (old is not None and old.gender != spk.gender)
         char_changed = old is not None and old.voice_character_id != spk.voice_character_id
         if gender_changed and not char_changed:
             # Gender changed by user without picking a new character -> auto-match a compatible character!
-            if "(Uncertain)" in (spk.display_name or "") and spk.gender in ("female", "male"):
+            if "(Uncertain)" in (spk.display_name or "") and spk.gender in ("female", "male", "neutral"):
                 spk.display_name = spk.display_name.replace("(Uncertain)", f"({spk.gender.title()})")
             spk.voice_character_id = None
             spk.assigned_character_name = ""
@@ -1022,11 +1032,15 @@ def api_update_speakers(project_id: str, req: UpdateSpeakersReq):
             spk.voxcpm_style_prompt = (
                 "natural clear female voice, expressive conversational tone"
                 if spk.gender == "female"
-                else "natural clear male voice, expressive conversational tone"
+                else (
+                    "natural clear neutral voice, balanced conversational tone"
+                    if spk.gender == "neutral"
+                    else "natural clear male voice, expressive conversational tone"
+                )
             )
             gender_changed_ids.add(spk.speaker_id)
         else:
-            spk.manual_override = True
+            spk.manual_override = not reset_to_auto
             # Authoritatively sync Edge voice ID / pitch / rate from the newly chosen Character!
             sync_speaker_character_fields(spk, proj.target_language)
 
@@ -1034,7 +1048,8 @@ def api_update_speakers(project_id: str, req: UpdateSpeakersReq):
         assign_distinct_speaker_voices(proj.speakers, proj.target_language, eff_default_engine, force_reassign=False)
         for spk in proj.speakers:
             if spk.speaker_id in gender_changed_ids:
-                spk.manual_override = True
+                # Keep manual_override=True when user explicitly chose Male/Female/Neutral/Unknown
+                spk.manual_override = spk.gender != spk.detected_gender or spk.gender in ("male", "female", "neutral")
 
     recompute_speaker_stats(proj)
     if proj.characters:
@@ -1090,6 +1105,23 @@ def api_tts_debug_log(project_id: str, limit: int = Query(250, ge=1, le=1000)):
     """Return per-segment TTS voice selection & generation debug log."""
     proj = _require_project(project_id)
     return {"project_id": proj.id, "entries": load_generation_logs(proj.project_dir, limit=limit)}
+
+
+@app.get("/api/projects/{project_id}/audio-validation-report")
+def api_audio_validation_report(project_id: str, recompute: bool = Query(True)):
+    """Return the 10-metric Real Audio Validation & Pre-Translation Verification debugging report."""
+    proj = _require_project(project_id)
+    folders = ensure_project_folders(Path(proj.project_dir))
+    rep_file = folders["audio"] / "audio_validation_report.json"
+    if not recompute and rep_file.exists():
+        try:
+            return json.loads(rep_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    wav_16k = folders["audio"] / "original_16k.wav"
+    report = build_audio_validation_report(proj, str(wav_16k) if wav_16k.exists() else None)
+    save_project(proj)
+    return report
 
 
 @app.post("/api/projects/{project_id}/auto-pipeline")

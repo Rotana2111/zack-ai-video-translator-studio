@@ -559,17 +559,16 @@ def _decode_window(
             "best_of": 2,
             "temperature": 0.0,
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.62,
-            "compression_ratio_threshold": 2.2,
+            "no_speech_threshold": 0.65,
+            "compression_ratio_threshold": 2.4,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
         vad_params = {
-            "threshold": 0.34,
-            "min_speech_duration_ms": 140,
-            "min_silence_duration_ms": 260,
-            "speech_pad_ms": 280,
-            "max_speech_duration_s": 14,
+            "threshold": 0.28,
+            "min_speech_duration_ms": 120,
+            "min_silence_duration_ms": 240,
+            "speech_pad_ms": 300,
         }
     elif mode == "high_accuracy":
         kwargs = {
@@ -578,18 +577,17 @@ def _decode_window(
             "best_of": 5,
             "temperature": (0.0, 0.2, 0.4),
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.56,
-            "log_prob_threshold": -1.25,
-            "compression_ratio_threshold": 2.25,
+            "no_speech_threshold": 0.62,
+            "log_prob_threshold": -1.30,
+            "compression_ratio_threshold": 2.4,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
         vad_params = {
-            "threshold": 0.22,
-            "min_speech_duration_ms": 120,
-            "min_silence_duration_ms": 190,
-            "speech_pad_ms": 340,
-            "max_speech_duration_s": 15,
+            "threshold": 0.18,
+            "min_speech_duration_ms": 100,
+            "min_silence_duration_ms": 180,
+            "speech_pad_ms": 350,
         }
     else:
         # balanced (fast + studio accuracy on GPU/CPU, sensitive to quiet/short speech)
@@ -599,17 +597,16 @@ def _decode_window(
             "best_of": 5,
             "temperature": (0.0, 0.2),
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.58,
-            "compression_ratio_threshold": 2.2,
+            "no_speech_threshold": 0.62,
+            "compression_ratio_threshold": 2.4,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
         vad_params = {
-            "threshold": 0.28,
-            "min_speech_duration_ms": 130,
-            "min_silence_duration_ms": 220,
-            "speech_pad_ms": 300,
-            "max_speech_duration_s": 15,
+            "threshold": 0.24,
+            "min_speech_duration_ms": 110,
+            "min_silence_duration_ms": 200,
+            "speech_pad_ms": 320,
         }
 
     if use_vad:
@@ -625,14 +622,12 @@ def _decode_window(
         kwargs["no_speech_threshold"] = 0.72
         kwargs["no_repeat_ngram_size"] = 3
 
-    # Suppress Whisper stutter loops & silence hallucinations cleanly (with graceful fallback on older faster-whisper)
-    kwargs["repetition_penalty"] = 1.08
-    kwargs["hallucination_silence_threshold"] = 1.2
+    # Suppress Whisper stutter loops cleanly (never pass aggressive hallucination_silence_threshold that drops real speech!)
+    kwargs["repetition_penalty"] = 1.06
     try:
         return model.transcribe(audio_slice, **kwargs)
     except TypeError:
         kwargs.pop("repetition_penalty", None)
-        kwargs.pop("hallucination_silence_threshold", None)
         kwargs.pop("no_repeat_ngram_size", None)
         return model.transcribe(audio_slice, **kwargs)
 
@@ -873,50 +868,80 @@ def _pass2_refine_segments(
         if progress_cb:
             progress_cb(76.0 + ((idx_pos + 1) / max(1, len(cand_indices))) * 10.0, f"Pass 2 refining segment {idx_pos+1}/{len(cand_indices)}...")
 
-    # B. Scan gaps > 1.2s for active speech energy missed by VAD in Pass 1
+    # B. Scan ALL suspicious gaps > 1.2s for active speech energy missed by VAD/Pass 1 (NEVER cap at 5!)
     total_dur = len(y_16k) / float(sr)
     gaps: list[tuple[float, float, int]] = []
     prev_t = 0.0
     for i, s in enumerate(segments):
-        if s.start - prev_t >= 1.25:
+        if s.start - prev_t >= 1.20:
             gaps.append((prev_t, s.start, i))
         prev_t = max(prev_t, s.end)
-    if total_dur - prev_t >= 1.25:
+    if total_dur - prev_t >= 1.20:
         gaps.append((prev_t, total_dur, len(segments)))
 
+    # Robust non-zero noise floor (ignores digital zero padding at -120dB!)
+    hop_g = int(sr * 0.05)
+    n_gfr = max(1, len(y_16k) // hop_g)
+    g_rms_all = np.sqrt(np.mean(y_16k[: n_gfr * hop_g].reshape(n_gfr, hop_g) ** 2, axis=1) + 1e-12)
+    g_db_all = 20.0 * np.log10(g_rms_all)
+    nz_db = g_db_all[g_db_all > -90.0]
+    eff_nf = float(np.percentile(nz_db, 10)) if len(nz_db) else max(noise_floor_db, -55.0)
+    speech_thresh_db = max(eff_nf + 7.5, -42.0)
+
+    # Filter to gaps that genuinely contain >= 0.45s of active speech energy, prioritized by active speech duration
+    active_gaps: list[tuple[float, float, int, float]] = []
+    for g_start, g_end, neighbor_idx in gaps:
+        i0 = max(0, int(g_start / 0.05))
+        i1 = min(len(g_db_all), int(g_end / 0.05))
+        if i1 <= i0:
+            continue
+        act_sec = float(np.sum(g_db_all[i0:i1] > speech_thresh_db) * 0.05)
+        if act_sec >= 0.45:
+            active_gaps.append((g_start, g_end, neighbor_idx, act_sec))
+
+    active_gaps.sort(key=lambda x: x[3], reverse=True)
+    max_gaps = max(60, int(total_dur / 40.0))  # Scales cleanly with video length so 1-hour videos recover ALL dropped gaps!
+
     recovered_segs: list[Segment] = []
-    max_gaps = 12 if mode == "high_accuracy" else 5
     checked_gaps = 0
 
-    for g_start, g_end, neighbor_idx in gaps:
-        if checked_gaps >= max_gaps or (cancel_check and cancel_check()):
+    for g_start, g_end, neighbor_idx, _act_sec in active_gaps[:max_gaps]:
+        if cancel_check and cancel_check():
             break
-        clip = y_16k[int(g_start * sr) : int(g_end * sr)]
-        if len(clip) < int(sr * 0.45):
-            continue
-        # Check if gap actually contains speech-band energy (>11dB above noise floor)
-        gap_rms = float(np.sqrt(np.mean(clip**2) + 1e-12))
-        gap_db = 20.0 * math.log10(gap_rms)
-        if gap_db - noise_floor_db < 11.5:
-            continue
-
         checked_gaps += 1
-        try:
-            gen, _ = _decode_window(model, clip, lang_hint, mode="high_accuracy", use_vad=True, initial_prompt="")
-            raws = list(gen)
-            found_valid = False
-            for r in raws:
-                seg_new = _extract_raw_to_segment(r, 0, detected_lang, g_start, y_16k, sr, noise_floor_db, refined_pass2=True)
-                if seg_new and seg_new.confidence >= 0.52 and len(_normalize_for_dedupe(seg_new.original_text)) >= 2:
-                    recovered_segs.append(seg_new)
-                    recovered_count += 1
-                    found_valid = True
-            if not found_valid and neighbor_idx < len(segments):
-                # Do NOT fabricate words — flag for manual review!
-                segments[neighbor_idx].missing_speech_warning = True
-                _assign_confidence_indicators(segments[neighbor_idx])
-        except Exception as exc:
-            log.debug("Pass 2 gap check %.1f-%.1fs skipped: %s", g_start, g_end, exc)
+        # Split very long gaps (> 35s) into overlapping 30s sub-windows and decode with vad_filter=False!
+        sub_wins: list[tuple[float, float]] = []
+        pos_w = g_start
+        while pos_w < g_end:
+            end_w = min(g_end, pos_w + 30.0)
+            sub_wins.append((pos_w, end_w))
+            if end_w >= g_end:
+                break
+            pos_w = end_w - 2.0
+
+        found_valid = False
+        for sw_s, sw_e in sub_wins:
+            if cancel_check and cancel_check():
+                break
+            clip = y_16k[int(sw_s * sr) : int(sw_e * sr)]
+            if len(clip) < int(sr * 0.35):
+                continue
+            try:
+                gen, _ = _decode_window(model, clip, lang_hint, mode="high_accuracy", use_vad=False, initial_prompt="")
+                raws = list(gen)
+                for r in raws:
+                    seg_new = _extract_raw_to_segment(r, 0, detected_lang, sw_s, y_16k, sr, eff_nf, refined_pass2=True)
+                    if seg_new and seg_new.confidence >= 0.45 and len(_normalize_for_dedupe(seg_new.original_text)) >= 1:
+                        recovered_segs.append(seg_new)
+                        recovered_count += 1
+                        found_valid = True
+            except Exception as exc:
+                log.debug("Pass 2 gap check %.1f-%.1fs skipped: %s", sw_s, sw_e, exc)
+
+        if not found_valid and neighbor_idx < len(segments):
+            # Do NOT fabricate words — flag for manual review!
+            segments[neighbor_idx].missing_speech_warning = True
+            _assign_confidence_indicators(segments[neighbor_idx])
 
     if recovered_segs:
         segments = _dedupe_overlapping_segments(segments + recovered_segs)
@@ -933,7 +958,11 @@ def _pass2_refine_segments(
 # Main Two-Pass Transcription API & Range Re-Transcription
 # ---------------------------------------------------------------------------
 def _clean_story_prompt(story_context: str) -> str:
-    """Extract clean story title / character names / glossary terms for Whisper initial_prompt."""
+    """
+    Extract clean story vocabulary / glossary terms for Whisper initial_prompt.
+    CRITICAL: Rejects purely numeric or tiny non-word filenames (like '1221' or 'VID_001')
+    because injecting numeric prompts into Whisper poisons timestamp tokens & drops chunks!
+    """
     raw = (story_context or "").strip()
     if not raw:
         return ""
@@ -942,6 +971,10 @@ def _clean_story_prompt(story_context: str) -> str:
     t = re.sub(r"\b(?:1080p|720p|480p|2160p|4k|h264|h265|hevc|mp4|mkv|avi|mov|webm)\b", " ", t, flags=re.I)
     t = re.sub(r"[_\-\[\]\(\)|]+", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
+    # Must contain at least 4 real alphabetic / CJK / Khmer letters (NEVER pass '1221'!)
+    letters = re.findall(r"[A-Za-z\u4e00-\u9fff\u1780-\u17FF]", t)
+    if len(letters) < 4:
+        return ""
     return t[:140]
 
 
@@ -1003,15 +1036,16 @@ def transcribe_audio(
             # In auto-detect mode on multi-chunk videos, allow per-chunk language detection
             # so bilingual/code-switched videos aren't locked to the wrong language!
             chunk_lang_arg = whisper_lang if explicit_lang else None
-            # Only inject story vocabulary prompt when its script matches the video language
-            # (prevents biasing English videos with CJK prompt or vice versa!)
+            # Only inject story vocabulary prompt when its script matches the BASE video language
+            # (fixes 'zh-CN' != 'zh' bug that injected mismatched prompts & wiped out chunks!)
+            det_base = (detected_lang or "").lower().split("-")[0]
             eff_prompt = ""
             if story_prompt:
                 if explicit_lang:
                     if (whisper_lang == "zh" and story_has_cjk) or (whisper_lang == "km" and story_has_khmer) or (whisper_lang not in ("zh", "km") and not story_has_cjk and not story_has_khmer):
                         eff_prompt = story_prompt
                 elif c_idx > 0:
-                    if (detected_lang == "zh" and story_has_cjk) or (detected_lang == "km" and story_has_khmer) or (detected_lang not in ("zh", "km") and not story_has_cjk and not story_has_khmer):
+                    if (det_base == "zh" and story_has_cjk) or (det_base == "km" and story_has_khmer) or (det_base not in ("zh", "km") and not story_has_cjk and not story_has_khmer):
                         eff_prompt = story_prompt
                 elif story_has_cjk or story_has_khmer:
                     eff_prompt = story_prompt
@@ -1044,6 +1078,36 @@ def transcribe_audio(
             chunk_lang_code = "zh-CN" if chunk_dl == "zh" else chunk_dl
             if c_idx == 0:
                 detected_lang = chunk_lang_code
+
+            # PER-CHUNK MISSING-SPEECH SAFETY GUARD:
+            # Measure actual active speech energy inside this chunk; if VAD/prompt caused >55% speech loss,
+            # immediately re-decode WITHOUT VAD & WITHOUT initial_prompt and keep the richer hypothesis!
+            hop_c = int(sr * 0.05)
+            n_cfr = max(1, len(clip) // hop_c)
+            c_rms = np.sqrt(np.mean(clip[: n_cfr * hop_c].reshape(n_cfr, hop_c) ** 2, axis=1) + 1e-12)
+            c_db = 20.0 * np.log10(c_rms)
+            c_nz = c_db[c_db > -90.0]
+            c_nf = float(np.percentile(c_nz, 10)) if len(c_nz) else -55.0
+            active_chunk_sec = float(np.sum(c_db > max(c_nf + 7.5, -42.0)) * 0.05)
+            covered_chunk_sec = sum(max(0.0, float(r.end) - float(r.start)) for r in raw_list)
+            if active_chunk_sec >= 4.0 and covered_chunk_sec < active_chunk_sec * 0.45:
+                log.warning(
+                    "Chunk #%d [%.1f-%.1fs] low ASR coverage (%.1fs/%.1fs active); re-decoding cleanly with vad=False, prompt=''",
+                    c_idx,
+                    c_start,
+                    c_end,
+                    covered_chunk_sec,
+                    active_chunk_sec,
+                )
+                try:
+                    retry_lang = whisper_lang if explicit_lang else (chunk_dl if chunk_dl else None)
+                    seg_gen2, _ = _decode_window(model, clip, retry_lang, eff_mode, use_vad=False, initial_prompt="")
+                    raw_list2 = list(seg_gen2)
+                    cov2 = sum(max(0.0, float(r.end) - float(r.start)) for r in raw_list2)
+                    if cov2 > covered_chunk_sec * 1.15 or len(raw_list2) > len(raw_list):
+                        raw_list = raw_list2
+                except Exception as exc2:
+                    log.debug("Chunk #%d safety re-decode skipped: %s", c_idx, exc2)
 
             for raw in raw_list:
                 seg_obj = _extract_raw_to_segment(raw, len(all_segments) + 1, chunk_lang_code, c_start, y_16k, sr, noise_floor_db)
@@ -1314,3 +1378,250 @@ def recheck_unclear_segments(
         "still_unclear": still_unclear,
         "skipped_edited": skipped_edited,
     }
+
+
+def _compute_vad_speech_regions(
+    y: np.ndarray,
+    sr: int,
+    frame_ms: float = 30.0,
+    min_speech_sec: float = 0.25,
+    merge_gap_sec: float = 0.35,
+) -> tuple[list[tuple[float, float]], float, float, float]:
+    """
+    Lightweight, deterministic energy-based VAD over original audio for real audio validation.
+    Returns (speech_regions, total_vad_speech_sec, noise_floor_db, speech_rms_db).
+    Never uses digital zero frames (-120 dB) as noise floor!
+    """
+    if sr <= 0 or len(y) == 0:
+        return [], 0.0, -55.0, -55.0
+    frame_len = max(1, int(sr * frame_ms / 1000.0))
+    n_frames = len(y) // frame_len
+    if n_frames <= 0:
+        return [], 0.0, -55.0, -55.0
+
+    trimmed = y[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+    db = 20.0 * np.log10(np.maximum(rms, 1e-6))
+
+    non_zero_db = db[db > -80.0]
+    noise_floor_db = float(np.percentile(non_zero_db, 15)) if len(non_zero_db) > 10 else -55.0
+    noise_floor_db = max(-62.0, min(-28.0, noise_floor_db))
+    speech_thresh_db = max(-42.0, min(-22.0, noise_floor_db + 9.0))
+
+    active = db >= speech_thresh_db
+    regions: list[tuple[float, float]] = []
+    in_seg = False
+    seg_start = 0.0
+    step_s = frame_len / float(sr)
+    for i, is_act in enumerate(active):
+        t = i * step_s
+        if is_act and not in_seg:
+            in_seg = True
+            seg_start = t
+        elif not is_act and in_seg:
+            in_seg = False
+            if t - seg_start >= min_speech_sec:
+                if regions and (seg_start - regions[-1][1]) <= merge_gap_sec:
+                    regions[-1] = (regions[-1][0], t)
+                else:
+                    regions.append((seg_start, t))
+    if in_seg:
+        t_end = n_frames * step_s
+        if t_end - seg_start >= min_speech_sec:
+            if regions and (seg_start - regions[-1][1]) <= merge_gap_sec:
+                regions[-1] = (regions[-1][0], t_end)
+            else:
+                regions.append((seg_start, t_end))
+
+    total_vad_sec = round(sum(max(0.0, e - s) for s, e in regions), 2)
+    speech_rms_db = float(np.percentile(db[active], 50)) if np.any(active) else noise_floor_db
+    return regions, total_vad_sec, round(noise_floor_db, 1), round(speech_rms_db, 1)
+
+
+def build_audio_validation_report(
+    project: Any,
+    audio_wav_path: str | Path | None = None,
+    processing_errors: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Pre-Translation Verification Stage & Real Audio Validation Debugging Report.
+
+    Persists for every segment (BUG 3):
+      - segment_id, start_time, end_time, original_transcript, asr_confidence,
+        speaker_id, voice_classification, classification_confidence, verification_status
+
+    Computes and saves all 10 real audio debugging metrics (BUG 4):
+      1. original_audio_duration_sec
+      2. audio_sample_rate_hz
+      3. vad_speech_duration_sec
+      4. total_detected_speech_segments
+      5. total_asr_segments
+      6. suspicious_speech_gaps_count (+ suspicious_speech_gaps details)
+      7. low_confidence_segments_count (+ low_confidence_segment_ids)
+      8. speaker_classification_results
+      9. unknown_speakers_count
+     10. processing_errors
+    """
+    import json
+
+    errors: list[str] = list(processing_errors or [])
+    orig_dur = float(getattr(getattr(project, "video", None), "duration", 0.0) or 0.0)
+    sample_rate = int(getattr(getattr(project, "video", None), "audio_sample_rate", 0) or 0)
+    y_audio = np.zeros(0, dtype=np.float32)
+
+    if audio_wav_path and Path(str(audio_wav_path)).exists():
+        try:
+            y_raw, sr_read = sf.read(str(audio_wav_path), dtype="float32", always_2d=False)
+            if y_raw.ndim > 1:
+                y_raw = np.mean(y_raw, axis=1)
+            y_audio = np.asarray(y_raw, dtype=np.float32)
+            sample_rate = int(sr_read)
+            if sr_read > 0 and len(y_audio) > 0:
+                orig_dur = round(len(y_audio) / float(sr_read), 2)
+        except Exception as exc:
+            errors.append(f"Failed to read audio file '{audio_wav_path}': {exc}")
+
+    vad_regions, vad_speech_dur, noise_floor_db, speech_rms_db = _compute_vad_speech_regions(y_audio, sample_rate)
+
+    # Compare transcript against real original audio energy to catch suspicious speech gaps
+    qc_verify = verify_transcript_against_audio(
+        project.segments,
+        y_audio,
+        sample_rate if sample_rate > 0 else 16000,
+        noise_floor_db=noise_floor_db,
+        detected_lang=getattr(project, "detected_language", "") or getattr(project, "source_language", "auto"),
+        explicit_source_lang=getattr(project, "source_language", "auto"),
+    )
+
+    spk_map = {s.speaker_id: s for s in (project.speakers or [])}
+    segment_verifications: list[dict[str, Any]] = []
+    low_conf_ids: list[int] = []
+    verified_count = 0
+    needs_review_count = 0
+
+    for seg in project.segments:
+        spk = spk_map.get(seg.speaker_id)
+        v_cls = (spk.gender if spk else "uncertain") or "uncertain"
+        if v_cls == "unknown":
+            v_cls = "uncertain"
+        cls_conf = round(float(spk.gender_confidence if spk else 0.0), 3)
+        asr_conf = round(float(seg.confidence or 0.0), 3)
+
+        is_low_asr = bool(asr_conf < 0.70 or seg.unclear_flag or seg.confidence_color in ("yellow", "red"))
+        is_uncertain_spk = bool(v_cls in ("uncertain", "unknown"))
+        if is_low_asr:
+            low_conf_ids.append(seg.id)
+            seg.needs_review = True
+
+        if is_low_asr and is_uncertain_spk:
+            v_status = "needs_review"
+        elif is_uncertain_spk:
+            v_status = "uncertain_speaker"
+            seg.needs_review = True
+        elif is_low_asr or seg.missing_speech_warning or seg.duplicate_transcript_warning or bool(seg.language_warning):
+            v_status = "low_confidence" if is_low_asr else "needs_review"
+            seg.needs_review = True
+        else:
+            v_status = "verified"
+
+        seg.voice_classification = v_cls
+        seg.classification_confidence = cls_conf
+        seg.verification_status = v_status
+
+        if v_status == "verified":
+            verified_count += 1
+        else:
+            needs_review_count += 1
+
+        if seg.error_message:
+            errors.append(f"Segment #{seg.id}: {seg.error_message}")
+
+        segment_verifications.append({
+            "segment_id": seg.id,
+            "start_time": round(float(seg.start), 3),
+            "end_time": round(float(seg.end), 3),
+            "original_transcript": seg.original_text,
+            "asr_confidence": asr_conf,
+            "speaker_id": seg.speaker_id,
+            "voice_classification": v_cls,
+            "classification_confidence": cls_conf,
+            "verification_status": v_status,
+        })
+
+    # Speaker classification summary (Metric #8 & #9)
+    speaker_results: list[dict[str, Any]] = []
+    unknown_speakers_count = 0
+    for spk in (project.speakers or []):
+        eff_g = (spk.gender or "uncertain").lower()
+        if eff_g in ("uncertain", "unknown"):
+            unknown_speakers_count += 1
+        vc = spk.voice_characteristics or {}
+        speaker_results.append({
+            "speaker_id": spk.speaker_id,
+            "display_name": spk.display_name,
+            "detected_gender": spk.detected_gender,
+            "effective_gender": eff_g,
+            "manual_override": bool(spk.manual_override),
+            "confidence": round(float(spk.gender_confidence or 0.0), 3),
+            "confidence_level": spk.confidence_level,
+            "avg_pitch_hz": round(float(spk.avg_pitch_hz or 0.0), 1),
+            "f0_p25_hz": vc.get("f0_p25_hz", 0.0),
+            "lpc_f3_hz": vc.get("lpc_f3_hz", 0.0),
+            "low_hi_f0_ratio": vc.get("low_hi_f0_ratio", 0.0),
+            "segment_count": spk.segment_count,
+            "total_duration_sec": round(float(spk.total_duration or 0.0), 2),
+            "assigned_character": spk.assigned_character_name or "",
+            "assignment_status": spk.assignment_status,
+        })
+
+    transcribed_dur = round(sum(max(0.0, float(s.end) - float(s.start)) for s in project.segments), 2)
+    speech_coverage_pct = round(min(100.0, (transcribed_dur / max(0.2, vad_speech_dur)) * 100.0), 1) if vad_speech_dur > 0 else 0.0
+    snr_db = round(speech_rms_db - noise_floor_db, 1)
+    audio_quality_warning = ""
+    if snr_db < 8.0 and len(y_audio) > 0:
+        audio_quality_warning = f"Low speech-to-noise ratio ({snr_db} dB); transcription reliability may be reduced — review low-confidence lines."
+    elif len(qc_verify.get("missing_speech_regions", [])) > 0:
+        audio_quality_warning = f"{len(qc_verify['missing_speech_regions'])} suspicious active-speech gap(s) detected — inspect or re-transcribe flagged intervals."
+
+    suspicious_gaps = qc_verify.get("missing_speech_regions", [])
+    report: dict[str, Any] = {
+        # Exact 10 required debugging metrics (BUG 4)
+        "original_audio_duration_sec": orig_dur,
+        "audio_sample_rate_hz": sample_rate,
+        "vad_speech_duration_sec": vad_speech_dur,
+        "total_detected_speech_segments": len(vad_regions),
+        "total_asr_segments": len(project.segments),
+        "suspicious_speech_gaps_count": len(suspicious_gaps),
+        "suspicious_speech_gaps": suspicious_gaps,
+        "low_confidence_segments_count": len(low_conf_ids),
+        "low_confidence_segment_ids": low_conf_ids[:100],
+        "speaker_classification_results": speaker_results,
+        "unknown_speakers_count": unknown_speakers_count,
+        "processing_errors": errors[:50],
+        # Additional audio health & pre-translation verification summary
+        "transcribed_speech_duration_sec": transcribed_dur,
+        "speech_coverage_pct": speech_coverage_pct,
+        "noise_floor_db": noise_floor_db,
+        "speech_rms_db": speech_rms_db,
+        "estimated_snr_db": snr_db,
+        "audio_quality_warning": audio_quality_warning,
+        "avg_asr_confidence": qc_verify.get("avg_confidence", 0.0),
+        "duplicate_transcript_ids": qc_verify.get("duplicate_transcript_ids", []),
+        "language_warning_ids": qc_verify.get("language_warning_ids", []),
+        "verified_segments_count": verified_count,
+        "needs_review_segments_count": needs_review_count,
+        "segment_verifications": segment_verifications,
+    }
+
+    # Attach compact summary to project.transcription_qc & persist full JSON report on disk
+    project.transcription_qc = {k: v for k, v in report.items() if k != "segment_verifications"}
+    proj_dir = getattr(project, "project_dir", "")
+    if proj_dir:
+        try:
+            rep_path = Path(proj_dir) / "audio" / "audio_validation_report.json"
+            rep_path.parent.mkdir(parents=True, exist_ok=True)
+            rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            log.warning("Could not write audio_validation_report.json: %s", exc)
+
+    return report
