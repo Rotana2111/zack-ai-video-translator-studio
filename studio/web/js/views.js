@@ -1728,6 +1728,7 @@ window.StudioViews = (function () {
     document.getElementById("tl-sel").onclick = () => runTr(true, true);
     document.getElementById("tl-fit-ov")?.addEventListener("click", async () => {
       try {
+        await A().saveProjectConfig({ audio_mix: { ...p.audio_mix, autofit_preset: "timeline_lock", max_speed_factor: 2.20, sync_mode: "auto" } });
         const job = await A().api(`/api/projects/${p.id}/autofit/run`, {
           method: "POST",
           body: { preset: "timeline_lock", segment_ids: overflowSegIds, allow_gap_extension: true, allow_tts_regen: true },
@@ -1795,6 +1796,7 @@ window.StudioViews = (function () {
           const id = parseInt(b.dataset.id, 10);
           b.disabled = true;
           try {
+            await A().saveProjectConfig({ audio_mix: { ...p.audio_mix, autofit_preset: "timeline_lock", max_speed_factor: 2.20, sync_mode: "auto" } });
             const job = await A().api(`/api/projects/${p.id}/autofit/run`, {
               method: "POST",
               body: { preset: "timeline_lock", segment_ids: [id], allow_gap_extension: true, allow_tts_regen: true },
@@ -2049,7 +2051,7 @@ window.StudioViews = (function () {
             </div>
             <div class="toolbar-group">
               <select id="ae-sync" class="compact-select"><option value="auto" ${m.sync_mode === "auto" ? "selected" : ""}>Sync: Auto Formant-Safe</option><option value="manual" ${m.sync_mode === "manual" ? "selected" : ""}>Sync: Manual</option><option value="none" ${m.sync_mode === "none" ? "selected" : ""}>Sync: Off</option></select>
-              <input type="number" step="0.02" min="1.05" max="1.38" id="ae-mxs" value="${m.max_speed_factor}" style="width:65px;height:30px;" title="Max Auto Speed" />
+              <input type="number" step="0.05" min="1.05" max="2.40" id="ae-mxs" value="${m.max_speed_factor}" style="width:65px;height:30px;" title="Max Auto Speed" />
               <input type="number" step="50" id="ae-off" value="${m.global_offset_ms}" style="width:72px;height:30px;" title="Global Offset (ms)" />
               <input type="number" step="0.2" min="0" id="ae-fi" value="${m.fade_in_sec}" style="width:55px;height:30px;" title="Master Fade In (s)" />
               <input type="number" step="0.2" min="0" id="ae-fo" value="${m.fade_out_sec}" style="width:55px;height:30px;" title="Master Fade Out (s)" />
@@ -2207,14 +2209,17 @@ window.StudioViews = (function () {
 
     // Wire Khmer Auto-Fit Speech Timing Controls & Live Timeline Preview Table
     const readAutofitOpts = () => ({
-      preset: document.getElementById("af-preset")?.value || "maximum",
+      preset: document.getElementById("af-preset")?.value || "timeline_lock",
       safety_margin_ms: parseInt(document.getElementById("af-margin")?.value, 10) || 80,
       allow_gap_extension: document.getElementById("af-gap")?.checked ?? true,
       allow_tts_regen: document.getElementById("af-regen")?.checked ?? true,
     });
     const syncAutofitSettings = async () => {
       const opts = readAutofitOpts();
-      const maxMap = { natural: 1.05, balanced: 1.10, maximum: 1.15 };
+      const maxMap = { timeline_lock: 2.20, natural: 1.05, balanced: 1.10, maximum: 1.15 };
+      const newMax = maxMap[opts.preset] || 2.20;
+      const mxsEl = document.getElementById("ae-mxs");
+      if (mxsEl) mxsEl.value = String(newMax);
       await A().saveProjectConfig({
         audio_mix: {
           ...readMix(),
@@ -2222,7 +2227,7 @@ window.StudioViews = (function () {
           autofit_safety_margin_ms: opts.safety_margin_ms,
           autofit_allow_gap_extension: opts.allow_gap_extension,
           autofit_allow_tts_regen: opts.allow_tts_regen,
-          max_speed_factor: maxMap[opts.preset] || 1.15,
+          max_speed_factor: newMax,
         },
       });
     };
@@ -2460,6 +2465,14 @@ window.StudioViews = (function () {
               <option value="balanced" ${m.autofit_preset === "balanced" ? "selected" : ""}>Strict Balanced (Max 1.10x)</option>
               <option value="natural" ${m.autofit_preset === "natural" ? "selected" : ""}>Strict Natural (Max 1.05x)</option>
             </select>
+            ${
+              (m.autofit_preset || "timeline_lock") !== "timeline_lock" && (p.segments || []).filter((s) => s.autofit_status === "OVERFLOW").length >= 5
+                ? `<div class="compat-warning" style="margin-top:6px;padding:6px 8px;font-size:11.5px;">
+                     ⚠ <strong>${(p.segments || []).filter((s) => s.autofit_status === "OVERFLOW").length} lines overflow</strong> under strict speed limit (causes audio drift).
+                     <button class="btn btn-xs btn-primary" id="ex-switch-tl" style="margin-left:6px;">⚡ Switch to Timeline Lock</button>
+                   </div>`
+                : ""
+            }
           </div>
           <label class="toggle-line"><span>Original Voice</span><input type="checkbox" id="ex-ov" ${m.original_vocals_enabled ? "checked" : ""} /></label>
           <label class="toggle-line"><span>Translated AI Voice</span><input type="checkbox" id="ex-dub" ${m.dub_voice_enabled ? "checked" : ""} /></label>
@@ -2522,12 +2535,12 @@ window.StudioViews = (function () {
     const collectMix = () => {
       const dm = document.getElementById("ex-dlg-mode").value;
       const afp = document.getElementById("ex-af-preset")?.value || p.audio_mix.autofit_preset || "timeline_lock";
-      const spdMap = { timeline_lock: 1.85, maximum: 1.15, balanced: 1.10, natural: 1.05 };
+      const spdMap = { timeline_lock: 2.20, maximum: 1.15, balanced: 1.10, natural: 1.05 };
       return {
         ...p.audio_mix,
         original_dialogue_mode: dm,
         autofit_preset: afp,
-        max_speed_factor: spdMap[afp] || 1.85,
+        max_speed_factor: spdMap[afp] || 2.20,
         original_vocals_enabled: dm === "background" ? true : document.getElementById("ex-ov").checked,
         sfx_enabled: document.getElementById("ex-sfx").checked,
         bgm_enabled: document.getElementById("ex-bgm").checked,
@@ -2537,6 +2550,13 @@ window.StudioViews = (function () {
     ["ex-dlg-mode", "ex-af-preset", "ex-ov", "ex-dub", "ex-bgm", "ex-sfx"].forEach((id) => {
       const cb = document.getElementById(id);
       if (cb) cb.onchange = () => A().saveProjectConfig({ audio_mix: collectMix() });
+    });
+    document.getElementById("ex-switch-tl")?.addEventListener("click", async () => {
+      const sel = document.getElementById("ex-af-preset");
+      if (sel) sel.value = "timeline_lock";
+      await A().saveProjectConfig({ audio_mix: { ...collectMix(), autofit_preset: "timeline_lock", max_speed_factor: 2.20, sync_mode: "auto" } });
+      A().toast("Switched to Timeline Lock (Fit Video · 0s Drift)! Ready to export.", "ok");
+      renderExportSettings(el, A().state);
     });
     const syncExportSubs = async (changedId) => {
       const en = document.getElementById("ex-sub-en");

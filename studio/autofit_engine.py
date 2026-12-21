@@ -35,7 +35,7 @@ from studio.sync_engine import _apply_short_edge_fades, polish_vocal_clip, time_
 log = get_logger("autofit")
 
 AUTOFIT_PRESETS: dict[str, dict[str, Any]] = {
-    "timeline_lock": {"label": "Timeline Lock (Fit Video · Auto)", "max_speed": 1.85, "max_native_rate_pct": 40},
+    "timeline_lock": {"label": "Timeline Lock (Fit Video · Auto)", "max_speed": 2.20, "max_native_rate_pct": 45},
     "natural": {"label": "Natural (Max 1.05x)", "max_speed": 1.05, "max_native_rate_pct": 6},
     "balanced": {"label": "Balanced (Max 1.10x)", "max_speed": 1.10, "max_native_rate_pct": 10},
     "maximum": {"label": "Maximum (Max 1.15x)", "max_speed": 1.15, "max_native_rate_pct": 14},

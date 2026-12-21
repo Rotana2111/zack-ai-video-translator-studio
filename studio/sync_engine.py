@@ -100,7 +100,7 @@ def time_stretch_audio(y: np.ndarray, sr: int, speed_factor: float) -> np.ndarra
     if abs(speed_factor - 1.0) <= 0.003 or len(y) < int(sr * 0.15):
         return y
 
-    speed = max(0.80, min(2.05, float(speed_factor)))
+    speed = max(0.80, min(2.50, float(speed_factor)))
     in_peak = float(np.max(np.abs(y))) if len(y) else 0.5
     # Pre-fade edges gently & add 15ms zero-padding so rubberband sees smooth onset/release
     y_in = _apply_short_edge_fades(y.astype(np.float32), sr, fade_ms=10)
@@ -307,10 +307,10 @@ def build_synchronized_mix(
 
     dub_track = np.zeros(total_samples, dtype=np.float32)
     global_off = mix_settings.global_offset_ms / 1000.0
-    preset_caps = {"natural": 1.05, "balanced": 1.10, "maximum": 1.15, "timeline_lock": 1.85}
+    preset_caps = {"natural": 1.05, "balanced": 1.10, "maximum": 1.15, "timeline_lock": 2.20}
     preset_key = (getattr(mix_settings, "autofit_preset", "timeline_lock") or "timeline_lock").lower()
     is_timeline_lock = preset_key == "timeline_lock"
-    preset_cap = preset_caps.get(preset_key, 1.85)
+    preset_cap = preset_caps.get(preset_key, 2.20)
     max_spd = preset_cap if is_timeline_lock else max(1.04, min(preset_cap, float(mix_settings.max_speed_factor or preset_cap)))
     min_spd = max(0.84, min(0.98, float(mix_settings.min_speed_factor)))
     safety_margin_sec = max(0.03, min(0.40, float(getattr(mix_settings, "autofit_safety_margin_ms", 80) or 80) / 1000.0))
@@ -498,8 +498,8 @@ def build_synchronized_mix(
             eff_rem_win = max(0.32, hard_limit_sec - placed_sec_now)
             cur_len_sec = len(y_clip) / float(sample_rate)
             if cur_len_sec > eff_rem_win + 0.02:
-                # Allow up to 2.00x emergency total speed when drift is building up so timeline stays locked!
-                emergency_cap = 2.00 if (placed_sec_now - seg_start) > 0.30 else 1.85
+                # Allow up to 2.45x emergency total speed when drift is building up so timeline stays strictly locked!
+                emergency_cap = 2.45 if (placed_sec_now - seg_start) > 0.25 else 2.20
                 rem_budget = emergency_cap / max(1.0, actual_spd)
                 if rem_budget > 1.05:
                     extra_spd = min(rem_budget, (cur_len_sec / eff_rem_win) * 1.01)

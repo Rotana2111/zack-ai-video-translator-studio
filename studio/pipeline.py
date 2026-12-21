@@ -477,14 +477,33 @@ class PipelineManager:
                 only_missing=only_missing,
                 voice_mode=project.voice_mode if not speaker_id else "multi",
                 single_voice_speaker=single_spk if not speaker_id else None,
-                progress_cb=lambda p, m: self._update_job(job_id, stage="voicing", progress=p, message=m),
+                progress_cb=lambda p, m: self._update_job(job_id, stage="voicing", progress=round(p * 0.72, 1), message=m),
                 cancel_check=cancel_ev.is_set,
                 project=project,
             )
 
             project.status = "voiced"
             project.last_completed_stage = "voiced"
-            analyze_project_autofit_status(project)
+            # Immediately auto-fit overflowing lines right after voice generation so ALL voices match the timeline!
+            if project.audio_mix.sync_mode == "auto":
+                st_post = analyze_project_autofit_status(project)
+                tgt_id_set = {s.id for s in target_segs}
+                ov_ids = [
+                    r["segment_id"]
+                    for r in st_post.get("segments", [])
+                    if r["segment_id"] in tgt_id_set and r["status"] == "OVERFLOW"
+                ]
+                if ov_ids and not cancel_ev.is_set():
+                    autofit_project_segments(
+                        project,
+                        settings=settings,
+                        templates_map=tpl_map,
+                        segment_ids=ov_ids,
+                        progress_cb=lambda p, m: self._update_job(job_id, stage="autofit", progress=round(72.0 + p * 0.27, 1), message=m),
+                        cancel_check=cancel_ev.is_set,
+                    )
+            else:
+                analyze_project_autofit_status(project)
             save_project(project)
             elapsed = round(time.time() - t0, 1)
             msg = (
@@ -577,7 +596,7 @@ class PipelineManager:
                     r["segment_id"]
                     for r in status_pre.get("segments", [])
                     if r["status"] == "OVERFLOW"
-                    and (not r.get("has_adjusted_audio") or (preset_now == "timeline_lock" and float(r.get("playback_speed") or 1.0) <= 1.20))
+                    and (not r.get("has_adjusted_audio") or (preset_now == "timeline_lock" and float(r.get("playback_speed") or 1.0) < 2.10))
                 ]
                 if need_fit_ids:
                     self._update_job(
