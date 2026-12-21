@@ -635,14 +635,22 @@ async def _edge_tts_save(text: str, voice_id: str, rate_pct: int, pitch_hz: int,
         return False
     rate_str = f"{int(rate_pct):+d}%"
     pitch_str = f"{int(pitch_hz):+d}Hz"
-    for attempt in range(1, 4):
+    backoffs = (0.6, 1.3, 2.4, 3.8, 5.0)
+    for attempt in range(1, 6):
+        cand = clean
+        # On later retries, strip tricky symbols/punctuation that can trigger Edge-TTS NoAudioReceived
+        if attempt >= 4:
+            cand = re.sub(r"[#*_~`^\\/\[\]{}()|]+", " ", cand)
+            cand = re.sub(r"\s+", " ", cand).strip() or clean
         try:
-            comm = edge_tts.Communicate(clean, voice_id, rate=rate_str, pitch=pitch_str)
-            await comm.save(str(out_mp3))
+            comm = edge_tts.Communicate(cand, voice_id, rate=rate_str, pitch=pitch_str)
+            await asyncio.wait_for(comm.save(str(out_mp3)), timeout=35.0)
             if out_mp3.exists() and out_mp3.stat().st_size > 120:
                 return True
         except Exception:
-            await asyncio.sleep(0.5 * attempt)
+            out_mp3.unlink(missing_ok=True)
+            if attempt < 5:
+                await asyncio.sleep(backoffs[attempt - 1] + (attempt * 0.17))
     return False
 
 
@@ -1036,7 +1044,13 @@ def synthesize_all_segments(
             log.warning("Skipping duplicate segment ID #%d during voice synthesis", seg.id)
             continue
         seen_seg_ids.add(seg.id)
-        if only_missing and seg.voice_audio_path and os.path.exists(seg.voice_audio_path) and seg.status == "voiced":
+        if (
+            only_missing
+            and seg.voice_audio_path
+            and os.path.exists(seg.voice_audio_path)
+            and os.path.getsize(seg.voice_audio_path) > 128
+            and seg.status == "voiced"
+        ):
             continue
         res = resolve_and_validate_segment(
             eff_proj,
@@ -1087,8 +1101,10 @@ def synthesize_all_segments(
     total = max(1, len(pending_edge) + len(pending_vox))
     done = 0
 
-    # 1. PRIMARY ENGINE: Fast parallel batch for all Standard Neural TTS segments (8x concurrent!)
+    # 1. PRIMARY ENGINE: Fast parallel batch for all Standard Neural TTS segments
+    # Use gentler concurrency on large 100+ line videos and automatically retry any transient drops!
     if pending_edge:
+        batch_conc = 6 if len(pending_edge) > 80 else 8
         if progress_cb:
             progress_cb(5.0, f"Primary Standard TTS: generating {len(pending_edge)} segments in parallel...")
         target_sr = int(settings.audio_sample_rate or 24000)
@@ -1099,7 +1115,34 @@ def synthesize_all_segments(
             if progress_cb:
                 progress_cb(round((done / total) * 100.0, 1), f"Standard TTS (Primary): {done}/{total} clips ready")
 
-        edge_res = _run_async(_edge_tts_batch_parallel(pending_edge, target_sr, 8, _on_edge_done))
+        edge_res = _run_async(_edge_tts_batch_parallel(pending_edge, target_sr, batch_conc, _on_edge_done))
+
+        # Automatic calm recovery sweeps so large 1000+ line batches never finish with 1084/1085 due to a transient socket drop!
+        for retry_idx, (cooldown_sec, retry_conc) in enumerate(((1.5, 2), (3.0, 1)), start=1):
+            failed_tasks = [
+                item
+                for item in pending_edge
+                if isinstance(edge_res.get(item[0].id), Exception) or edge_res.get(item[0].id) is None
+            ]
+            if not failed_tasks or (cancel_check and cancel_check()):
+                break
+            log.info(
+                "Standard TTS recovery pass %d/2: calmly retrying %d failed segment(s) (conc=%d)...",
+                retry_idx,
+                len(failed_tasks),
+                retry_conc,
+            )
+            if progress_cb:
+                progress_cb(
+                    min(99.0, round((done / total) * 100.0, 1)),
+                    f"Retrying {len(failed_tasks)} missed line(s) calmly (recovery pass {retry_idx}/2)...",
+                )
+            time.sleep(cooldown_sec)
+            retry_res = _run_async(_edge_tts_batch_parallel(failed_tasks, target_sr, retry_conc, None))
+            for sid, outcome in retry_res.items():
+                if not isinstance(outcome, Exception) and outcome is not None:
+                    edge_res[sid] = outcome
+
         for seg, res, _, _, _ in pending_edge:
             outcome = edge_res.get(seg.id)
             if isinstance(outcome, Exception) or outcome is None:

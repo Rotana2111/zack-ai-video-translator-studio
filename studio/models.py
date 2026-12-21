@@ -223,8 +223,8 @@ class AudioMixSettings(BaseModel):
 
 
 class SubtitleSettings(BaseModel):
-    enabled: bool = True
-    burn_into_video: bool = True
+    enabled: bool = False
+    burn_into_video: bool = False
     track_mode: str = "translated"  # translated | original | bilingual
     font_name: str = "Noto Sans Khmer"
     font_size: int = 24
@@ -243,7 +243,7 @@ class SubtitleSettings(BaseModel):
 class RenderSettings(BaseModel):
     profile: str = "balanced"
     export_format: str = "mp4"  # mp4 | mkv | wav | mp3 | srt | ass | vtt
-    also_export_subtitles: list[str] = Field(default_factory=lambda: ["srt"])
+    also_export_subtitles: list[str] = Field(default_factory=list)
     resolution: str = "original"
     fps: str = "original"
     video_codec: str = "auto"  # auto | h264_nvenc | libx264 | hevc_nvenc | libx265 | copy

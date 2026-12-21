@@ -535,8 +535,12 @@ class PipelineManager:
                 self._update_job(job_id, progress=100.0, message=f"Exported {dest.name}")
                 return {"export": rec.model_dump(), "subtitle_exports": [str(dest)]}
 
-            # 1. Generate any missing voice segments if requested
-            missing = [s for s in project.segments if not s.voice_audio_path or not os.path.exists(s.voice_audio_path)]
+            # 1. Generate any missing or errored voice segments if requested
+            missing = [
+                s
+                for s in project.segments
+                if s.status != "voiced" or not s.voice_audio_path or not os.path.exists(s.voice_audio_path)
+            ]
             if missing and auto_voice_if_missing and project.audio_mix.dub_voice_enabled:
                 self._update_job(job_id, stage="voicing", progress=5.0, message=f"Generating {len(missing)} missing voice segment(s)...")
                 tpl_map = {t.id: t for t in list_voice_templates()}
@@ -663,14 +667,15 @@ class PipelineManager:
                 cancel_check=cancel_ev.is_set,
             )
 
-            # Export companion subtitle files if requested
+            # Export companion subtitle files only when user manually enabled subtitles
             sub_exports: list[str] = []
-            for sub_ext in project.render.also_export_subtitles:
-                ext_l = sub_ext.lower()
-                if ext_l in sub_paths and os.path.exists(sub_paths[ext_l]):
-                    sub_dest = out_dir / f"{dest_file.stem}.{ext_l}"
-                    shutil.copyfile(sub_paths[ext_l], sub_dest)
-                    sub_exports.append(str(sub_dest))
+            if project.subtitles.enabled:
+                for sub_ext in project.render.also_export_subtitles:
+                    ext_l = sub_ext.lower()
+                    if ext_l in sub_paths and os.path.exists(sub_paths[ext_l]):
+                        sub_dest = out_dir / f"{dest_file.stem}.{ext_l}"
+                        shutil.copyfile(sub_paths[ext_l], sub_dest)
+                        sub_exports.append(str(sub_dest))
 
             # 5. Post-FFmpeg Export Verification: reopen actual rendered file & verify audio timeline sync!
             self._update_job(job_id, stage="verifying", progress=98.0, message="Reopening exported file to verify audio duration & sync...")

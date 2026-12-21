@@ -562,7 +562,7 @@ window.StudioApp = (function () {
       segments: p.segments || [],
       speakers: p.speakers || [],
       audioMix: p.audio_mix || null,
-      subtitlesEnabled: p.subtitles?.enabled !== false,
+      subtitlesEnabled: Boolean(p.subtitles?.enabled),
       currentTime: vid?.currentTime || 0,
       selectedSegmentId: state.selectedSegmentId,
       zoom: state.timelineZoom,

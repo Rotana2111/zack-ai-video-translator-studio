@@ -1050,15 +1050,20 @@ textarea { resize: vertical; line-height: 1.5; }
   gap: 8px;
   margin-bottom: 10px;
 }
+.spk-header > .tag {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 
 .spk-name-input {
   font-weight: 700 !important;
-  font-size: 14px !important;
+  font-size: 13.5px !important;
   height: 30px !important;
-  padding: 3px 8px !important;
+  padding: 3px 6px !important;
   background: transparent !important;
   border-color: transparent !important;
-  max-width: 170px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .spk-name-input:hover, .spk-name-input:focus {
   background: var(--bg-input) !important;

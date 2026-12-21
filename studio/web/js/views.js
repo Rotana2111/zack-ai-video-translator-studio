@@ -548,9 +548,9 @@ window.StudioViews = (function () {
       const s = p.subtitles;
       bodyHtml = `
         <div class="studio-card">
-          <div class="section-heading"><span>Subtitle Appearance</span><span class="tag ${s.enabled ? "tag-ok" : ""}">${s.enabled ? "Visible" : "Hidden"}</span></div>
-          <label class="toggle-line"><span>Show Subtitles</span><input type="checkbox" id="ins-sub-en" ${s.enabled ? "checked" : ""} /></label>
-          <label class="toggle-line"><span>Burn into Exported Video</span><input type="checkbox" id="ins-sub-burn" ${s.burn_into_video ? "checked" : ""} /></label>
+          <div class="section-heading"><span>Subtitle Appearance</span><span class="tag ${s.enabled ? "tag-ok" : ""}">${s.enabled ? "ON (Manual)" : "OFF (Default)"}</span></div>
+          <label class="toggle-line"><span>Enable Subtitles (Manual)</span><input type="checkbox" id="ins-sub-en" ${s.enabled ? "checked" : ""} /></label>
+          <label class="toggle-line"><span>Burn into Exported Video</span><input type="checkbox" id="ins-sub-burn" ${s.enabled && s.burn_into_video ? "checked" : ""} /></label>
           <div class="field"><label>Track Mode</label><select id="ins-sub-tr"><option value="translated" ${s.track_mode === "translated" ? "selected" : ""}>Translated</option><option value="original" ${s.track_mode === "original" ? "selected" : ""}>Original</option><option value="bilingual" ${s.track_mode === "bilingual" ? "selected" : ""}>Bilingual Dual</option></select></div>
           <div class="grid-2" style="gap:8px;">
             <div class="field"><label>Font Size</label><input type="number" id="ins-sub-sz" min="12" max="54" value="${s.font_size}" /></div>
@@ -572,6 +572,7 @@ window.StudioViews = (function () {
           <div class="meta-kv"><span>Translated Voice</span><strong>${m.dub_voice_enabled ? "ON" : "OFF"}</strong></div>
           <div class="meta-kv"><span>Original Voice</span><strong>${m.original_vocals_enabled ? "ON" : "OFF"}</strong></div>
           <div class="meta-kv"><span>BGM / Source FX</span><strong>${m.bgm_enabled ? "BGM" : "—"} / ${m.sfx_enabled ? "SFX" : "—"}</strong></div>
+          <div class="meta-kv"><span>Subtitles</span><strong>${!p.subtitles?.enabled ? "OFF (Manual)" : p.subtitles?.burn_into_video ? "Burned Into Video" : "Soft / External"}</strong></div>
           <button class="btn btn-lg btn-primary" id="ins-export-now" style="width:100%;margin-top:12px;">🚀 Start Rendering &amp; Export</button>
         </div>
       `;
@@ -678,21 +679,25 @@ window.StudioViews = (function () {
         document.getElementById("ins-spk-lib").onclick = () => W().openVoiceLibraryDrawer();
       }
     } else if (ctx === "subtitle") {
-      const syncSub = async (persist) => {
+      const enEl = document.getElementById("ins-sub-en");
+      const burnEl = document.getElementById("ins-sub-burn");
+      const syncSub = async (persist, changedId) => {
+        if (changedId === "ins-sub-burn" && burnEl.checked) enEl.checked = true;
+        if (changedId === "ins-sub-en" && !enEl.checked) burnEl.checked = false;
         p.subtitles = {
           ...p.subtitles,
-          enabled: document.getElementById("ins-sub-en").checked,
-          burn_into_video: document.getElementById("ins-sub-burn").checked,
+          enabled: enEl.checked,
+          burn_into_video: enEl.checked && burnEl.checked,
           track_mode: document.getElementById("ins-sub-tr").value,
           font_size: parseInt(document.getElementById("ins-sub-sz").value, 10) || 24,
           position: document.getElementById("ins-sub-pos").value,
           primary_color: document.getElementById("ins-sub-col").value,
         };
         A().updateLiveSubtitleOverlay();
-        if (persist) { await A().saveProjectConfig({ subtitles: p.subtitles }); A().toast("Subtitles saved!", "ok"); W().refreshVisiblePanels(["subtitle_editor"]); }
+        if (persist) { await A().saveProjectConfig({ subtitles: p.subtitles }); A().toast("Subtitles saved!", "ok"); W().refreshVisiblePanels(["subtitle_editor", "export_settings"]); }
       };
-      ["ins-sub-en","ins-sub-burn","ins-sub-tr","ins-sub-sz","ins-sub-pos","ins-sub-col"].forEach((id) => document.getElementById(id).oninput = () => syncSub(false));
-      document.getElementById("ins-sub-save").onclick = () => syncSub(true);
+      ["ins-sub-en","ins-sub-burn","ins-sub-tr","ins-sub-sz","ins-sub-pos","ins-sub-col"].forEach((id) => document.getElementById(id).oninput = () => syncSub(false, id));
+      document.getElementById("ins-sub-save").onclick = () => syncSub(true, "");
     } else if (ctx === "export") {
       document.getElementById("ins-export-now").onclick = async () => {
         const job = await A().api(`/api/projects/${p.id}/render`, { method: "POST", body: { render: p.render, audio_mix: p.audio_mix, auto_voice_if_missing: true } });
@@ -738,9 +743,16 @@ window.StudioViews = (function () {
       ["needs_review", `⚠ Review (${reviewCnt})`],
     ];
 
+    const totalMissingCnt = segs.filter((x) => !x.voice_audio_path || x.status !== "voiced").length;
+
     el.innerHTML = `
-      <div class="toolbar" style="margin-bottom:8px;">
+      <div class="toolbar" style="margin-bottom:8px;flex-wrap:wrap;gap:6px;">
         <button class="btn btn-sm btn-primary" id="sm-gen-all">✨ Generate Voices</button>
+        ${
+          totalMissingCnt > 0 && totalMissingCnt < segs.length
+            ? `<button class="btn btn-sm btn-warn" id="sm-fill-missing" title="Generate only the ${totalMissingCnt} missing/failed voice line(s) without regenerating voiced clips">🔧 Fill Missing (${totalMissingCnt})</button>`
+            : ""
+        }
         <button class="btn btn-sm" id="sm-open-lib">🎭 Voice Library</button>
       </div>
 
@@ -824,6 +836,7 @@ window.StudioViews = (function () {
                       const compat = checkSpeakerCompat(s, cObj);
                       const spkSegs = segs.filter((x) => x.speaker_id === s.speaker_id);
                       const voicedCnt = spkSegs.filter((x) => x.voice_audio_path && x.status === "voiced").length;
+                      const missingCnt = Math.max(0, spkSegs.length - voicedCnt);
                       const statusBadge = spkSegs.length > 0 && voicedCnt === spkSegs.length
                         ? `<span class="tag tag-ok">✓ Voiced ${voicedCnt}/${spkSegs.length}</span>`
                         : voicedCnt > 0
@@ -911,10 +924,15 @@ window.StudioViews = (function () {
                         </div>
 
                         <div class="toolbar" style="margin:4px 0 0;">
-                          <div class="toolbar-group" style="gap:5px;">
+                          <div class="toolbar-group" style="gap:5px;flex-wrap:wrap;">
                             <button class="btn btn-sm" data-sma="orig" ${s.reference_audio_path ? "" : "disabled"} title="Play original speaker voice">▶ Orig</button>
                             <button class="btn btn-sm btn-primary" data-sma="prev" title="Preview assigned AI voice">🔊 Preview</button>
-                            <button class="btn btn-sm" data-sma="regen" title="Regenerate lines for this speaker">🔄</button>
+                            ${
+                              voicedCnt > 0 && missingCnt > 0
+                                ? `<button class="btn btn-sm btn-warn" data-sma="fix-missing" title="Generate only the ${missingCnt} missing/failed line(s) for this speaker">🔧 Fix ${missingCnt}</button>`
+                                : ""
+                            }
+                            <button class="btn btn-sm" data-sma="regen" title="Regenerate all lines for this speaker">🔄</button>
                           </div>
                           <button class="btn btn-xs btn-ghost" data-sma="more">${isMoreOpen ? "▲ Less" : "⚙ Edit"}</button>
                         </div>
@@ -1071,6 +1089,10 @@ window.StudioViews = (function () {
       const job = await A().api(`/api/projects/${p.id}/generate-voices`, { method: "POST", body: { only_missing: false } });
       A().trackJob(job);
     };
+    document.getElementById("sm-fill-missing")?.addEventListener("click", async () => {
+      const job = await A().api(`/api/projects/${p.id}/generate-voices`, { method: "POST", body: { only_missing: true } });
+      A().trackJob(job);
+    });
     document.getElementById("sm-m-multi").onclick = async () => { await A().saveProjectConfig({ voice_mode: "multi" }); renderSpeakerManager(el, state); };
     document.getElementById("sm-m-single").onclick = async () => {
       await A().saveProjectConfig({ voice_mode: "single", single_voice_character_id: p.single_voice_character_id || activeSingle?.id || "" });
@@ -1305,6 +1327,10 @@ window.StudioViews = (function () {
         } catch (err) { A().toast(err.message, "err"); }
         finally { e.target.disabled = false; }
       };
+      card.querySelector("[data-sma='fix-missing']")?.addEventListener("click", async () => {
+        const job = await A().api(`/api/projects/${p.id}/generate-voices`, { method: "POST", body: { only_missing: true, speaker_id: spkId } });
+        A().trackJob(job);
+      });
       card.querySelector("[data-sma='regen']").onclick = async () => {
         const job = await A().api(`/api/projects/${p.id}/generate-voices`, { method: "POST", body: { only_missing: false, speaker_id: spkId } });
         A().trackJob(job);
@@ -2274,8 +2300,8 @@ window.StudioViews = (function () {
     el.innerHTML = `
       <div class="toolbar">
         <div class="toolbar-group">
-          <label><input type="checkbox" id="sb-en" ${s.enabled ? "checked" : ""} /> Subtitles ON</label>
-          <label><input type="checkbox" id="sb-burn" ${s.burn_into_video ? "checked" : ""} /> Burn Into Video</label>
+          <label><input type="checkbox" id="sb-en" ${s.enabled ? "checked" : ""} /> Subtitles ON (Manual)</label>
+          <label><input type="checkbox" id="sb-burn" ${s.enabled && s.burn_into_video ? "checked" : ""} /> Burn Into Video</label>
           <button class="btn btn-sm btn-primary" id="sb-save">💾 Save Subtitles</button>
         </div>
         <div class="toolbar-group">
@@ -2298,11 +2324,15 @@ window.StudioViews = (function () {
       <textarea id="sb-raw" rows="5" readonly style="font-family:var(--mono);font-size:12px;"></textarea>
     `;
 
-    const sync = async (persist) => {
+    const sync = async (persist, changedId) => {
+      const sbEn = document.getElementById("sb-en");
+      const sbBurn = document.getElementById("sb-burn");
+      if (changedId === "sb-burn" && sbBurn.checked) sbEn.checked = true;
+      if (changedId === "sb-en" && !sbEn.checked) sbBurn.checked = false;
       p.subtitles = {
         ...p.subtitles,
-        enabled: document.getElementById("sb-en").checked,
-        burn_into_video: document.getElementById("sb-burn").checked,
+        enabled: sbEn.checked,
+        burn_into_video: sbEn.checked && sbBurn.checked,
         track_mode: document.getElementById("sb-tr").value,
         font_name: document.getElementById("sb-fn").value || "Noto Sans Khmer",
         font_size: parseInt(document.getElementById("sb-sz").value, 10) || 24,
@@ -2314,10 +2344,10 @@ window.StudioViews = (function () {
         timing_offset_ms: parseInt(document.getElementById("sb-off").value, 10) || 0,
       };
       A().updateLiveSubtitleOverlay();
-      if (persist) { await A().saveProjectConfig({ subtitles: p.subtitles }); A().toast("Subtitle settings saved!", "ok"); }
+      if (persist) { await A().saveProjectConfig({ subtitles: p.subtitles }); A().toast("Subtitle settings saved!", "ok"); W().refreshVisiblePanels(["export_settings"]); }
     };
-    ["sb-en","sb-burn","sb-tr","sb-fn","sb-sz","sb-pos","sb-col","sb-bge","sb-bgc","sb-bgo","sb-off"].forEach((id) => document.getElementById(id).oninput = () => sync(false));
-    document.getElementById("sb-save").onclick = () => sync(true);
+    ["sb-en","sb-burn","sb-tr","sb-fn","sb-sz","sb-pos","sb-col","sb-bge","sb-bgc","sb-bgo","sb-off"].forEach((id) => document.getElementById(id).oninput = () => sync(false, id));
+    document.getElementById("sb-save").onclick = () => sync(true, "");
     A().api(`/api/projects/${p.id}/subtitles/preview?fmt=srt`).then((r) => { const t = document.getElementById("sb-raw"); if (t) t.value = r.content; }).catch(() => {});
   }
 
@@ -2377,7 +2407,9 @@ window.StudioViews = (function () {
             <div class="field"><label>Bitrate</label><select id="ex-ab">${["128k","192k","256k","320k"].map((b) => `<option value="${b}" ${r.audio_bitrate === b ? "selected" : ""}>${b}</option>`).join("")}</select></div>
           </div>
           <div class="meta-kv"><span>Sample Rate</span><strong>${state.settings?.audio_sample_rate || 24000} Hz</strong></div>
-          <div class="meta-kv"><span>Burn-in Subtitles</span><strong>${p.subtitles?.burn_into_video ? "Enabled" : "Soft / External"}</strong></div>
+          <div class="meta-kv"><span>Subtitles</span><strong id="ex-sub-status">${!p.subtitles?.enabled ? "OFF (Manual)" : p.subtitles?.burn_into_video ? "Burned Into Video" : "Soft / External"}</strong></div>
+          <label class="toggle-line" style="margin-top:6px;"><span>Enable Subtitles (Manual)</span><input type="checkbox" id="ex-sub-en" ${p.subtitles?.enabled ? "checked" : ""} /></label>
+          <label class="toggle-line" style="margin-bottom:0;"><span>Burn Subtitles Into Video</span><input type="checkbox" id="ex-sub-burn" ${p.subtitles?.enabled && p.subtitles?.burn_into_video ? "checked" : ""} /></label>
         </div>
 
         <!-- GROUP D: Output Location & Render -->
@@ -2421,6 +2453,21 @@ window.StudioViews = (function () {
       const cb = document.getElementById(id);
       if (cb) cb.onchange = () => A().saveProjectConfig({ audio_mix: collectMix() });
     });
+    const syncExportSubs = async (changedId) => {
+      const en = document.getElementById("ex-sub-en");
+      const burn = document.getElementById("ex-sub-burn");
+      if (!en || !burn) return;
+      if (changedId === "ex-sub-burn" && burn.checked) en.checked = true;
+      if (changedId === "ex-sub-en" && !en.checked) burn.checked = false;
+      p.subtitles = { ...p.subtitles, enabled: en.checked, burn_into_video: en.checked && burn.checked };
+      const stEl = document.getElementById("ex-sub-status");
+      if (stEl) stEl.textContent = !p.subtitles.enabled ? "OFF (Manual)" : p.subtitles.burn_into_video ? "Burned Into Video" : "Soft / External";
+      A().updateLiveSubtitleOverlay();
+      await A().saveProjectConfig({ subtitles: p.subtitles });
+      W().refreshVisiblePanels(["subtitle_editor"]);
+    };
+    document.getElementById("ex-sub-en")?.addEventListener("change", () => syncExportSubs("ex-sub-en"));
+    document.getElementById("ex-sub-burn")?.addEventListener("change", () => syncExportSubs("ex-sub-burn"));
     document.getElementById("ex-qc").onclick = () => openAudioQcModal();
 
     document.getElementById("ex-pdir").onclick = async () => { const d = await A().api("/api/dialogs/pick-folder"); if (d.path) document.getElementById("ex-dir").value = d.path; };
