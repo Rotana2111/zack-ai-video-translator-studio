@@ -590,6 +590,12 @@ class PipelineManager:
                         settings=settings,
                         templates_map=tpl_map,
                         segment_ids=need_fit_ids,
+                        progress_cb=lambda p, m: self._update_job(
+                            job_id,
+                            stage="autofit",
+                            progress=round(38.0 + p * 0.10, 1),
+                            message=m,
+                        ),
                         cancel_check=cancel_ev.is_set,
                     )
                     save_project(project)

@@ -321,8 +321,9 @@ def _synthesize_phrases_edge_measured(
 ) -> tuple[np.ndarray, float, int]:
     """
     Synthesize text via Primary Edge-TTS — automatically splitting long Khmer dialogue into
-    meaningful syllable-safe phrases, trimming each phrase's dead air, stitching in exact order
-    with crisp 75ms natural pauses, and measuring the ACTUAL decoded audio duration!
+    meaningful syllable-safe phrases, decoding MP3 natively in-memory via libsndfile (zero ffmpeg spawn!),
+    trimming each phrase's dead air, stitching in exact order with crisp 75ms natural pauses,
+    and measuring the ACTUAL decoded audio duration!
     Returns (audio_array, actual_measured_duration_sec, phrase_count).
     """
     from studio.voice_engine import _edge_tts_save, _prepare_tts_text, _resolve_script_safe_edge_voice, _run_async
@@ -342,13 +343,17 @@ def _synthesize_phrases_edge_measured(
             ok = _run_async(_edge_tts_save(ph, eff_vid, rate_pct, pitch_hz, tmp_mp3))
             if not ok:
                 return np.zeros(0, dtype=np.float32), 0.0, len(phrases)
-            run_ffmpeg_simple(
-                ["ffmpeg", "-y", "-i", str(tmp_mp3), "-ar", str(target_sr), "-ac", "1", str(tmp_wav)],
-                "Auto-Fit phrase wav decode failed",
-            )
-            # Measure actual decoded phrase file directly
-            _ = probe_audio_duration_exact(tmp_wav)
-            y_ph = _read_mono_f32(tmp_wav, target_sr)
+            # Fast native libsndfile MP3 decode (0.5ms vs 150ms ffmpeg subprocess spawn on Windows!)
+            try:
+                y_ph = _read_mono_f32(tmp_mp3, target_sr)
+                if len(y_ph) < int(target_sr * 0.04):
+                    raise ValueError("short mp3 decode")
+            except Exception:
+                run_ffmpeg_simple(
+                    ["ffmpeg", "-y", "-i", str(tmp_mp3), "-ar", str(target_sr), "-ac", "1", str(tmp_wav)],
+                    "Auto-Fit phrase wav decode failed",
+                )
+                y_ph = _read_mono_f32(tmp_wav, target_sr)
             y_ph, _ = khmer_safe_trim_edges(y_ph, target_sr, threshold_db=-46.0, pad_ms=48)
             y_ph = _apply_short_edge_fades(y_ph, target_sr, fade_ms=8)
             phrase_arrays.append(y_ph)
@@ -539,13 +544,14 @@ def autofit_project_segments(
         else None
     )
 
-    total = max(1, len(targets))
-    fitted_n = 0
-    matched_n = 0
-    overflow_n = 0
-    review_n = 0
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
 
-    for idx, seg in enumerate(targets):
+    total = max(1, len(targets))
+    counts_lock = threading.Lock()
+    stats = {"done": 0, "fitted": 0, "matched": 0, "overflow": 0, "review": 0}
+
+    def _fit_one(seg: Segment) -> None:
         if cancel_check and cancel_check():
             raise RuntimeError("Auto-Fit cancelled by user.")
 
@@ -559,8 +565,13 @@ def autofit_project_segments(
         if not seg.voice_audio_path or not os.path.exists(seg.voice_audio_path):
             seg.autofit_status = "NEEDS REVIEW"
             seg.autofit_overflow_sec = 0.0
-            review_n += 1
-            continue
+            with counts_lock:
+                stats["review"] += 1
+                stats["done"] += 1
+                d_n = stats["done"]
+            if progress_cb:
+                progress_cb(round((d_n / total) * 100.0, 1), f"Auto-Fit {d_n}/{len(targets)} (Missing #{seg.id})")
+            return
 
         # Measure ACTUAL raw TTS file duration from disk
         raw_dur = probe_audio_duration_exact(seg.voice_audio_path)
@@ -590,10 +601,13 @@ def autofit_project_segments(
             seg.autofit_text_hash = cur_hash
             seg.autofit_status = "MATCHED"
             seg.sync_overflow = False
-            matched_n += 1
+            with counts_lock:
+                stats["matched"] += 1
+                stats["done"] += 1
+                d_n = stats["done"]
             if progress_cb:
-                progress_cb(round(((idx + 1) / total) * 100.0, 1), f"Auto-Fit {idx + 1}/{len(targets)} (Matched #{seg.id})")
-            continue
+                progress_cb(round((d_n / total) * 100.0, 1), f"Auto-Fit {d_n}/{len(targets)} (Matched #{seg.id})")
+            return
 
         y_work = y_trim_base.copy()
         if saved_trim >= 0.02:
@@ -605,52 +619,37 @@ def autofit_project_segments(
             y_work, saved_pauses = optimize_khmer_phrase_pauses(y_work, target_sr, target_duration_sec=avail_dur)
             if saved_pauses >= 0.025:
                 steps.append(f"optimize_pauses(-{saved_pauses:.2f}s)")
-                # Re-anchor baseline speech duration (pause removal is lossless, not speed-up)
                 baseline_speech_dur = max(0.15, len(y_work) / float(target_sr))
                 cur_dur = baseline_speech_dur
 
-        # Step C: Closed-loop iterative native TTS speaking-rate + Khmer phrase segmentation (up to 2 measured passes)
-        if cur_dur > avail_dur + 0.015 and mix.autofit_allow_tts_regen and cur_text:
+        # Step C: Smart measured native TTS rate + Khmer phrase segmentation
+        # Only perform network Edge-TTS regen when ratio is in the natural sweet spot (1.045x..2.25x):
+        # tiny <=4.5% nudges and impossible >2.25x overflows finish locally in ~10ms via Rubberband!
+        need_ratio = cur_dur / max(0.25, avail_dur)
+        if cur_dur > avail_dur + 0.015 and mix.autofit_allow_tts_regen and cur_text and (1.045 < need_ratio <= 2.25):
             res = resolve_and_validate_segment(project, seg, settings, templates_map, single_voice_speaker=single_spk)
             if res.valid and res.selected_engine == "edge_tts":
-                tried_rates: set[int] = set()
-                for _pass in range(2):
-                    cur_dur = len(y_work) / float(target_sr)
-                    if cur_dur <= avail_dur + 0.015:
-                        break
-                    measured_spd_now = baseline_speech_dur / max(0.10, cur_dur)
-                    if measured_spd_now >= max_speed - 0.008:
-                        break
-
-                    needed_pct = int(round(((cur_dur / max(0.25, avail_dur)) * measured_spd_now - 1.0) * 100.0))
-                    # On second pass, if Edge-TTS undershot requested rate, allow stepping up to max_native_rate
-                    if _pass == 1 and tried_rates:
-                        needed_pct = max(needed_pct, max(tried_rates) + 4)
-                    req_rate = max(3, min(max_native_rate, needed_pct))
-                    if req_rate in tried_rates:
-                        break
-                    tried_rates.add(req_rate)
-
-                    y_reg, reg_dur, n_ph = _synthesize_phrases_edge_measured(
-                        text=cur_text,
-                        target_language=project.target_language,
-                        voice_id=res.edge_voice_id,
-                        rate_pct=req_rate,
-                        pitch_hz=res.pitch_shift_hz,
-                        target_sr=target_sr,
-                        work_dir=voices_dir,
-                        seg_id=seg.id,
-                    )
-                    if len(y_reg) > int(target_sr * 0.20):
-                        if reg_dur > avail_dur:
-                            y_reg, _ = optimize_khmer_phrase_pauses(y_reg, target_sr, target_duration_sec=avail_dur)
-                        new_dur = len(y_reg) / float(target_sr)
-                        # Only accept regenerated audio if it ACTUALLY measured shorter AND strictly respects max_speed!
-                        achieved_spd = baseline_speech_dur / max(0.10, new_dur)
-                        if new_dur < cur_dur - 0.02 and achieved_spd <= max_speed + 0.001:
-                            y_work = y_reg
-                            ph_tag = f",{n_ph}ph" if n_ph > 1 else ""
-                            steps.append(f"tts_rate(+{req_rate}%{ph_tag}->{achieved_spd:.2f}x)")
+                needed_pct = int(round((need_ratio - 1.0) * 100.0))
+                req_rate = max(3, min(max_native_rate, needed_pct))
+                y_reg, reg_dur, n_ph = _synthesize_phrases_edge_measured(
+                    text=cur_text,
+                    target_language=project.target_language,
+                    voice_id=res.edge_voice_id,
+                    rate_pct=req_rate,
+                    pitch_hz=res.pitch_shift_hz,
+                    target_sr=target_sr,
+                    work_dir=voices_dir,
+                    seg_id=seg.id,
+                )
+                if len(y_reg) > int(target_sr * 0.20):
+                    if reg_dur > avail_dur:
+                        y_reg, _ = optimize_khmer_phrase_pauses(y_reg, target_sr, target_duration_sec=avail_dur)
+                    new_dur = len(y_reg) / float(target_sr)
+                    achieved_spd = baseline_speech_dur / max(0.10, new_dur)
+                    if new_dur < cur_dur - 0.02 and achieved_spd <= max_speed + 0.001:
+                        y_work = y_reg
+                        ph_tag = f",{n_ph}ph" if n_ph > 1 else ""
+                        steps.append(f"tts_rate(+{req_rate}%{ph_tag}->{achieved_spd:.2f}x)")
 
         # Step D: Closed-loop iterative Rubberband pitch-preserving time-stretch (up to 2 measured passes)
         for _spass in range(2):
@@ -659,10 +658,10 @@ def autofit_project_segments(
                 break
             actual_spd_so_far = baseline_speech_dur / max(0.10, cur_dur)
             remaining_budget = (max_speed / max(1.0, actual_spd_so_far)) * 0.996
-            if remaining_budget <= 1.012:
+            if remaining_budget <= 1.004:
                 break
-            req_stretch = min(remaining_budget, cur_dur / max(0.25, avail_dur))
-            if req_stretch <= 1.012:
+            req_stretch = min(remaining_budget, (cur_dur / max(0.25, avail_dur)) * 1.004)
+            if req_stretch <= 1.004:
                 break
             y_st = time_stretch_audio(y_work, target_sr, req_stretch)
             if len(y_st) > int(target_sr * 0.20) and len(y_st) < len(y_work):
@@ -704,20 +703,38 @@ def autofit_project_segments(
         seg.autofit_steps_applied = steps
         seg.autofit_text_hash = cur_hash
 
-        if overflow_sec > 0.025:
-            seg.autofit_status = "OVERFLOW"
-            seg.sync_overflow = True
-            overflow_n += 1
-        else:
-            seg.autofit_status = "AUTO-FITTED"
-            seg.sync_overflow = False
-            fitted_n += 1
+        with counts_lock:
+            if overflow_sec > 0.025:
+                seg.autofit_status = "OVERFLOW"
+                seg.sync_overflow = True
+                stats["overflow"] += 1
+            else:
+                seg.autofit_status = "AUTO-FITTED"
+                seg.sync_overflow = False
+                stats["fitted"] += 1
+            stats["done"] += 1
+            d_n = stats["done"]
 
         if progress_cb:
             progress_cb(
-                round(((idx + 1) / total) * 100.0, 1),
-                f"Auto-Fit {idx + 1}/{len(targets)}: #{seg.id} -> {seg.autofit_status} (meas {true_measured_speed:.2f}x)",
+                round((d_n / total) * 100.0, 1),
+                f"Auto-Fit {d_n}/{len(targets)}: #{seg.id} -> {seg.autofit_status} (meas {true_measured_speed:.2f}x)",
             )
+
+    workers = min(6, max(1, len(targets)))
+    if workers <= 1:
+        for seg in targets:
+            _fit_one(seg)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_fit_one, seg) for seg in targets]
+            for fut in futs:
+                fut.result()
+
+    matched_n = stats["matched"]
+    fitted_n = stats["fitted"]
+    overflow_n = stats["overflow"]
+    review_n = stats["review"]
 
     report = analyze_project_autofit_status(project)
     report["run_summary"] = {

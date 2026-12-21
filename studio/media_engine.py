@@ -952,14 +952,18 @@ def render_media_with_progress(
     elif render_settings.trim_start > 0:
         target_duration = max(0.5, source_meta.duration - render_settings.trim_start)
 
-    # Determine video filters (scale / subtitles)
+    # Determine video filters (portrait-aware scale / subtitles)
     vf_parts: list[str] = []
     res_map = {"2160p": 2160, "1440p": 1440, "1080p": 1080, "720p": 720, "480p": 480}
-    target_h = res_map.get(render_settings.resolution, 0)
-    if target_h == 0 and int(profile_cfg.get("max_height", 0)) > 0:
-        target_h = int(profile_cfg["max_height"])
-    if target_h > 0 and (source_meta.height == 0 or source_meta.height > target_h):
-        vf_parts.append(f"scale=-2:{target_h}")
+    target_short = res_map.get(render_settings.resolution, 0)
+    if target_short == 0 and int(profile_cfg.get("max_height", 0)) > 0:
+        target_short = int(profile_cfg["max_height"])
+    src_w = int(source_meta.width or 0)
+    src_h = int(source_meta.height or 0)
+    is_portrait = src_h > src_w > 0
+    src_short = min(src_w, src_h) if (src_w > 0 and src_h > 0) else src_h
+    if target_short > 0 and (src_short == 0 or src_short > target_short):
+        vf_parts.append(f"scale={target_short}:-2" if is_portrait else f"scale=-2:{target_short}")
 
     if burn_subtitles and subtitle_ass_path and os.path.exists(subtitle_ass_path):
         escaped = _escape_ffmpeg_filter_path(subtitle_ass_path)
@@ -968,12 +972,17 @@ def render_media_with_progress(
     need_reencode = bool(vf_parts) or render_settings.fps != "original" or render_settings.trim_start > 0
     requested_codec = render_settings.video_codec
 
-    # Choose optimal encoder
+    # Choose optimal encoder — use lossless instant Stream Copy (-c:v copy) whenever zero video filters are needed!
     chosen_codec = "copy"
-    if requested_codec == "copy" and not need_reencode:
-        chosen_codec = "copy"
-    elif requested_codec == "auto" and not need_reencode and source_meta.video_codec in ("h264", "hevc"):
-        # Avoid unnecessary video re-encoding when compatible!
+    same_codec_copy = (
+        not need_reencode
+        and (
+            (requested_codec in ("auto", "copy") and source_meta.video_codec in ("h264", "hevc"))
+            or (requested_codec in ("h264_nvenc", "libx264") and source_meta.video_codec == "h264" and render_settings.profile in ("fast_preview", "balanced"))
+            or (requested_codec in ("hevc_nvenc", "libx265") and source_meta.video_codec == "hevc" and render_settings.profile in ("fast_preview", "balanced"))
+        )
+    )
+    if same_codec_copy:
         chosen_codec = "copy"
     else:
         if requested_codec in ("auto", "h264_nvenc"):
@@ -987,6 +996,8 @@ def render_media_with_progress(
 
     def _build_cmd(vcodec: str) -> list[str]:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-nostats", "-progress", "pipe:1"]
+        if vcodec != "copy":
+            cmd += ["-threads", "0"]
         if render_settings.trim_start > 0:
             cmd += ["-ss", str(render_settings.trim_start)]
         if render_settings.trim_end > render_settings.trim_start:

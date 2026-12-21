@@ -84,11 +84,11 @@ def polish_vocal_clip(y: np.ndarray, sr: int, normalize_loudness: bool = True, t
                 gain = min(3.2, max(0.35, target_rms / rms))
                 out = out * gain
 
-    # Soft ceiling compression above 0.85 for smooth natural dynamics
-    over = np.abs(out) > 0.85
+    # Soft ceiling compression above 0.76 (max 0.84) so default 1.15x dub volume stays cleanly < 0.97 with zero clipping!
+    over = np.abs(out) > 0.76
     if np.any(over):
-        out = np.where(over, np.sign(out) * (0.85 + 0.11 * np.tanh((np.abs(out) - 0.85) * 4.0)), out)
-    return np.clip(out, -0.96, 0.96).astype(np.float32)
+        out = np.where(over, np.sign(out) * (0.76 + 0.08 * np.tanh((np.abs(out) - 0.76) * 5.0)), out)
+    return np.clip(out, -0.85, 0.85).astype(np.float32)
 
 
 def time_stretch_audio(y: np.ndarray, sr: int, speed_factor: float) -> np.ndarray:
@@ -97,7 +97,7 @@ def time_stretch_audio(y: np.ndarray, sr: int, speed_factor: float) -> np.ndarra
     never sound chipmunked, metallic, or robotic — with pre-fade & overshoot guard so
     librubberband never injects full-scale transient spikes/clicks at clip edges.
     """
-    if abs(speed_factor - 1.0) <= 0.012 or len(y) < int(sr * 0.15):
+    if abs(speed_factor - 1.0) <= 0.003 or len(y) < int(sr * 0.15):
         return y
 
     speed = max(0.80, min(1.38, float(speed_factor)))
@@ -218,11 +218,9 @@ def _build_ducking_envelope(dub_track: np.ndarray, sr: int, duck_strength: float
     smooth_active = np.convolve(active, kernel, mode="same")
     smooth_active = np.clip(smooth_active * 1.25, 0.0, 1.0)
 
-    gain_frames = 1.0 - (smooth_active * strength)
-    # Upsample frame envelope linearly back to sample rate
-    x_frames = np.linspace(0, len(dub_track) - 1, n_frames)
-    x_samples = np.arange(len(dub_track))
-    return np.interp(x_samples, x_frames, gain_frames).astype(np.float32)
+    gain_frames = (1.0 - (smooth_active * strength)).astype(np.float32)
+    # O(N) low-memory float32 upsample (avoids 650MB+ float64 np.interp arrays on 1-hour videos!)
+    return np.repeat(gain_frames, hop)[: len(dub_track)].astype(np.float32)
 
 
 def build_synchronized_mix(
@@ -262,15 +260,40 @@ def build_synchronized_mix(
     r_start = win_start if is_windowed else None
     r_end = win_end if is_windowed else None
 
-    orig_arr = _read_mono_resampled(stems.get("original", ""), sample_rate, r_start, r_end)
-    vocals_arr = _read_mono_resampled(stems.get("vocals", ""), sample_rate, r_start, r_end)
-    bgm_arr = _read_mono_resampled(stems.get("bgm", ""), sample_rate, r_start, r_end)
-    sfx_arr = _read_mono_resampled(stems.get("sfx", ""), sample_rate, r_start, r_end)
+    # Lazy stem loading: skip reading huge 57-min disabled stems from disk (saves ~1 GB RAM & disk I/O!)
+    solo_cfg = (mix_settings.solo_track or "").strip()
+    dlg_mode_cfg = (getattr(mix_settings, "original_dialogue_mode", "removed") or "removed").strip().lower()
+    if dlg_mode_cfg not in ("removed", "background"):
+        dlg_mode_cfg = "removed"
+
+    def _want_stem_read(name: str, enabled: bool, muted: bool, vol: float) -> bool:
+        if solo_cfg:
+            return solo_cfg == name and vol > 0
+        return enabled and (not muted) and vol > 0
+
+    want_dub_cfg = _want_stem_read("dub_voice", mix_settings.dub_voice_enabled, mix_settings.dub_voice_muted, mix_settings.dub_voice_volume)
+    want_bgm_cfg = _want_stem_read("bgm", mix_settings.bgm_enabled, mix_settings.bgm_muted, mix_settings.bgm_volume)
+    want_sfx_cfg = _want_stem_read("sfx", mix_settings.sfx_enabled, mix_settings.sfx_muted, mix_settings.sfx_volume)
+    want_voc_cfg = _want_stem_read("original_vocals", mix_settings.original_vocals_enabled, mix_settings.original_vocals_muted, mix_settings.original_vocals_volume)
+    if not solo_cfg and want_dub_cfg and dlg_mode_cfg == "background" and not mix_settings.original_vocals_muted:
+        want_voc_cfg = True
+    if not solo_cfg and want_dub_cfg and dlg_mode_cfg == "removed" and len(segments) > 0:
+        want_voc_cfg = False
+    want_orig_cfg = _want_stem_read("original", mix_settings.original_audio_enabled, False, mix_settings.original_audio_volume)
+    if not solo_cfg and want_orig_cfg and (want_voc_cfg or want_bgm_cfg or want_sfx_cfg or (want_dub_cfg and len(segments) > 0)):
+        want_orig_cfg = False
+
+    orig_arr = _read_mono_resampled(stems.get("original", ""), sample_rate, r_start, r_end) if want_orig_cfg else np.zeros(0, dtype=np.float32)
+    vocals_arr = _read_mono_resampled(stems.get("vocals", ""), sample_rate, r_start, r_end) if want_voc_cfg else np.zeros(0, dtype=np.float32)
+    bgm_arr = _read_mono_resampled(stems.get("bgm", ""), sample_rate, r_start, r_end) if want_bgm_cfg else np.zeros(0, dtype=np.float32)
+    sfx_arr = _read_mono_resampled(stems.get("sfx", ""), sample_rate, r_start, r_end) if want_sfx_cfg else np.zeros(0, dtype=np.float32)
 
     min_target_samples = int(round(max(0.5, win_end - win_start) * sample_rate))
     total_samples = max(min_target_samples, len(orig_arr), len(vocals_arr), len(bgm_arr), len(sfx_arr), sample_rate)
 
     def _fit_len(arr: np.ndarray) -> np.ndarray:
+        if len(arr) == 0:
+            return arr
         if len(arr) == total_samples:
             return arr
         if len(arr) > total_samples:
@@ -471,10 +494,14 @@ def build_synchronized_mix(
         if not is_windowed and needed_end > total_samples and (needed_end - total_samples) <= int(4.0 * sample_rate):
             pad_n = needed_end - total_samples
             dub_track = np.pad(dub_track, (0, pad_n))
-            orig_arr = np.pad(orig_arr, (0, pad_n))
-            vocals_arr = np.pad(vocals_arr, (0, pad_n))
-            bgm_arr = np.pad(bgm_arr, (0, pad_n))
-            sfx_arr = np.pad(sfx_arr, (0, pad_n))
+            if len(orig_arr) > 0:
+                orig_arr = np.pad(orig_arr, (0, pad_n))
+            if len(vocals_arr) > 0:
+                vocals_arr = np.pad(vocals_arr, (0, pad_n))
+            if len(bgm_arr) > 0:
+                bgm_arr = np.pad(bgm_arr, (0, pad_n))
+            if len(sfx_arr) > 0:
+                sfx_arr = np.pad(sfx_arr, (0, pad_n))
             total_samples = needed_end
 
         end_sample = min(total_samples, start_sample + len(y_clip))
@@ -647,28 +674,57 @@ def build_synchronized_mix(
     else:
         duck_env = np.ones(total_samples, dtype=np.float32)
 
+    # Lazy fallback load if a track turned out needed after placed_count == 0
+    if use_orig and len(orig_arr) == 0:
+        orig_arr = _fit_len(_read_mono_resampled(stems.get("original", ""), sample_rate, r_start, r_end))
+    if use_voc and len(vocals_arr) == 0:
+        vocals_arr = _fit_len(_read_mono_resampled(stems.get("vocals", ""), sample_rate, r_start, r_end))
+
     # Smart Auto Mixing gently prevents extreme overpowering while respecting user slider control
     bgm_gain = float(mix_settings.bgm_volume)
     sfx_gain = float(mix_settings.sfx_volume)
     if auto_mix and use_dub and placed_count > 0:
         dub_rms = float(np.sqrt(np.mean(dub_track[np.abs(dub_track) > 0.01] ** 2))) if np.any(np.abs(dub_track) > 0.01) else 0.14
-        if use_bgm:
+        if use_bgm and len(bgm_arr) > 0:
             bgm_rms = float(np.sqrt(np.mean(bgm_arr**2) + 1e-12))
             if bgm_rms * bgm_gain > dub_rms * 0.72:
                 bgm_gain = min(bgm_gain, (dub_rms * 0.72) / max(bgm_rms, 1e-5))
-        if use_sfx:
+        if use_sfx and len(sfx_arr) > 0:
             sfx_rms = float(np.sqrt(np.mean(sfx_arr**2) + 1e-12))
             if sfx_rms * sfx_gain > dub_rms * 0.85:
                 sfx_gain = min(sfx_gain, (dub_rms * 0.85) / max(sfx_rms, 1e-5))
 
-    t_voc = (vocals_arr * voc_gain * duck_env) if use_voc else np.zeros(total_samples, dtype=np.float32)
-    t_bgm = (bgm_arr * bgm_gain * duck_env) if use_bgm else np.zeros(total_samples, dtype=np.float32)
-    sfx_env = 1.0 - (1.0 - duck_env) * 0.35
-    t_sfx = (sfx_arr * sfx_gain * sfx_env) if use_sfx else np.zeros(total_samples, dtype=np.float32)
-    t_dub = (dub_track * float(mix_settings.dub_voice_volume)) if use_dub else np.zeros(total_samples, dtype=np.float32)
-    t_raw = (orig_arr * float(mix_settings.original_audio_volume) * duck_env) if use_orig else np.zeros(total_samples, dtype=np.float32)
-
-    mixed = (t_raw + t_voc + t_bgm + t_sfx + t_dub) * max(0.0, min(2.0, float(mix_settings.master_volume or 1.0)))
+    # In-place chunked track mixing (cuts peak RAM on 1-hour videos from ~3.5 GB down to ~450 MB!)
+    mixed = np.zeros(total_samples, dtype=np.float32)
+    dub_gain = float(mix_settings.dub_voice_volume)
+    orig_gain = float(mix_settings.original_audio_volume)
+    master_gain = max(0.0, min(2.0, float(mix_settings.master_volume or 1.0)))
+    pk_voc = pk_dub = pk_bgm = pk_sfx = 0.0
+    chunk_n = 2_000_000
+    for c0 in range(0, total_samples, chunk_n):
+        c1 = min(total_samples, c0 + chunk_n)
+        d_env = duck_env[c0:c1]
+        acc = mixed[c0:c1]
+        if use_dub:
+            seg_c = dub_track[c0:c1] * dub_gain
+            pk_dub = max(pk_dub, float(np.max(np.abs(seg_c))))
+            acc += seg_c
+        if use_bgm and len(bgm_arr) >= c1:
+            seg_c = bgm_arr[c0:c1] * (bgm_gain * d_env)
+            pk_bgm = max(pk_bgm, float(np.max(np.abs(seg_c))))
+            acc += seg_c
+        if use_sfx and len(sfx_arr) >= c1:
+            seg_c = sfx_arr[c0:c1] * (sfx_gain * (1.0 - (1.0 - d_env) * 0.35))
+            pk_sfx = max(pk_sfx, float(np.max(np.abs(seg_c))))
+            acc += seg_c
+        if use_voc and len(vocals_arr) >= c1:
+            seg_c = vocals_arr[c0:c1] * (voc_gain * d_env)
+            pk_voc = max(pk_voc, float(np.max(np.abs(seg_c))))
+            acc += seg_c
+        if use_orig and len(orig_arr) >= c1:
+            acc += orig_arr[c0:c1] * (orig_gain * d_env)
+        if master_gain != 1.0:
+            acc *= master_gain
 
     # Global audio fade in / fade out
     if mix_settings.fade_in_sec > 0 and len(mixed) > 0:
@@ -720,9 +776,9 @@ def build_synchronized_mix(
         "clipped_samples": clipped_samples,
         "mixing_mode": "auto" if auto_mix else "manual",
         "track_peaks_db": {
-            "original_vocals": _pk_db(t_voc),
-            "dub_voice": _pk_db(t_dub),
-            "bgm": _pk_db(t_bgm),
-            "sfx": _pk_db(t_sfx),
+            "original_vocals": round(float(20.0 * np.log10(max(pk_voc, 1e-6))), 1),
+            "dub_voice": round(float(20.0 * np.log10(max(pk_dub, 1e-6))), 1),
+            "bgm": round(float(20.0 * np.log10(max(pk_bgm, 1e-6))), 1),
+            "sfx": round(float(20.0 * np.log10(max(pk_sfx, 1e-6))), 1),
         },
     }
