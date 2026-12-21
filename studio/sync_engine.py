@@ -100,7 +100,7 @@ def time_stretch_audio(y: np.ndarray, sr: int, speed_factor: float) -> np.ndarra
     if abs(speed_factor - 1.0) <= 0.003 or len(y) < int(sr * 0.15):
         return y
 
-    speed = max(0.80, min(1.38, float(speed_factor)))
+    speed = max(0.80, min(2.05, float(speed_factor)))
     in_peak = float(np.max(np.abs(y))) if len(y) else 0.5
     # Pre-fade edges gently & add 15ms zero-padding so rubberband sees smooth onset/release
     y_in = _apply_short_edge_fades(y.astype(np.float32), sr, fade_ms=10)
@@ -132,8 +132,8 @@ def time_stretch_audio(y: np.ndarray, sr: int, speed_factor: float) -> np.ndarra
             trim_n = max(0, int(round(pad_n / speed)))
             if len(y_out) > trim_n * 3:
                 y_out = y_out[trim_n:-trim_n]
-            # Softly clamp any rubberband phase-reconstruction transient spike above original peak * 1.15
-            ceil_pk = min(0.92, max(0.30, in_peak * 1.15))
+            # Softly clamp any rubberband phase-reconstruction transient spike above original peak * 1.08
+            ceil_pk = min(0.90, max(0.05, in_peak * 1.08))
             over = np.abs(y_out) > ceil_pk
             if np.any(over):
                 y_out = np.where(
@@ -307,9 +307,11 @@ def build_synchronized_mix(
 
     dub_track = np.zeros(total_samples, dtype=np.float32)
     global_off = mix_settings.global_offset_ms / 1000.0
-    preset_caps = {"natural": 1.05, "balanced": 1.10, "maximum": 1.15}
-    preset_cap = preset_caps.get((getattr(mix_settings, "autofit_preset", "maximum") or "maximum").lower(), 1.15)
-    max_spd = max(1.04, min(preset_cap, float(mix_settings.max_speed_factor or preset_cap)))
+    preset_caps = {"natural": 1.05, "balanced": 1.10, "maximum": 1.15, "timeline_lock": 1.85}
+    preset_key = (getattr(mix_settings, "autofit_preset", "timeline_lock") or "timeline_lock").lower()
+    is_timeline_lock = preset_key == "timeline_lock"
+    preset_cap = preset_caps.get(preset_key, 1.85)
+    max_spd = preset_cap if is_timeline_lock else max(1.04, min(preset_cap, float(mix_settings.max_speed_factor or preset_cap)))
     min_spd = max(0.84, min(0.98, float(mix_settings.min_speed_factor)))
     safety_margin_sec = max(0.03, min(0.40, float(getattr(mix_settings, "autofit_safety_margin_ms", 80) or 80) / 1000.0))
 
@@ -487,11 +489,32 @@ def build_synchronized_mix(
                     overlap_warnings += 1
                     overflow_segment_ids.append(seg.id)
 
+        # DRIFT-AWARE TIMELINE LOCK RECOVERY:
+        # When timeline_lock + auto sync is active, dynamically compress any clip that still exceeds
+        # its remaining window before the next dialogue (or video end) so drift NEVER snowballs to +450s!
+        placed_sec_now = (start_sample / float(sample_rate)) + win_start
+        if is_timeline_lock and mix_settings.sync_mode == "auto" and not is_true_multi_overlap:
+            hard_limit_sec = min(nxt_start - safety_margin_sec, full_dur - 0.05) if has_next else max(placed_sec_now + 0.35, full_dur - 0.05)
+            eff_rem_win = max(0.32, hard_limit_sec - placed_sec_now)
+            cur_len_sec = len(y_clip) / float(sample_rate)
+            if cur_len_sec > eff_rem_win + 0.02:
+                # Allow up to 2.00x emergency total speed when drift is building up so timeline stays locked!
+                emergency_cap = 2.00 if (placed_sec_now - seg_start) > 0.30 else 1.85
+                rem_budget = emergency_cap / max(1.0, actual_spd)
+                if rem_budget > 1.05:
+                    extra_spd = min(rem_budget, (cur_len_sec / eff_rem_win) * 1.01)
+                    if extra_spd > 1.05:
+                        y_st2 = time_stretch_audio(y_clip, sample_rate, extra_spd)
+                        if len(y_st2) > int(sample_rate * 0.15) and len(y_st2) < len(y_clip):
+                            actual_spd = round(actual_spd * (len(y_clip) / float(len(y_st2))), 3)
+                            y_clip = _apply_short_edge_fades(y_st2, sample_rate, fade_ms=8)
+                            was_stretched = True
+
         final_clip_dur = round(len(y_clip) / float(sample_rate), 4)
 
-        # Preserve original video duration cleanly (only extend final tail <= 4s if unwindowed final clip)
+        # Strictly preserve original video duration! Only allow tiny <=0.5s fade tail on the very final clip.
         needed_end = start_sample + len(y_clip)
-        if not is_windowed and needed_end > total_samples and (needed_end - total_samples) <= int(4.0 * sample_rate):
+        if not is_windowed and not has_next and needed_end > total_samples and (needed_end - total_samples) <= int(0.5 * sample_rate):
             pad_n = needed_end - total_samples
             dub_track = np.pad(dub_track, (0, pad_n))
             if len(orig_arr) > 0:
@@ -504,11 +527,15 @@ def build_synchronized_mix(
                 sfx_arr = np.pad(sfx_arr, (0, pad_n))
             total_samples = needed_end
 
-        end_sample = min(total_samples, start_sample + len(y_clip))
-        if start_sample < total_samples and end_sample > start_sample:
-            dub_track[start_sample:end_sample] += y_clip[: end_sample - start_sample]
-            last_dub_end_sample = max(last_dub_end_sample, end_sample)
-            placed_count += 1
+        if start_sample >= total_samples:
+            # Never emit negative adjusted_duration when a strict preset runs past video end!
+            end_sample = start_sample
+        else:
+            end_sample = min(total_samples, start_sample + len(y_clip))
+            if end_sample > start_sample:
+                dub_track[start_sample:end_sample] += y_clip[: end_sample - start_sample]
+                last_dub_end_sample = max(last_dub_end_sample, end_sample)
+                placed_count += 1
 
         audio_start_sec = round((start_sample / float(sample_rate)) + win_start, 4)
         audio_end_sec = round((end_sample / float(sample_rate)) + win_start, 4)

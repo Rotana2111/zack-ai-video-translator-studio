@@ -35,6 +35,7 @@ from studio.sync_engine import _apply_short_edge_fades, polish_vocal_clip, time_
 log = get_logger("autofit")
 
 AUTOFIT_PRESETS: dict[str, dict[str, Any]] = {
+    "timeline_lock": {"label": "Timeline Lock (Fit Video · Auto)", "max_speed": 1.85, "max_native_rate_pct": 40},
     "natural": {"label": "Natural (Max 1.05x)", "max_speed": 1.05, "max_native_rate_pct": 6},
     "balanced": {"label": "Balanced (Max 1.10x)", "max_speed": 1.10, "max_native_rate_pct": 10},
     "maximum": {"label": "Maximum (Max 1.15x)", "max_speed": 1.15, "max_native_rate_pct": 14},
@@ -48,8 +49,8 @@ _KHMER_CONNECTOR_SPLIT = re.compile(
 
 
 def get_autofit_preset_config(preset: str | None) -> dict[str, Any]:
-    key = (preset or "maximum").strip().lower()
-    return AUTOFIT_PRESETS.get(key, AUTOFIT_PRESETS["maximum"])
+    key = (preset or "timeline_lock").strip().lower()
+    return AUTOFIT_PRESETS.get(key, AUTOFIT_PRESETS["timeline_lock"])
 
 
 # ---------------------------------------------------------------------------
@@ -623,10 +624,11 @@ def autofit_project_segments(
                 cur_dur = baseline_speech_dur
 
         # Step C: Smart measured native TTS rate + Khmer phrase segmentation
-        # Only perform network Edge-TTS regen when ratio is in the natural sweet spot (1.045x..2.25x):
-        # tiny <=4.5% nudges and impossible >2.25x overflows finish locally in ~10ms via Rubberband!
+        # Only perform network Edge-TTS regen when ratio is in the natural sweet spot:
+        # tiny <=4.5% nudges and extreme impossible overflows finish locally in ~10ms via Rubberband!
         need_ratio = cur_dur / max(0.25, avail_dur)
-        if cur_dur > avail_dur + 0.015 and mix.autofit_allow_tts_regen and cur_text and (1.045 < need_ratio <= 2.25):
+        max_regen_ratio = 4.5 if (mix.autofit_preset or "").lower() == "timeline_lock" else 2.25
+        if cur_dur > avail_dur + 0.015 and mix.autofit_allow_tts_regen and cur_text and (1.045 < need_ratio <= max_regen_ratio):
             res = resolve_and_validate_segment(project, seg, settings, templates_map, single_voice_speaker=single_spk)
             if res.valid and res.selected_engine == "edge_tts":
                 needed_pct = int(round((need_ratio - 1.0) * 100.0))

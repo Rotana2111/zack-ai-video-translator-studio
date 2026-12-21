@@ -1933,15 +1933,16 @@ window.StudioViews = (function () {
       <!-- Khmer Auto-Fit Speech Duration & Timeline Preview Studio -->
       <details class="studio-card" style="padding:10px 13px;margin-top:10px;" open>
         <summary style="cursor:pointer;font-weight:700;font-size:13px;">
-          ⏱ Auto-Fit Long Khmer Speech to Video Timing (${(m.autofit_preset || "maximum").toUpperCase()} · ≤${m.autofit_preset === "natural" ? "1.05x" : m.autofit_preset === "balanced" ? "1.10x" : "1.15x"})
+          ⏱ Auto-Fit Long Khmer Speech to Video Timing (${(m.autofit_preset || "timeline_lock") === "timeline_lock" ? "TIMELINE LOCK · Fit Video" : `${(m.autofit_preset || "maximum").toUpperCase()} · ≤${m.autofit_preset === "natural" ? "1.05x" : m.autofit_preset === "balanced" ? "1.10x" : "1.15x"}`})
         </summary>
         <div style="margin-top:10px;">
           <div class="toolbar" style="margin-bottom:8px;">
             <div class="toolbar-group" style="gap:6px;">
-              <select id="af-preset" class="compact-select" title="Maximum allowed combined speech speed">
+              <select id="af-preset" class="compact-select" title="Choose Timeline Lock to keep long Khmer videos locked to exact scene timestamps">
+                <option value="timeline_lock" ${(m.autofit_preset || "timeline_lock") === "timeline_lock" ? "selected" : ""}>⚡ Timeline Lock (Fit Video · Recommended)</option>
                 <option value="natural" ${m.autofit_preset === "natural" ? "selected" : ""}>Natural (Max 1.05x)</option>
                 <option value="balanced" ${m.autofit_preset === "balanced" ? "selected" : ""}>Balanced (Max 1.10x)</option>
-                <option value="maximum" ${(m.autofit_preset || "maximum") === "maximum" ? "selected" : ""}>Maximum (Max 1.15x)</option>
+                <option value="maximum" ${m.autofit_preset === "maximum" ? "selected" : ""}>Maximum (Max 1.15x)</option>
               </select>
               <span class="small muted">Margin(ms):</span>
               <input type="number" id="af-margin" min="20" max="400" step="10" value="${m.autofit_safety_margin_ms ?? 80}" style="width:62px;height:30px;" title="Safety gap before next speaker (ms)" />
@@ -2380,6 +2381,15 @@ window.StudioViews = (function () {
               <option value="background" ${m.original_dialogue_mode === "background" ? "selected" : ""}>Mode B: Original Voice Soft Background</option>
             </select>
           </div>
+          <div class="field" style="margin-bottom:8px;">
+            <label>Khmer Audio Timeline Fit</label>
+            <select id="ex-af-preset">
+              <option value="timeline_lock" ${(m.autofit_preset || "timeline_lock") === "timeline_lock" ? "selected" : ""}>⚡ Timeline Lock (Fit Video · 0s Drift)</option>
+              <option value="maximum" ${m.autofit_preset === "maximum" ? "selected" : ""}>Strict Maximum (Max 1.15x)</option>
+              <option value="balanced" ${m.autofit_preset === "balanced" ? "selected" : ""}>Strict Balanced (Max 1.10x)</option>
+              <option value="natural" ${m.autofit_preset === "natural" ? "selected" : ""}>Strict Natural (Max 1.05x)</option>
+            </select>
+          </div>
           <label class="toggle-line"><span>Original Voice</span><input type="checkbox" id="ex-ov" ${m.original_vocals_enabled ? "checked" : ""} /></label>
           <label class="toggle-line"><span>Translated AI Voice</span><input type="checkbox" id="ex-dub" ${m.dub_voice_enabled ? "checked" : ""} /></label>
           <label class="toggle-line"><span>Background Music (BGM)</span><input type="checkbox" id="ex-bgm" ${m.bgm_enabled ? "checked" : ""} /></label>
@@ -2440,16 +2450,20 @@ window.StudioViews = (function () {
 
     const collectMix = () => {
       const dm = document.getElementById("ex-dlg-mode").value;
+      const afp = document.getElementById("ex-af-preset")?.value || p.audio_mix.autofit_preset || "timeline_lock";
+      const spdMap = { timeline_lock: 1.85, maximum: 1.15, balanced: 1.10, natural: 1.05 };
       return {
         ...p.audio_mix,
         original_dialogue_mode: dm,
+        autofit_preset: afp,
+        max_speed_factor: spdMap[afp] || 1.85,
         original_vocals_enabled: dm === "background" ? true : document.getElementById("ex-ov").checked,
         sfx_enabled: document.getElementById("ex-sfx").checked,
         bgm_enabled: document.getElementById("ex-bgm").checked,
         dub_voice_enabled: document.getElementById("ex-dub").checked,
       };
     };
-    ["ex-dlg-mode", "ex-ov", "ex-dub", "ex-bgm", "ex-sfx"].forEach((id) => {
+    ["ex-dlg-mode", "ex-af-preset", "ex-ov", "ex-dub", "ex-bgm", "ex-sfx"].forEach((id) => {
       const cb = document.getElementById(id);
       if (cb) cb.onchange = () => A().saveProjectConfig({ audio_mix: collectMix() });
     });

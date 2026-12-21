@@ -211,9 +211,9 @@ class AudioMixSettings(BaseModel):
     bgm_loop_enabled: bool = False
     separation_model: str = "auto"  # auto | hdemucs_neural | spectral_hpss
     sync_mode: str = "auto"  # auto | manual | none
-    max_speed_factor: float = 1.15
+    max_speed_factor: float = 1.85
     min_speed_factor: float = 0.90
-    autofit_preset: str = "maximum"  # natural (1.05x) | balanced (1.10x) | maximum (1.15x)
+    autofit_preset: str = "timeline_lock"  # timeline_lock (Fit Video) | natural (1.05x) | balanced (1.10x) | maximum (1.15x)
     autofit_safety_margin_ms: int = 80
     autofit_allow_gap_extension: bool = True
     autofit_allow_tts_regen: bool = True

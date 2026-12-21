@@ -722,9 +722,37 @@ def _dedupe_overlapping_segments(segments: list[Segment]) -> list[Segment]:
                 continue
         kept.append(seg)
 
-    for i, s in enumerate(kept, start=1):
+    # Guard against Whisper dumping an entire multi-sentence opening paragraph into a tiny 1-2s segment
+    # whose tail is immediately repeated verbatim by the following 1-5 segments!
+    cleaned: list[Segment] = []
+    for idx, seg in enumerate(kept):
+        dur = max(0.2, seg.end - seg.start)
+        norm = _normalize_for_dedupe(seg.original_text)
+        cjk_n = len(re.findall(r"[\u4e00-\u9fff]", norm))
+        too_dense = (cjk_n / dur > 14.0 and cjk_n >= 22) or (len(norm) / dur > 34.0 and len(norm) >= 55)
+        if too_dense and idx + 1 < len(kept):
+            look_norms = [_normalize_for_dedupe(k.original_text) for k in kept[idx + 1 : idx + 6]]
+            first_match_pos = None
+            matched_chars = 0
+            for ln in look_norms:
+                if len(ln) >= 5:
+                    pos = seg.original_text.find(ln[:6])
+                    if pos >= 0:
+                        matched_chars += len(ln)
+                        if first_match_pos is None or pos < first_match_pos:
+                            first_match_pos = pos
+            if matched_chars >= len(norm) * 0.40 and first_match_pos is not None:
+                trimmed = seg.original_text[:first_match_pos].strip(" ,，。、;；:：")
+                if len(_normalize_for_dedupe(trimmed)) >= 2:
+                    seg.original_text = trimmed
+                    seg.source_text_hash = compute_text_hash(trimmed)
+                    cleaned.append(seg)
+                continue
+        cleaned.append(seg)
+
+    for i, s in enumerate(cleaned, start=1):
         s.id = i
-    return kept
+    return cleaned
 
 
 # ---------------------------------------------------------------------------

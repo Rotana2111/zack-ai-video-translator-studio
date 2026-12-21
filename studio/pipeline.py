@@ -572,10 +572,12 @@ class PipelineManager:
             # 1B. Automatically run measured Khmer Auto-Fit before mixing when sync_mode == 'auto'
             if project.audio_mix.dub_voice_enabled and project.audio_mix.sync_mode == "auto":
                 status_pre = analyze_project_autofit_status(project)
+                preset_now = (project.audio_mix.autofit_preset or "timeline_lock").lower()
                 need_fit_ids = [
                     r["segment_id"]
                     for r in status_pre.get("segments", [])
-                    if r["status"] == "OVERFLOW" and not r.get("has_adjusted_audio")
+                    if r["status"] == "OVERFLOW"
+                    and (not r.get("has_adjusted_audio") or (preset_now == "timeline_lock" and float(r.get("playback_speed") or 1.0) <= 1.20))
                 ]
                 if need_fit_ids:
                     self._update_job(

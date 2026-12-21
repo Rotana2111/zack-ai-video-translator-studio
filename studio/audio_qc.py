@@ -560,11 +560,20 @@ def verify_exported_media_sync(
         except Exception:
             exported_video_dur = float(project.video.duration or 0.0)
 
+    source_video_dur = float(project.video.duration or 0.0)
     duration_diff = round(abs(exported_audio_dur - exported_video_dur), 3) if exported_video_dur > 0 else 0.0
+    source_duration_diff = round(abs(exported_audio_dur - source_video_dur), 3) if source_video_dur > 0 else 0.0
     failures: list[dict[str, Any]] = []
 
     if exported_audio_dur <= 0.1:
         failures.append({"code": "empty_exported_audio", "detail": "Reopened exported file has 0s audio stream."})
+    if source_video_dur > 2.0 and source_duration_diff > 2.5:
+        failures.append(
+            {
+                "code": "exported_duration_mismatch",
+                "detail": f"Exported audio duration ({exported_audio_dur:.2f}s) deviates from original video duration ({source_video_dur:.2f}s) by {source_duration_diff:.2f}s.",
+            }
+        )
 
     # Reopen and decode the ACTUAL exported audio track into mono 8kHz (2.5x faster & 50% less RAM on 1-hour videos!)
     y_exp = np.zeros(0, dtype=np.float32)
@@ -590,13 +599,27 @@ def verify_exported_media_sync(
     silent_failures: list[int] = []
     text_mismatch_failures: list[int] = []
     beyond_export_failures: list[int] = []
+    dropped_segment_failures: list[int] = []
+    drifts_sec: list[float] = []
 
     prev_rec: dict[str, Any] | None = None
     for rec in schedule:
         sid = int(rec["segment_id"])
         a_start = float(rec.get("audio_start", 0.0))
         a_end = float(rec.get("audio_end", 0.0))
+        orig_start = float(rec.get("start_time", a_start))
+        drifts_sec.append(round(abs(a_start - orig_start), 3))
         seg = segs_by_id.get(sid)
+
+        if a_end <= a_start + 0.01:
+            dropped_segment_failures.append(sid)
+            failures.append(
+                {
+                    "code": "dropped_segment",
+                    "segment_id": sid,
+                    "detail": f"Segment #{sid} was dropped or truncated to 0s ({a_start:.2f}s-{a_end:.2f}s).",
+                }
+            )
 
         # 1. Verify no accidental overlap with previous scheduled segment
         if prev_rec is not None:
@@ -667,12 +690,26 @@ def verify_exported_media_sync(
 
         prev_rec = rec
 
+    max_drift_sec = round(max(drifts_sec), 3) if drifts_sec else 0.0
+    median_drift_sec = round(sorted(drifts_sec)[len(drifts_sec) // 2], 3) if drifts_sec else 0.0
+    severe_drift = bool(len(drifts_sec) >= 5 and median_drift_sec > 2.5)
+    if severe_drift:
+        failures.append(
+            {
+                "code": "severe_timeline_drift",
+                "detail": f"Severe cumulative timeline drift detected: median={median_drift_sec:.2f}s, max={max_drift_sec:.2f}s. Switch Auto-Fit preset to 'Timeline Lock (Fit Video)'.",
+            }
+        )
+
     passed = (
         exported_audio_dur > 0.1
+        and (source_video_dur <= 2.0 or source_duration_diff <= 2.5)
         and len(overlap_failures) == 0
         and len(beyond_export_failures) == 0
+        and len(dropped_segment_failures) == 0
         and len(silent_failures) == 0
         and len(text_mismatch_failures) == 0
+        and not severe_drift
     )
 
     return {
@@ -680,11 +717,16 @@ def verify_exported_media_sync(
         "exported_file": str(p),
         "exported_audio_duration": exported_audio_dur,
         "exported_video_duration": exported_video_dur,
+        "source_video_duration": source_video_dur,
         "duration_diff_sec": duration_diff,
+        "source_duration_diff_sec": source_duration_diff,
+        "median_drift_sec": median_drift_sec,
+        "max_drift_sec": max_drift_sec,
         "verified_segments": len(schedule),
         "overlap_failures": overlap_failures,
         "overflow_failures": overflow_failures,
         "beyond_export_failures": beyond_export_failures,
+        "dropped_segment_failures": dropped_segment_failures,
         "silent_segment_failures": silent_failures,
         "text_mismatch_failures": text_mismatch_failures,
         "failures": failures,
