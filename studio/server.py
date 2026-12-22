@@ -98,12 +98,14 @@ from studio.project_manager import (
 )
 from studio.speaker_engine import (
     add_manual_speaker,
+    analyze_single_speaker_voice,
     assign_distinct_speaker_voices,
     build_review_summary,
     delete_speaker_profile,
     diarize_and_match_speakers,
     merge_speaker_profiles,
     recompute_speaker_stats,
+    reset_speaker_assignment,
     split_speaker_profile,
 )
 from studio.subtitle_engine import generate_ass, generate_srt, generate_vtt, write_project_subtitles
@@ -1214,7 +1216,7 @@ def api_merge_speakers(project_id: str, req: MergeSpeakersReq):
 
 
 @app.post("/api/projects/{project_id}/speakers/rediarize")
-def api_rediarize(project_id: str, req: RediarizeReq):
+def api_rediarize(project_id: str, req: RediarizeReq, force_unlock: bool = Query(False)):
     proj = _require_project(project_id)
     if not proj.segments:
         raise HTTPException(status_code=400, detail="Transcribe video first.")
@@ -1226,14 +1228,82 @@ def api_rediarize(project_id: str, req: RediarizeReq):
     if not vocals.exists() and proj.video.source_path:
         extract_audio_wav(proj.video.source_path, vocals, 16000, 1)
 
+    eff_engine = proj.default_tts_engine or settings.default_tts_engine or "edge_tts"
     proj.segments, proj.speakers = diarize_and_match_speakers(
         vocals_wav_path=vocals,
         segments=proj.segments,
         voices_dir=folders["voices"],
         target_language=proj.target_language,
-        preferred_engine=settings.voxcpm2_prefer_engine,
+        preferred_engine=eff_engine,
         num_speakers=req.num_speakers,
+        existing_speakers=proj.speakers or None,
+        preserve_locked=not force_unlock,
+        project_id=proj.id,
+        project_dir=proj.project_dir,
+        video_fingerprint=proj.video_fingerprint,
+        audio_fingerprint=proj.audio_fingerprint,
     )
+    recompute_speaker_stats(proj)
+    if proj.characters:
+        build_scenes_and_characters(proj, analyze_visuals=False)
+    save_project(proj)
+    return proj.model_dump()
+
+
+class LockSpeakerReq(BaseModel):
+    locked: bool = True
+
+
+@app.post("/api/projects/{project_id}/speakers/{speaker_id}/analyze")
+def api_analyze_speaker(project_id: str, speaker_id: str):
+    """Run deep multi-feature acoustic voice analysis (F0, F1/F2/F3, VTL, HNR, H1-H2, VAD) on one speaker."""
+    proj = _require_project(project_id)
+    folders = ensure_project_folders(Path(proj.project_dir))
+    audio_src = folders["audio"] / "vocals.wav"
+    if not audio_src.exists():
+        audio_src = folders["audio"] / "original_16k.wav"
+    if not audio_src.exists() and proj.video.source_path:
+        extract_audio_wav(proj.video.source_path, audio_src, 16000, 1)
+    if not audio_src.exists():
+        raise HTTPException(status_code=400, detail="Original audio not available for analysis.")
+    try:
+        res = analyze_single_speaker_voice(proj, speaker_id, audio_src)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    save_project(proj)
+    return {"result": res, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/speakers/{speaker_id}/lock")
+def api_lock_speaker(project_id: str, speaker_id: str, req: LockSpeakerReq):
+    """Persistently lock or unlock a speaker's confirmed voice profile & TTS assignment."""
+    proj = _require_project(project_id)
+    spk = next((s for s in proj.speakers if s.speaker_id == speaker_id), None)
+    if not spk:
+        raise HTTPException(status_code=404, detail="Speaker not found.")
+    spk.locked = bool(req.locked)
+    if spk.locked:
+        spk.manual_override = True
+        spk.needs_review = False
+    for ch in (proj.characters or []):
+        if spk.speaker_id in (ch.speaker_ids or []) or ch.primary_speaker_id == spk.speaker_id:
+            ch.locked = spk.locked
+    recompute_speaker_stats(proj)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/speakers/{speaker_id}/reset")
+def api_reset_speaker(project_id: str, speaker_id: str):
+    """Reset a speaker's manual override & lock back to detected voice profile and re-match Voice Library."""
+    proj = _require_project(project_id)
+    settings = load_settings()
+    eff_engine = proj.default_tts_engine or settings.default_tts_engine or "edge_tts"
+    spk = reset_speaker_assignment(proj, speaker_id, preferred_engine=eff_engine)
+    if not spk:
+        raise HTTPException(status_code=404, detail="Speaker not found.")
+    if proj.characters:
+        build_scenes_and_characters(proj, analyze_visuals=False)
     save_project(proj)
     return proj.model_dump()
 

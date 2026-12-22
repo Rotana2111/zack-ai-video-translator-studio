@@ -643,6 +643,47 @@ def pick_library_character_for_speaker(target_lang: str, gender: str, same_gende
     return pool[same_gender_index % len(pool)]
 
 
+_CHAR_ECAPA_CACHE: dict[str, Any] = {}
+
+
+def _get_character_ecapa_embedding(char: dict[str, Any]):
+    """Lazily compute and cache a 192-dim ECAPA-TDNN embedding from a library character's reference or preview WAV."""
+    cid = str(char.get("id") or "")
+    if not cid:
+        return None
+    if cid in _CHAR_ECAPA_CACHE:
+        return _CHAR_ECAPA_CACHE[cid]
+
+    wav_cand = None
+    for key in ("reference_audio_path", "preview_audio_path"):
+        p = str(char.get(key) or "")
+        if p and os.path.exists(p):
+            wav_cand = p
+            break
+    if not wav_cand:
+        cand = VOICE_PREVIEWS_DIR / f"{cid}_edge_tts.wav"
+        if cand.exists():
+            wav_cand = str(cand)
+    if not wav_cand:
+        _CHAR_ECAPA_CACHE[cid] = None
+        return None
+
+    try:
+        import numpy as np
+        import soundfile as sf
+        from studio.voice_analyzer import extract_ecapa_embedding
+
+        y, sr = sf.read(wav_cand, dtype="float32")
+        if y.ndim > 1:
+            y = np.mean(y, axis=1)
+        emb = extract_ecapa_embedding(y, sr)
+        _CHAR_ECAPA_CACHE[cid] = emb
+        return emb
+    except Exception:
+        _CHAR_ECAPA_CACHE[cid] = None
+        return None
+
+
 def match_best_character_for_speaker(
     target_lang: str,
     gender: str,
@@ -650,34 +691,49 @@ def match_best_character_for_speaker(
     voice_characteristics: dict[str, Any] | None = None,
     used_character_ids: set[str] | None = None,
     preferred_style: str = "",
+    speaker_embedding: list[float] | None = None,
 ) -> tuple[dict[str, Any] | None, float, str]:
     """
-    Intelligently score all Voice Library characters for a detected speaker using:
-      - Strict gender presentation compatibility (never returns opposite gender!)
-      - Target language compatibility
-      - Voice pitch register & tonal brightness similarity
-      - Speaking style & quality (cloned/favorite bonus)
-      - Uniqueness across speakers in the same video
+    Multi-Feature Voice Profile Matcher scoring all 7 acoustic & stylistic dimensions:
+      1. Strict voice presentation compatibility (never returns opposite gender!)
+      2. Target language compatibility & speaker uniqueness
+      3. Pitch range similarity (F0 median & range)
+      4. Vocal resonance & tone (VTL cm, brightness, chest/head resonance)
+      5. Age-like vocal characteristics (youthful / adult / mature)
+      6. Speaking speed alignment (words/sec vs rate_percent & delivery style)
+      7. Emotional delivery & ECAPA-TDNN neural voice similarity
     Returns (best_character_or_None, match_score_0_to_1, recommendation_note).
     """
     if gender not in ("female", "male"):
         return (
             None,
             0.0,
-            "Voice gender presentation is uncertain — confirm Female/Male or clone the original speaker with VoxCPM2.",
+            "Voice presentation is uncertain — confirm Masculine/Feminine/Neutral or clone original voice with VoxCPM2.",
         )
 
     used = used_character_ids or set()
     vc = voice_characteristics or {}
     brightness = str(vc.get("brightness", "balanced")).lower()
+    resonance = str(vc.get("resonance", "")).lower()
+    age_profile = str(vc.get("vocal_age_profile", "adult")).lower()
+    avg_wps = float(vc.get("avg_wps", 2.6) or 2.6)
+    dom_emotion = str(vc.get("dominant_emotion", "neutral")).lower()
     style_hint = (preferred_style or str(vc.get("estimated_style", ""))).lower()
+
+    spk_emb_arr = None
+    if speaker_embedding and len(speaker_embedding) >= 128:
+        import numpy as np
+
+        v = np.asarray(speaker_embedding, dtype=np.float32)
+        nrm = float(np.linalg.norm(v))
+        if nrm > 1e-6:
+            spk_emb_arr = v / nrm
 
     # Strictly filter to compatible gender presentation first
     same_lang_pool = list_characters(language=target_lang, gender=gender, sort_by="alpha")
     pool = same_lang_pool
     fallback_lang_used = False
     if not pool:
-        # Check if any compatible-gender characters exist in other languages
         pool = list_characters(gender=gender, sort_by="alpha")
         fallback_lang_used = True
 
@@ -691,51 +747,87 @@ def match_best_character_for_speaker(
     scored: list[tuple[float, dict[str, Any]]] = []
     for c in pool:
         score = 50.0
-        # Language match bonus
+        c_name = str(c.get("name", "")).lower()
+        c_style = str(c.get("speaking_style", "")).lower()
+        c_desc = str(c.get("description", "")).lower()
+        c_emo = str(c.get("emotion", "")).lower()
+        c_tags = " ".join(str(t).lower() for t in (c.get("tags") or []))
+        c_blob = f"{c_name} {c_style} {c_desc} {c_emo} {c_tags}"
+
+        # 1. Language match & speaker uniqueness
         if c.get("language") == target_lang:
             score += 25.0
-        # Uniqueness: strongly prefer unused characters so every speaker is distinguishable
         if c["id"] in used:
             score -= 60.0
-        # Pitch register similarity
+
+        # 2. Pitch range similarity
         c_pitch = int(c.get("pitch_hz", 0))
         if avg_pitch_hz > 0:
             if gender == "female":
-                # Higher female pitch (>220Hz) favors brighter/youthful/positive-pitch characters
-                want_bright = avg_pitch_hz >= 220.0
-                if want_bright and (c_pitch >= 0 or "young" in c["name"].lower() or "bright" in c.get("description", "").lower()):
-                    score += 10.0
-                elif not want_bright and (c_pitch <= 0 or "warm" in c["name"].lower() or "documentary" in c.get("speaking_style", "").lower()):
-                    score += 10.0
+                want_bright = avg_pitch_hz >= 225.0
+                if want_bright and (c_pitch >= 0 or any(k in c_blob for k in ("young", "bright", "sweet", "energetic"))):
+                    score += 9.0
+                elif not want_bright and (c_pitch <= 0 or any(k in c_blob for k in ("warm", "calm", "documentary", "mature", "alto"))):
+                    score += 9.0
             else:
-                # Deeper male pitch (<118Hz) favors deep/hero/documentary/negative-pitch characters
-                want_deep = avg_pitch_hz <= 118.0
-                if want_deep and (c_pitch <= 0 or "deep" in c.get("description", "").lower() or "hero" in c["name"].lower() or "documentary" in c.get("speaking_style", "").lower()):
-                    score += 10.0
-                elif not want_deep and (c_pitch >= 0 or "natural" in c["name"].lower() or "friendly" in c.get("speaking_style", "").lower()):
-                    score += 10.0
+                want_deep = avg_pitch_hz <= 128.0
+                if want_deep and (c_pitch <= 0 or any(k in c_blob for k in ("deep", "hero", "documentary", "serious", "elder"))):
+                    score += 9.0
+                elif not want_deep and (c_pitch >= 0 or any(k in c_blob for k in ("natural", "friendly", "energetic", "young"))):
+                    score += 9.0
 
-        # Tonal brightness / style alignment
-        c_style = str(c.get("speaking_style", "")).lower()
-        c_desc = str(c.get("description", "")).lower()
-        if style_hint and (style_hint in c_style or style_hint in c_desc):
-            score += 8.0
-        if brightness == "bright" and any(k in c_desc or k in c_style for k in ("energetic", "friendly", "youth", "bright")):
+        # 3. Vocal resonance & tone alignment
+        if "deep" in resonance and any(k in c_blob for k in ("deep", "documentary", "serious", "dramatic", "warm")):
             score += 6.0
-        elif brightness == "warm" and any(k in c_desc or k in c_style for k in ("warm", "calm", "deep", "story", "documentary")):
+        elif "warm" in resonance and any(k in c_blob for k in ("warm", "story", "calm", "natural")):
+            score += 5.0
+        elif "bright" in resonance and any(k in c_blob for k in ("bright", "friendly", "energetic", "news")):
+            score += 5.0
+        if brightness == "bright" and any(k in c_blob for k in ("energetic", "friendly", "youth", "bright")):
+            score += 5.0
+        elif brightness == "warm" and any(k in c_blob for k in ("warm", "calm", "deep", "story", "documentary")):
+            score += 5.0
+
+        # 4. Age-like vocal characteristics
+        if age_profile in ("youthful", "child_like") and any(k in c_blob for k in ("young", "youth", "bright", "energetic", "friendly")):
+            score += 6.0
+        elif age_profile == "mature" and any(k in c_blob for k in ("mature", "deep", "documentary", "serious", "warm", "story")):
             score += 6.0
 
-        # Favor high-quality cloned or favorited studio profiles slightly
+        # 5. Speaking speed alignment
+        c_rate = int(c.get("rate_percent", 0))
+        if avg_wps >= 3.4 and (c_rate >= 0 or any(k in c_blob for k in ("energetic", "fast", "news", "bright"))):
+            score += 5.0
+        elif avg_wps <= 2.1 and (c_rate <= 0 or any(k in c_blob for k in ("calm", "warm", "documentary", "story"))):
+            score += 5.0
+
+        # 6. Emotional delivery & style alignment
+        if style_hint and style_hint in c_blob:
+            score += 6.0
+        if dom_emotion and dom_emotion != "neutral":
+            if dom_emotion in c_blob or (dom_emotion in ("angry", "excited", "surprised") and any(k in c_blob for k in ("dramatic", "energetic", "hero"))) or (dom_emotion in ("sad", "calm") and any(k in c_blob for k in ("warm", "calm", "story"))):
+                score += 5.0
+
+        # 7. ECAPA-TDNN Neural Voice Similarity (direct embedding comparison when preview/ref exists!)
+        if spk_emb_arr is not None:
+            c_emb = _get_character_ecapa_embedding(c)
+            if c_emb is not None and len(c_emb) == len(spk_emb_arr):
+                import numpy as np
+
+                sim = float(np.dot(spk_emb_arr, c_emb))
+                score += max(-6.0, min(16.0, sim * 18.0))
+
+        # Studio preference bonuses
         if c.get("favorite"):
-            score += 4.0
-        if c.get("has_reference_audio"):
             score += 3.0
+        if c.get("has_reference_audio"):
+            score += 2.0
 
         scored.append((score, c))
 
     scored.sort(key=lambda x: x[0], reverse=True)
     best_score, best_char = scored[0]
-    norm_score = round(max(0.1, min(1.0, best_score / 100.0)), 2)
+    norm_score = round(max(0.1, min(1.0, best_score / 115.0)), 2)
 
     if fallback_lang_used:
         note = f"No {gender} voice in '{target_lang}' — recommend cloning this speaker with VoxCPM2 or adding a {target_lang} {gender} character."

@@ -818,15 +818,72 @@ window.StudioViews = (function () {
               </div>
               <div id="sm-eng-status" class="small muted" style="margin-bottom:8px;">Loading engine status...</div>
               <div class="toolbar-group" style="gap:5px;flex-wrap:wrap;">
-                <button class="btn btn-xs btn-primary" id="sm-add-spk" title="Manually add a new speaker">＋ Add</button>
+                <button class="btn btn-xs btn-primary" id="sm-redetect-spk" ${segs.length === 0 ? "disabled" : ""} title="Re-detect speakers with ECAPA-TDNN & Silero VAD (preserves locked speakers)">🔄 Re-detect Speakers</button>
+                <button class="btn btn-xs" id="sm-add-spk" title="Manually add a new speaker">＋ Add</button>
                 <button class="btn btn-xs" id="sm-auto-match" title="Intelligently match speakers to Voice Library">⚡ Auto-Match</button>
                 <button class="btn btn-xs" id="sm-merge-spk" ${spks.length < 2 ? "disabled" : ""} title="Merge two duplicate speakers">🔗 Merge</button>
+                <button class="btn btn-xs" id="sm-clear-cache" title="Clear this project's isolated audio, speaker & TTS cache">🧹 Clear Project Cache</button>
                 <button class="btn btn-xs" id="sm-review-btn" title="Open full Review Summary">📋 Review</button>
                 <button class="btn btn-xs" id="sm-validate-btn" title="Validate all speaker & voice assignments">✓ Validate</button>
                 <button class="btn btn-xs" id="sm-debug-btn" title="Inspect per-segment TTS selection & debug log">🔍 Debug Log</button>
                 <button class="btn btn-xs" id="sm-asr-report-btn" title="Real Audio Validation & 10-Metric ASR/Speaker Report">🔬 ASR Report</button>
               </div>
             </div>
+
+            ${
+              spks.length > 0
+                ? `<div class="studio-card" style="padding:8px 10px;margin-bottom:10px;overflow-x:auto;">
+                     <div class="section-heading" style="margin-bottom:6px;">
+                       <span>🎙 Speaker Detection &amp; Voice Management</span>
+                       <span class="small muted">${spks[0]?.voice_characteristics?.embedding_backend === "ecapa_tdnn_192d" ? "ECAPA-TDNN + Silero VAD" : "Acoustic Embeddings"}</span>
+                     </div>
+                     <table class="seg-table" style="font-size:12px;">
+                       <thead>
+                         <tr>
+                           <th>Speaker</th>
+                           <th>Voice Profile</th>
+                           <th>Confidence</th>
+                           <th>Assigned TTS</th>
+                           <th>Controls</th>
+                         </tr>
+                       </thead>
+                       <tbody>
+                         ${spks.map((s, si) => {
+                           const vpLabel = s.gender === "male"
+                             ? "♂ Masculine-sounding"
+                             : s.gender === "female"
+                             ? "♀ Feminine-sounding"
+                             : s.gender === "neutral"
+                             ? "⚪ Neutral"
+                             : "❓ Uncertain";
+                           const vpCls = s.gender === "male" ? "tag-male" : s.gender === "female" ? "tag-female" : s.gender === "neutral" ? "tag-accent" : "tag-warn";
+                           const cPct = Math.round((s.gender_confidence || 0.5) * 100);
+                           const cLvl = s.confidence_level || (cPct >= 78 ? "high" : cPct >= 58 ? "medium" : "low");
+                           const cCls = cLvl === "high" ? "tag-ok" : cLvl === "medium" ? "tag-accent" : "tag-warn";
+                           const ttsName = s.assigned_character_name || (s.voice_engine === "voxcpm2" && s.reference_audio_path ? "🧬 VoxCPM2 Clone" : "⚠ Manual Selection");
+                           return `
+                             <tr>
+                               <td style="white-space:nowrap;">
+                                 <span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${esc(s.color)};margin-right:5px;"></span>
+                                 <strong>Speaker ${String(si + 1).padStart(2, "0")}</strong>${s.locked ? " 🔒" : ""}
+                               </td>
+                               <td><span class="tag ${vpCls}">${vpLabel}</span></td>
+                               <td class="mono"><span class="tag ${cCls}">${cPct}%</span></td>
+                               <td class="small" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(ttsName)}">${esc(ttsName)}</td>
+                               <td style="white-space:nowrap;">
+                                 <button class="btn btn-xs" data-smt-act="analyze" data-smt-id="${esc(s.speaker_id)}" title="Analyze Voice (F0, F1/F2/F3, VTL, HNR, VAD)">🔬</button>
+                                 <button class="btn btn-xs" data-smt-act="preview" data-smt-id="${esc(s.speaker_id)}" title="Preview Voice">🔊</button>
+                                 <button class="btn btn-xs" data-smt-act="change" data-smt-id="${esc(s.speaker_id)}" title="Change Voice">🎭</button>
+                                 <button class="btn btn-xs ${s.locked ? "btn-primary" : ""}" data-smt-act="lock" data-smt-id="${esc(s.speaker_id)}" title="${s.locked ? "Unlock Speaker Voice" : "Lock Speaker Voice"}">${s.locked ? "🔒" : "🔓"}</button>
+                                 <button class="btn btn-xs" data-smt-act="reset" data-smt-id="${esc(s.speaker_id)}" title="Reset Speaker Assignment">↺</button>
+                               </td>
+                             </tr>`;
+                         }).join("")}
+                       </tbody>
+                     </table>
+                   </div>`
+                : ""
+            }
 
             <!-- Speaker Filter Chips -->
             <div class="toolbar-group" style="gap:4px;margin-bottom:10px;">
@@ -1144,6 +1201,62 @@ window.StudioViews = (function () {
     });
     document.getElementById("sm-debug-btn")?.addEventListener("click", () => openTtsDebugLogModal());
     document.getElementById("sm-asr-report-btn")?.addEventListener("click", () => openAudioValidationReportModal());
+    document.getElementById("sm-clear-cache")?.addEventListener("click", () => openCacheManagerModal());
+    document.getElementById("sm-redetect-spk")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      A().toast("Re-detecting speakers with ECAPA-TDNN & Silero VAD...", "info");
+      try {
+        A().state.project = await A().api(`/api/projects/${p.id}/speakers/rediarize`, { method: "POST", body: { num_speakers: null } });
+        A().toast(`Detected ${(A().state.project.speakers || []).length} speaker(s)! Locked speakers preserved.`, "ok");
+        W().refreshVisiblePanels(["speaker_manager", "transcription", "translation", "smart_inspector"]);
+        A().drawStudioWaveform();
+      } catch (err) {
+        A().toast(`Re-detect failed: ${err.message}`, "err");
+      } finally {
+        e.target.disabled = false;
+      }
+    });
+
+    // Speaker Detection & Voice Management table row actions
+    el.querySelectorAll("[data-smt-act]").forEach((btn) => {
+      btn.onclick = async () => {
+        const act = btn.dataset.smtAct;
+        const sid = btn.dataset.smtId;
+        const spkObj = spks.find((x) => x.speaker_id === sid);
+        if (!spkObj) return;
+        if (act === "analyze") {
+          btn.disabled = true;
+          try {
+            const res = await A().api(`/api/projects/${p.id}/speakers/${sid}/analyze`, { method: "POST" });
+            A().state.project = res.project;
+            renderSpeakerManager(el, state);
+            openSpeakerAcousticModal(res.result);
+          } catch (err) { A().toast(err.message, "err"); }
+          finally { btn.disabled = false; }
+        } else if (act === "preview") {
+          btn.disabled = true;
+          try {
+            const res = await A().api(`/api/projects/${p.id}/speakers/${sid}/preview-target`, { method: "POST", body: { sample_text: "" } });
+            A().playAudioUrl(res.audio_url, `${spkObj.display_name} (${res.engine_used})`);
+          } catch (err) { A().toast(err.message, "err"); }
+          finally { btn.disabled = false; }
+        } else if (act === "change") {
+          A().setSelectionContext("speaker", sid, false);
+          W().openVoiceLibraryDrawer();
+        } else if (act === "lock") {
+          const nextLock = !spkObj.locked;
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers/${sid}/lock`, { method: "POST", body: { locked: nextLock } });
+          A().toast(`${spkObj.display_name} ${nextLock ? "LOCKED — voice profile & TTS assignment preserved." : "unlocked."}`, "ok");
+          renderSpeakerManager(el, state);
+        } else if (act === "reset") {
+          if (!confirm(`Reset ${spkObj.display_name} to automatic detected voice profile and re-match Voice Library?`)) return;
+          A().state.project = await A().api(`/api/projects/${p.id}/speakers/${sid}/reset`, { method: "POST" });
+          A().toast(`Reset ${spkObj.display_name} assignment!`, "ok");
+          renderSpeakerManager(el, state);
+          W().refreshVisiblePanels(["smart_inspector"]);
+        }
+      };
+    });
 
     // Fetch live Multi-Engine status badges asynchronously (non-blocking)
     A().api("/api/tts/engines").then((res) => {
@@ -3365,6 +3478,39 @@ window.StudioViews = (function () {
       };
       try { await loadInfo(); }
       catch (err) { body.innerHTML = `<div class="compat-warning">Failed to inspect cache: ${esc(err.message)}</div>`; }
+    });
+  }
+
+  function openSpeakerAcousticModal(result) {
+    if (!result) return;
+    const a = result.analysis || {};
+    const ev = a.evidence || {};
+    const vc = result.voice_characteristics || {};
+    A().openModal(`🔬 Voice Acoustic Analysis — ${result.display_name || result.speaker_id}`, (body) => {
+      body.innerHTML = `
+        <div class="studio-card" style="margin-bottom:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:15px;">${esc(a.voice_profile || "Uncertain")}</strong>
+              <span class="tag ${a.confidence_level === "high" ? "tag-ok" : a.confidence_level === "medium" ? "tag-accent" : "tag-warn"}" style="margin-left:6px;">${a.confidence_pct ?? 50}% (${esc((a.confidence_level || "low").toUpperCase())})</span>
+              ${result.locked ? `<span class="tag tag-ok" style="margin-left:6px;">🔒 Locked</span>` : ""}
+            </div>
+            <span class="tag">${esc(a.vocal_age_profile || "adult")} · ${esc(a.resonance || "Balanced")}</span>
+          </div>
+          <div class="small muted" style="margin-top:6px;">${esc(a.reason || "")}</div>
+        </div>
+        <div class="grid-4" style="gap:8px;margin-bottom:10px;">
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">F0 Median / p25</div><strong class="mono">${ev.f0_p50_hz || 0} / ${ev.f0_p25_hz || 0} Hz</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Formants F1/F2/F3</div><strong class="mono">${ev.formant_f1_hz || 0} / ${ev.formant_f2_hz || 0} / ${ev.formant_f3_hz || 0} Hz</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Vocal Tract (VTL)</div><strong class="mono">${ev.vtl_cm || 0} cm</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Chest 80–150Hz Ratio</div><strong class="mono">${ev.low_hi_f0_ratio ?? 0}</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">HNR / H1–H2</div><strong class="mono">${ev.hnr_db ?? 0} dB / ${ev.h1_h2_db ?? 0} dB</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Silero VAD Speech</div><strong class="mono">${vc.vad_speech_sec || ev.speech_duration_sec || 0}s (${Math.round((vc.vad_speech_ratio || 0) * 100)}%)</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Estimated SNR</div><strong class="mono">${vc.snr_db ?? 0} dB</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Embedding Model</div><strong class="mono">${esc(vc.embedding_backend || "ecapa_tdnn_192d")}</strong></div>
+        </div>
+        <div class="small muted">Audio waveform analysis only — transcript text &amp; subtitles are never used to classify voice characteristics.</div>
+      `;
     });
   }
 

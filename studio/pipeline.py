@@ -372,6 +372,12 @@ class PipelineManager:
                         progress=round(68.0 + p * 0.18, 1),
                         message=m,
                     ),
+                    existing_speakers=project.speakers or None,
+                    preserve_locked=True,
+                    project_id=project.id,
+                    project_dir=project.project_dir,
+                    video_fingerprint=project.video_fingerprint,
+                    audio_fingerprint=project.audio_fingerprint,
                 )
                 project.speakers = speakers
                 project.diarization_done = True
@@ -906,6 +912,12 @@ class PipelineManager:
                     preferred_engine=project.default_tts_engine or settings.default_tts_engine or "edge_tts",
                     num_speakers=num_speakers,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="diarizing", progress=round(44.0 + p * 0.14, 1), message=m),
+                    existing_speakers=project.speakers or None,
+                    preserve_locked=True,
+                    project_id=project.id,
+                    project_dir=project.project_dir,
+                    video_fingerprint=project.video_fingerprint,
+                    audio_fingerprint=project.audio_fingerprint,
                 )
                 project.diarization_done = True
                 recompute_speaker_stats(project)
