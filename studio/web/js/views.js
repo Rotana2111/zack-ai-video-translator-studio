@@ -271,6 +271,7 @@ window.StudioViews = (function () {
               ${spks.slice(0, 5).map((s) => `<span class="tag" style="border-left:3px solid ${esc(s.color)};padding-left:6px;">${esc(s.display_name)}</span>`).join("")}
             </div>
             <div class="toolbar-group" style="gap:5px;">
+              <button class="btn btn-xs" id="tl-sync-report" title="Open 7-Point Synchronization Validation Report">📊 Sync Report</button>
               <button class="btn btn-xs adv-only" id="tl-z-out" title="Zoom Out">－</button>
               <span class="small muted mono adv-only" id="tl-z-lbl">${state.timelineZoom}×</span>
               <button class="btn btn-xs adv-only" id="tl-z-in" title="Zoom In">＋</button>
@@ -280,8 +281,9 @@ window.StudioViews = (function () {
               </button>
             </div>
           </div>
+          <div id="tl-clip-bar" class="timeline-toolbar" style="padding:4px 8px;border-top:1px solid var(--border);gap:5px;flex-wrap:wrap;"></div>
           <div class="timeline-scroll-wrap" id="timeline-scroll-wrap">
-            <canvas id="studio-waveform" class="studio-waveform-canvas" title="Click or drag playhead to seek · Click segment to edit"></canvas>
+            <canvas id="studio-waveform" class="studio-waveform-canvas" title="Click or drag playhead · Drag clips on Translated track to move"></canvas>
           </div>
         </div>
       </div>
@@ -328,6 +330,7 @@ window.StudioViews = (function () {
       if (lbl) lbl.textContent = `${state.timelineZoom}×`;
       A().drawStudioWaveform();
     };
+    document.getElementById("tl-sync-report")?.addEventListener("click", () => openSyncValidationModal());
     document.getElementById("tl-z-out")?.addEventListener("click", () => setZoom(state.timelineZoom - 1));
     document.getElementById("tl-z-in")?.addEventListener("click", () => setZoom(state.timelineZoom + 1));
     document.getElementById("tl-z-fit")?.addEventListener("click", () => setZoom(1));
@@ -340,6 +343,7 @@ window.StudioViews = (function () {
       A().drawStudioWaveform();
     };
 
+    updateTimelineClipBar();
     vid.addEventListener("play", () => { playBtn.textContent = "⏸"; });
     vid.addEventListener("pause", () => { playBtn.textContent = "▶"; });
     vid.addEventListener("timeupdate", () => { updTime(); A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); });
@@ -2680,6 +2684,7 @@ window.StudioViews = (function () {
           <div class="section-heading">
             <span>A. Audio Tracks</span>
             <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs" id="ex-sync-check" title="Run 7-Point Pre-Export Synchronization Validation">📊 Sync Check</button>
               <button class="btn btn-xs" id="ex-qc">🩺 Audio QC</button>
               <button class="btn btn-xs btn-primary" id="ex-pmix">🎧 Preview 15s</button>
             </div>
@@ -2807,6 +2812,7 @@ window.StudioViews = (function () {
     };
     document.getElementById("ex-sub-en")?.addEventListener("change", () => syncExportSubs("ex-sub-en"));
     document.getElementById("ex-sub-burn")?.addEventListener("change", () => syncExportSubs("ex-sub-burn"));
+    document.getElementById("ex-sync-check")?.addEventListener("click", () => openSyncValidationModal());
     document.getElementById("ex-qc").onclick = () => openAudioQcModal();
 
     document.getElementById("ex-pdir").onclick = async () => { const d = await A().api("/api/dialogs/pick-folder"); if (d.path) document.getElementById("ex-dir").value = d.path; };
@@ -3908,9 +3914,193 @@ window.StudioViews = (function () {
     });
   }
 
+  function updateTimelineClipBar() {
+    const bar = document.getElementById("tl-clip-bar");
+    const p = A().state.project;
+    if (!bar || !p) return;
+    const segs = p.segments || [];
+    if (!segs.length) {
+      bar.innerHTML = `<span class="small muted">Transcribe dialogue to use Timeline Clip Controls (Auto-Fit, Speed, Extend, Split, Merge, Move, Lock, Reset).</span>`;
+      return;
+    }
+    const selId = A().state.selectedSegmentId || segs[0].id;
+    const idx = segs.findIndex((s) => s.id === selId);
+    const seg = idx >= 0 ? segs[idx] : segs[0];
+    const nextSeg = idx >= 0 && idx + 1 < segs.length ? segs[idx + 1] : null;
+    const origDur = Math.max(0, (seg.end || 0) - (seg.start || 0));
+    const ttsDur = Number(seg.autofit_adjusted_duration || seg.voice_duration || 0);
+    const diff = ttsDur > 0 ? ttsDur - origDur : 0;
+    const spd = Number(seg.actual_playback_speed || seg.autofit_applied_speed || 1.0);
+    const stTag = seg.timing_locked
+      ? `<span class="tag tag-accent">🔒 Locked</span>`
+      : seg.autofit_status === "OVERFLOW"
+        ? `<span class="tag tag-err">⚠ Overflow +${Number(seg.autofit_overflow_sec || 0).toFixed(2)}s</span>`
+        : seg.autofit_status === "AUTO-FITTED"
+          ? `<span class="tag tag-accent">✓ Fitted ${spd.toFixed(2)}x</span>`
+          : `<span class="tag tag-ok">✓ ${esc(seg.autofit_status || "Ready")}</span>`;
+
+    bar.innerHTML = `
+      <div class="toolbar-group" style="gap:5px;flex-wrap:wrap;">
+        <span class="small mono"><strong>#${seg.id}</strong> ${seg.start.toFixed(1)}–${seg.end.toFixed(1)}s (${origDur.toFixed(1)}s${ttsDur > 0 ? ` → TTS ${ttsDur.toFixed(1)}s ${diff >= 0 ? "+" : ""}${diff.toFixed(1)}s` : ""})</span>
+        ${stTag}
+      </div>
+      <div class="toolbar-group" style="gap:4px;flex-wrap:wrap;">
+        <button class="btn btn-xs btn-primary" id="tlc-autofit" title="Auto-Fit selected voice to its timing window" ${seg.voice_audio_path ? "" : "disabled"}>🎯 Auto-Fit</button>
+        <button class="btn btn-xs" id="tlc-regen" title="Re-Generate voice for selected segment">🔄 Re-Gen</button>
+        <select id="tlc-speed" class="compact-select" style="height:24px;padding:1px 4px;font-size:11px;" title="Adjust Speaking Speed (Rubber Band Pitch-Preserved)" ${seg.voice_audio_path && !seg.timing_locked ? "" : "disabled"}>
+          ${[0.85, 0.95, 1.0, 1.05, 1.1, 1.15, 1.25, 1.35, 1.5].map((v) => `<option value="${v}" ${Math.abs(spd - v) < 0.04 ? "selected" : ""}>${v.toFixed(2)}×</option>`).join("")}
+        </select>
+        <button class="btn btn-xs" id="tlc-extend" title="Extend dialogue window into safe silent gap" ${seg.timing_locked ? "disabled" : ""}>↔ Extend</button>
+        <button class="btn btn-xs" id="tlc-split" title="Split dialogue safely at natural linguistic boundary">✂ Split</button>
+        <button class="btn btn-xs" id="tlc-merge" title="Merge with next dialogue segment" ${nextSeg ? "" : "disabled"}>🔗 Merge</button>
+        <button class="btn btn-xs" id="tlc-move-l" title="Move clip -200ms earlier" ${seg.timing_locked ? "disabled" : ""}>◀ -0.2s</button>
+        <button class="btn btn-xs" id="tlc-move-r" title="Move clip +200ms later" ${seg.timing_locked ? "disabled" : ""}>+0.2s ▶</button>
+        <button class="btn btn-xs ${seg.timing_locked ? "btn-warn" : ""}" id="tlc-lock" title="Lock / Unlock segment timing">${seg.timing_locked ? "🔓 Unlock" : "🔒 Lock"}</button>
+        <button class="btn btn-xs" id="tlc-reset" title="Reset timing, speed & offset back to original">↩ Reset</button>
+      </div>
+    `;
+
+    const refreshAfter = () => {
+      updateTimelineClipBar();
+      A().refreshTranslatedWaveform();
+      W().refreshVisiblePanels(["transcription", "translation", "audio_editor"]);
+    };
+
+    document.getElementById("tlc-autofit")?.addEventListener("click", async () => {
+      try {
+        const job = await A().api(`/api/projects/${p.id}/autofit/run`, { method: "POST", body: { segment_ids: [seg.id] } });
+        A().trackJob(job, refreshAfter);
+      } catch (err) { A().toast(err.message, "err"); }
+    });
+    document.getElementById("tlc-regen")?.addEventListener("click", () => regenerateSingleSegment(seg.id));
+    document.getElementById("tlc-speed")?.addEventListener("change", async (e) => {
+      const val = parseFloat(e.target.value);
+      try {
+        const res = await A().api(`/api/projects/${p.id}/segments/${seg.id}/speed`, { method: "POST", body: { speed: val } });
+        A().state.project = res.project;
+        A().toast(`Applied ${res.measured_speed.toFixed(2)}× speed to #${seg.id} (${res.adjusted_duration.toFixed(2)}s)`, "ok");
+        refreshAfter();
+      } catch (err) { A().toast(err.message, "err"); }
+    });
+    document.getElementById("tlc-extend")?.addEventListener("click", async () => {
+      try {
+        const res = await A().api(`/api/projects/${p.id}/segments/${seg.id}/extend-window`, { method: "POST", body: {} });
+        A().state.project = res.project;
+        A().toast(res.added_sec > 0 ? `Extended #${seg.id} window by +${res.added_sec.toFixed(2)}s (to ${res.new_end.toFixed(2)}s)` : `No extra silent gap available after #${seg.id}`, res.added_sec > 0 ? "ok" : "info");
+        refreshAfter();
+      } catch (err) { A().toast(err.message, "err"); }
+    });
+    document.getElementById("tlc-split")?.addEventListener("click", () => splitSegment(seg.id));
+    document.getElementById("tlc-merge")?.addEventListener("click", () => { if (nextSeg) mergeSegments(seg.id, nextSeg.id); });
+    const nudge = async (deltaMs) => {
+      try {
+        const res = await A().api(`/api/projects/${p.id}/segments/${seg.id}/move-clip`, { method: "POST", body: { delta_ms: deltaMs } });
+        A().state.project = res.project;
+        A().toast(`Moved #${seg.id} to ${res.segment.start.toFixed(2)}s–${res.segment.end.toFixed(2)}s`, "ok");
+        refreshAfter();
+      } catch (err) { A().toast(err.message, "err"); }
+    };
+    document.getElementById("tlc-move-l")?.addEventListener("click", () => nudge(-200));
+    document.getElementById("tlc-move-r")?.addEventListener("click", () => nudge(200));
+    document.getElementById("tlc-lock")?.addEventListener("click", async () => {
+      try {
+        const res = await A().api(`/api/projects/${p.id}/segments/${seg.id}/timing-lock`, { method: "POST", body: {} });
+        A().state.project = res.project;
+        A().toast(`Segment #${seg.id} timing ${res.locked ? "locked 🔒" : "unlocked 🔓"}`, "info");
+        refreshAfter();
+      } catch (err) { A().toast(err.message, "err"); }
+    });
+    document.getElementById("tlc-reset")?.addEventListener("click", async () => {
+      try {
+        const res = await A().api(`/api/projects/${p.id}/segments/${seg.id}/reset-timing`, { method: "POST" });
+        A().state.project = res.project;
+        A().toast(`Reset #${seg.id} timing & speed back to original.`, "ok");
+        refreshAfter();
+      } catch (err) { A().toast(err.message, "err"); }
+    });
+  }
+
+  async function openSyncValidationModal() {
+    const p = A().state.project;
+    if (!p) return;
+    A().openModal("📊 Pre-Export Synchronization Validation Report", async (body) => {
+      body.innerHTML = `<div class="muted">Validating timestamps, measured audio durations, overlaps, clipping &amp; BGM/SFX stems...</div>`;
+      try {
+        const rep = await A().api(`/api/projects/${p.id}/sync-report`);
+        const ch = rep.checks || {};
+        const checkItems = [
+          ["valid_timestamps", "Valid Timestamps"],
+          ["no_unintended_overlaps", "Zero Unintended Overlaps"],
+          ["no_clipped_speech", "Zero Clipped Speech"],
+          ["within_video_duration", "Inside Video Duration"],
+          ["consistent_speakers", "Consistent Speakers"],
+          ["clips_fit_windows", "Clips Fit Windows"],
+          ["bgm_sfx_preserved", "BGM & SFX Preserved"],
+        ];
+        const rows = rep.segments || [];
+        const stCls = (lbl) =>
+          lbl === "Matched" || lbl === "Fitted" ? "tag-ok"
+          : lbl === "Locked" ? "tag-accent"
+          : "tag-err";
+
+        body.innerHTML = `
+          <div class="toolbar" style="justify-content:space-between;margin:0 0 10px;">
+            <span class="tag ${rep.passed ? "tag-ok" : "tag-warn"}" style="font-size:12px;">
+              ${rep.passed ? "✓ ALL 7 SYNC CHECKS PASSED" : "⚠ SYNC ADJUSTMENTS RECOMMENDED"}
+            </span>
+            <button class="btn btn-sm btn-primary" id="sv-repair-btn">🩺 Auto-Repair All Sync Issues</button>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:6px;margin-bottom:12px;">
+            ${checkItems.map(([k, lbl]) => `
+              <div class="studio-card" style="padding:6px 8px;margin:0;display:flex;justify-content:space-between;align-items:center;">
+                <span class="small">${esc(lbl)}</span>
+                <span class="tag ${ch[k] ? "tag-ok" : "tag-err"}">${ch[k] ? "PASS" : "FAIL"}</span>
+              </div>`).join("")}
+          </div>
+          <div style="max-height:330px;overflow:auto;">
+            <table class="seg-table">
+              <thead>
+                <tr>
+                  <th>Speaker</th><th>Segment</th><th>Original Duration</th><th>TTS Duration</th><th>Adjusted</th><th>Speed</th><th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rows.map((r) => `
+                  <tr>
+                    <td><strong>${esc(r.speaker_name || r.speaker_id)}</strong></td>
+                    <td class="mono">#${r.segment_number}</td>
+                    <td class="mono">${Number(r.original_duration ?? (r.original_end - r.original_start)).toFixed(2)}s</td>
+                    <td class="mono">${Number(r.generated_duration || 0).toFixed(2)}s</td>
+                    <td class="mono"><strong>${Number(r.final_duration || 0).toFixed(2)}s</strong></td>
+                    <td class="mono ${r.exceeds_natural_limit ? "text-warn" : ""}">${Number(r.speed_adjustment || 1).toFixed(2)}×</td>
+                    <td><span class="tag ${stCls(r.status_label)}">${esc(r.status_label || r.sync_status)}</span></td>
+                  </tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        `;
+        document.getElementById("sv-repair-btn")?.addEventListener("click", async (ev) => {
+          ev.target.disabled = true;
+          try {
+            const res = await A().api(`/api/projects/${p.id}/sync-report/repair`, { method: "POST" });
+            A().state.project = res.project;
+            A().toast(`Repaired ${res.report.repaired_missing_ids?.length || 0} missing + ${res.report.repaired_autofit_ids?.length || 0} overflow/clipped segments!`, "ok");
+            A().refreshTranslatedWaveform();
+            W().refreshVisiblePanels(["audio_editor", "translation", "transcription"]);
+            openSyncValidationModal();
+          } catch (err) { A().toast(err.message, "err"); ev.target.disabled = false; }
+        });
+      } catch (err) {
+        body.innerHTML = `<div class="compat-warning">Failed to load Sync Report: ${esc(err.message)}</div>`;
+      }
+    });
+  }
+
   return {
     registerAllPanels,
     runCurrentStepAction,
+    updateTimelineClipBar,
+    openSyncValidationModal,
     openNewProjectModal,
     openProjectsModal,
     openSettingsModal,

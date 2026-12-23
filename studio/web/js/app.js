@@ -290,6 +290,7 @@ window.StudioApp = (function () {
       state.selectedSegmentId = state.project.segments?.[0]?.id || null;
       state.selectedSpeakerId = state.project.speakers?.[0]?.speaker_id || null;
       state.waveform = null;
+      state.translatedWaveform = null;
 
       // Auto-select the next logical workflow step for immediate clarity!
       const p = state.project;
@@ -301,6 +302,9 @@ window.StudioApp = (function () {
       if (p.video?.source_path) {
         api(`/api/projects/${projectId}/waveform`)
           .then((wf) => { if (state.project?.id === projectId) { state.waveform = wf; drawStudioWaveform(); } })
+          .catch(() => {});
+        api(`/api/projects/${projectId}/waveform/translated`)
+          .then((twf) => { if (state.project?.id === projectId) { state.translatedWaveform = twf; drawStudioWaveform(); } })
           .catch(() => {});
       }
 
@@ -330,6 +334,18 @@ window.StudioApp = (function () {
     }
   }
 
+  async function refreshTranslatedWaveform() {
+    if (!state.project) return;
+    const pid = state.project.id;
+    try {
+      const twf = await api(`/api/projects/${pid}/waveform/translated`);
+      if (state.project?.id === pid) {
+        state.translatedWaveform = twf;
+        drawStudioWaveform();
+      }
+    } catch (_) {}
+  }
+
   async function refreshCurrentProject() {
     if (!state.project) return;
     state.project = await api(`/api/projects/${state.project.id}`);
@@ -337,11 +353,11 @@ window.StudioApp = (function () {
     renderHeader();
     renderWorkflowRibbon();
     window.StudioWorkspace.refreshVisiblePanels([
-      "project_browser", "smart_inspector", "transcription", "translation", "voice_library",
+      "video_preview", "project_browser", "smart_inspector", "transcription", "translation", "voice_library",
       "speaker_manager", "audio_editor", "subtitle_editor", "export_settings", "processing_monitor",
     ]);
     updateLiveSubtitleOverlay();
-    drawStudioWaveform();
+    refreshTranslatedWaveform();
   }
 
   async function quickImportVideoPath(videoPath) {
@@ -558,6 +574,7 @@ window.StudioApp = (function () {
 
     const opts = {
       peaks: state.waveform?.peaks || [],
+      translatedPeaks: state.translatedWaveform?.peaks || [],
       duration: p.video?.duration || 0,
       segments: p.segments || [],
       speakers: p.speakers || [],
@@ -569,14 +586,35 @@ window.StudioApp = (function () {
       expanded: state.timelineExpanded,
     };
     window.StudioWaveform.draw(canvas, opts);
-    window.StudioWaveform.bindInteraction(canvas, opts, (t, seg, clicked) => {
-      seekVideo(t);
-      if (clicked && seg) {
-        state.selectedSegmentId = seg.id;
-        setSelectionContext("segment", seg.id, false);
-        window.StudioWorkspace.refreshVisiblePanels(["transcription", "translation"]);
+    window.StudioWaveform.bindInteraction(
+      canvas,
+      opts,
+      (t, seg, clicked) => {
+        seekVideo(t);
+        if (clicked && seg) {
+          state.selectedSegmentId = seg.id;
+          setSelectionContext("segment", seg.id, false);
+          window.StudioWorkspace.refreshVisiblePanels(["transcription", "translation"]);
+          window.StudioViews?.updateTimelineClipBar?.();
+        }
+      },
+      async (segId, newStart) => {
+        try {
+          const res = await api(`/api/projects/${p.id}/segments/${segId}/move-clip`, {
+            method: "POST",
+            body: { new_start: newStart },
+          });
+          state.project = res.project;
+          toast(`Moved clip #${segId} to ${res.segment.start.toFixed(2)}s`, "ok");
+          refreshTranslatedWaveform();
+          window.StudioWorkspace.refreshVisiblePanels(["transcription", "translation", "audio_editor"]);
+          window.StudioViews?.updateTimelineClipBar?.();
+        } catch (err) {
+          toast(err.message, "err");
+          drawStudioWaveform();
+        }
       }
-    });
+    );
   }
 
   function renderHeader() {
@@ -904,6 +942,7 @@ window.StudioApp = (function () {
     seekVideo,
     updateLiveSubtitleOverlay,
     drawStudioWaveform,
+    refreshTranslatedWaveform,
     renderAll,
     clearWorkspaceSession,
     openModal,

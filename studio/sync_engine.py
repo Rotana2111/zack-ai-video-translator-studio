@@ -370,9 +370,28 @@ def build_synchronized_mix(
 
         if i + 1 < len(sorted_segs):
             nxt = sorted_segs[i + 1]
-            nxt_start = max(seg_start + 0.15, nxt.start + global_off + (nxt.timing_offset_ms / 1000.0))
-            available_window = max(0.20, nxt_start - seg_start - safety_margin_sec)
-            has_next = True
+            nxt_imm_start = max(0.0, nxt.start + global_off + (nxt.timing_offset_ms / 1000.0))
+            if nxt.speaker_id != seg.speaker_id and (nxt_imm_start < seg_end - 0.10):
+                # Genuine simultaneous multi-speaker overlap — look ahead to next same-speaker or post-seg_end turn
+                bound = None
+                for j in range(i + 1, len(sorted_segs)):
+                    cand = sorted_segs[j]
+                    cand_s = max(0.0, cand.start + global_off + (cand.timing_offset_ms / 1000.0))
+                    if cand.speaker_id == seg.speaker_id or cand_s >= seg_end - 0.05:
+                        bound = cand
+                        break
+                if bound is not None:
+                    nxt_start = max(seg_start + 0.15, bound.start + global_off + (bound.timing_offset_ms / 1000.0))
+                    available_window = max(orig_slot, nxt_start - seg_start - safety_margin_sec)
+                    has_next = True
+                else:
+                    nxt_start = min(full_dur, seg_end + 1.5) if full_dur > seg_end else seg_end + 1.5
+                    available_window = orig_slot + 1.5
+                    has_next = False
+            else:
+                nxt_start = max(seg_start + 0.15, nxt_imm_start)
+                available_window = max(0.20, nxt_start - seg_start - safety_margin_sec)
+                has_next = True
         else:
             nxt_start = min(full_dur, seg_end + 1.5) if full_dur > seg_end else seg_end + 1.5
             available_window = orig_slot + 1.5
@@ -393,8 +412,9 @@ def build_synchronized_mix(
         if len(y_clip) == 0:
             return idx_i, seg, chosen_wav, seg_start, orig_slot, available_window, nxt_start, has_next, y_clip, False, orig_raw_dur, 1.0
 
-        if is_prefitted:
-            # Already processed by measured Khmer Auto-Fit engine — NEVER double-stretch or re-trim!
+        is_locked = bool(getattr(seg, "timing_locked", False))
+        if is_prefitted or is_locked:
+            # Already processed by measured Auto-Fit engine or user-locked — NEVER double-stretch!
             meas_spd = round(float(getattr(seg, "actual_playback_speed", 0) or getattr(seg, "autofit_applied_speed", 1.0) or 1.0), 3)
             was_stretched = meas_spd > 1.01
             y_clip = _apply_short_edge_fades(y_clip, sample_rate, fade_ms=10)
@@ -465,9 +485,10 @@ def build_synchronized_mix(
             rel_start = 0.0
 
         start_sample = int(rel_start * sample_rate)
+        is_locked_seg = bool(getattr(seg, "timing_locked", False))
+        # Preserve genuine simultaneous original conversations between distinct speakers!
         is_true_multi_overlap = bool(
-            seg.overlap_detected
-            and prev_speaker_id
+            prev_speaker_id
             and seg.speaker_id != prev_speaker_id
             and (seg_start < prev_orig_end - 0.10)
         )
@@ -475,7 +496,11 @@ def build_synchronized_mix(
         had_overlap_collision = False
         if start_sample < last_dub_end_sample:
             if is_true_multi_overlap:
-                y_clip = y_clip * 0.88
+                # Both speakers genuinely spoke simultaneously — keep exact original timing with gentle headroom
+                y_clip = y_clip * 0.86
+            elif is_locked_seg:
+                # Honor user timing lock without silently moving their clip
+                had_overlap_collision = True
             else:
                 had_overlap_collision = True
                 start_sample = last_dub_end_sample + gap_samples
@@ -490,10 +515,10 @@ def build_synchronized_mix(
                     overflow_segment_ids.append(seg.id)
 
         # DRIFT-AWARE TIMELINE LOCK RECOVERY:
-        # When timeline_lock + auto sync is active, dynamically compress any clip that still exceeds
-        # its remaining window before the next dialogue (or video end) so drift NEVER snowballs to +450s!
+        # When timeline_lock + auto sync is active, dynamically compress any unlocked clip that still exceeds
+        # its remaining window before the next dialogue (or video end) so drift NEVER snowballs!
         placed_sec_now = (start_sample / float(sample_rate)) + win_start
-        if is_timeline_lock and mix_settings.sync_mode == "auto" and not is_true_multi_overlap:
+        if is_timeline_lock and mix_settings.sync_mode == "auto" and not is_true_multi_overlap and not is_locked_seg:
             hard_limit_sec = min(nxt_start - safety_margin_sec, full_dur - 0.05) if has_next else max(placed_sec_now + 0.35, full_dur - 0.05)
             eff_rem_win = max(0.32, hard_limit_sec - placed_sec_now)
             cur_len_sec = len(y_clip) / float(sample_rate)

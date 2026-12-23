@@ -35,8 +35,12 @@ from studio.audio_qc import build_audio_qc_report
 from studio.autofit_engine import (
     AUTOFIT_PRESETS,
     analyze_project_autofit_status,
+    apply_manual_segment_speed,
     autofit_project_segments,
+    compute_segment_timing_windows,
+    compute_translated_waveform_peaks,
     reset_project_autofit,
+    split_text_linguistically_safe,
     verify_and_repair_timeline_sync,
 )
 from studio.cache_manager import (
@@ -691,6 +695,13 @@ def api_get_waveform(project_id: str):
     return {"duration": proj.video.duration, "sample_rate": 16000, "peaks": []}
 
 
+@app.get("/api/projects/{project_id}/waveform/translated")
+def api_get_translated_waveform(project_id: str):
+    """Compute real translated speech waveform peaks aligned to scheduled timeline positions."""
+    proj = _require_project(project_id)
+    return compute_translated_waveform_peaks(proj, num_bins=700)
+
+
 # ---------------------------------------------------------------------------
 # Transcription & Segment Editor Endpoints
 # ---------------------------------------------------------------------------
@@ -925,19 +936,29 @@ def api_split_segment(project_id: str, seg_id: int, req: SplitSegmentReq):
     ratio = max(0.2, min(0.8, float(req.split_ratio)))
     mid_t = round(seg.start + (seg.end - seg.start) * ratio, 2)
 
-    def _split_txt(txt: str) -> tuple[str, str]:
-        words = txt.split()
-        if len(words) >= 2:
-            k = max(1, min(len(words) - 1, int(round(len(words) * ratio))))
-            return " ".join(words[:k]), " ".join(words[k:])
-        k = max(1, int(round(len(txt) * ratio)))
-        return txt[:k], txt[k:]
+    o1, o2 = split_text_linguistically_safe(seg.original_text, ratio=ratio)
+    t1, t2 = split_text_linguistically_safe(seg.translated_text, ratio=ratio) if seg.translated_text else ("", "")
 
-    o1, o2 = _split_txt(seg.original_text)
-    t1, t2 = _split_txt(seg.translated_text) if seg.translated_text else ("", "")
-
-    seg1 = seg.model_copy(update={"end": mid_t, "original_text": o1, "translated_text": t1, "status": "edited", "voice_audio_path": None})
-    seg2 = seg.model_copy(update={"start": mid_t, "original_text": o2, "translated_text": t2, "status": "edited", "voice_audio_path": None})
+    seg1 = seg.model_copy(update={
+        "end": mid_t,
+        "original_text": o1,
+        "translated_text": t1,
+        "status": "edited",
+        "voice_audio_path": None,
+        "autofit_audio_path": None,
+        "scheduled_start": None,
+        "scheduled_end": None,
+    })
+    seg2 = seg.model_copy(update={
+        "start": mid_t,
+        "original_text": o2,
+        "translated_text": t2,
+        "status": "edited",
+        "voice_audio_path": None,
+        "autofit_audio_path": None,
+        "scheduled_start": None,
+        "scheduled_end": None,
+    })
 
     proj.segments = proj.segments[:idx] + [seg1, seg2] + proj.segments[idx + 1 :]
     for new_i, s in enumerate(proj.segments, start=1):
@@ -972,6 +993,157 @@ def api_merge_segments(project_id: str, req: MergeSegmentsReq):
     proj.segments = new_list
     save_project(proj)
     return proj.model_dump()
+
+
+class ExtendWindowReq(BaseModel):
+    extra_sec: Optional[float] = None  # None = auto-extend into full safe silent gap
+
+
+class MoveClipReq(BaseModel):
+    delta_ms: Optional[int] = None
+    new_start: Optional[float] = None
+
+
+class TimingLockReq(BaseModel):
+    locked: Optional[bool] = None  # None = toggle
+
+
+class SegmentSpeedReq(BaseModel):
+    speed: float = 1.0
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/extend-window")
+def api_extend_segment_window(project_id: str, seg_id: int, req: ExtendWindowReq):
+    """Safely extend a dialogue window into available silent gap without overlapping the next speaker."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    if seg.timing_locked:
+        raise HTTPException(status_code=400, detail="Segment timing is locked. Unlock timing first.")
+
+    if seg.original_start_locked is None:
+        seg.original_start_locked = seg.start
+    if seg.original_end_locked is None:
+        seg.original_end_locked = seg.end
+
+    windows = compute_segment_timing_windows(
+        proj.segments,
+        video_duration=proj.video.duration,
+        safety_margin_ms=proj.audio_mix.autofit_safety_margin_ms,
+        allow_gap_extension=True,
+        global_offset_ms=proj.audio_mix.global_offset_ms,
+    )
+    win = windows.get(seg.id, {})
+    safe_max_end = float(win.get("safe_extend_end", seg.end))
+    g_off = float(proj.audio_mix.global_offset_ms or 0) / 1000.0
+    max_raw_end = max(seg.end, safe_max_end - g_off - (seg.timing_offset_ms / 1000.0))
+
+    if req.extra_sec is not None and req.extra_sec > 0:
+        target_end = min(max_raw_end, round(seg.end + float(req.extra_sec), 3))
+    else:
+        target_end = round(max_raw_end, 3)
+
+    added_sec = round(max(0.0, target_end - seg.end), 3)
+    seg.end = target_end
+    analyze_project_autofit_status(proj)
+    save_project(proj)
+    return {"segment": seg.model_dump(), "added_sec": added_sec, "new_end": seg.end, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/move-clip")
+def api_move_segment_clip(project_id: str, seg_id: int, req: MoveClipReq):
+    """Move a segment's clip on the timeline (by delta_ms or exact new_start) safely inside video bounds."""
+    proj = _require_project(project_id)
+    ordered = sorted(proj.segments, key=lambda s: (s.start, s.id))
+    idx = next((i for i, s in enumerate(ordered) if s.id == seg_id), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    seg = ordered[idx]
+    if seg.timing_locked:
+        raise HTTPException(status_code=400, detail="Segment timing is locked. Unlock timing first.")
+
+    if seg.original_start_locked is None:
+        seg.original_start_locked = seg.start
+    if seg.original_end_locked is None:
+        seg.original_end_locked = seg.end
+
+    dur = max(0.15, seg.end - seg.start)
+    vid_dur = max(float(proj.video.duration or 0.0), max((s.end for s in ordered), default=0.0))
+    margin = max(0.03, float(proj.audio_mix.autofit_safety_margin_ms or 80) / 1000.0)
+
+    if req.new_start is not None:
+        desired_start = float(req.new_start)
+    elif req.delta_ms is not None:
+        desired_start = seg.start + (float(req.delta_ms) / 1000.0)
+    else:
+        desired_start = seg.start
+
+    min_s = 0.0
+    if idx > 0 and ordered[idx - 1].speaker_id == seg.speaker_id:
+        min_s = max(0.0, ordered[idx - 1].end + margin)
+    max_s = max(min_s, (vid_dur - dur) if vid_dur > dur else desired_start)
+    if idx + 1 < len(ordered) and ordered[idx + 1].speaker_id == seg.speaker_id:
+        max_s = min(max_s, max(min_s, ordered[idx + 1].start - dur - margin))
+
+    clamped_start = round(max(min_s, min(max_s, desired_start)), 3)
+    seg.start = clamped_start
+    seg.end = round(clamped_start + dur, 3)
+    seg.scheduled_start = clamped_start
+    if seg.autofit_adjusted_duration:
+        seg.scheduled_end = round(clamped_start + float(seg.autofit_adjusted_duration), 3)
+    analyze_project_autofit_status(proj)
+    save_project(proj)
+    return {"segment": seg.model_dump(), "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/timing-lock")
+def api_toggle_segment_timing_lock(project_id: str, seg_id: int, req: TimingLockReq):
+    """Lock or unlock a segment's timing so Auto-Fit & sync scheduler never alter it."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    seg.timing_locked = (not seg.timing_locked) if req.locked is None else bool(req.locked)
+    analyze_project_autofit_status(proj)
+    save_project(proj)
+    return {"segment": seg.model_dump(), "locked": seg.timing_locked, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/speed")
+def api_apply_segment_speed(project_id: str, seg_id: int, req: SegmentSpeedReq):
+    """Adjust speaking speed for a single segment using formant-preserving Rubber Band & re-measure duration."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    if seg.timing_locked:
+        raise HTTPException(status_code=400, detail="Segment timing is locked. Unlock timing first.")
+    settings = load_settings()
+    try:
+        res = apply_manual_segment_speed(proj, seg, req.speed, settings)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    save_project(proj)
+    return {**res, "segment": seg.model_dump(), "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/reset-timing")
+def api_reset_segment_timing(project_id: str, seg_id: int):
+    """Restore original word-aligned timestamps, unlock timing, reset speed & offset cleanly."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    if seg.original_start_locked is not None:
+        seg.start = seg.original_start_locked
+    if seg.original_end_locked is not None:
+        seg.end = seg.original_end_locked
+    seg.timing_offset_ms = 0
+    seg.timing_locked = False
+    reset_project_autofit(proj, segment_ids=[seg_id])
+    save_project(proj)
+    return {"segment": seg.model_dump(), "project": proj.model_dump()}
 
 
 @app.get("/api/projects/{project_id}/segments/{seg_id}/orig-audio")

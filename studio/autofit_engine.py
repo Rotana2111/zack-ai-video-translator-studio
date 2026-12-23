@@ -42,9 +42,17 @@ AUTOFIT_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 # Khmer dependent vowels, signs & coeng subscript — NEVER split immediately before these!
-_KHMER_NON_STARTER = re.compile(r"^[\u17B6-\u17D3\u17DD]")
+_KHMER_NON_STARTER = re.compile(r"^[\u17B6-\u17D3\u17DD\u200B\u200C\u200D]")
+_KHMER_CLUSTER_RE = re.compile(
+    r"[\u1780-\u17B3](?:\u17D2[\u1780-\u17B3])*[\u17B4-\u17D1\u17D3\u17DD]*|.",
+    re.DOTALL,
+)
+_KHMER_CONNECTOR_WORDS = (
+    "ហើយ", "ប៉ុន្តែ", "ព្រោះ", "ដើម្បី", "ដែល", "បើ", "ដូច្នេះ", "តែ", "ឬ", "និង",
+    "ទោះបី", "ខណៈ", "ពេល", "បន្ទាប់មក", "ដូចនេះ", "អញ្ចឹង", "ចឹង", "ក៏",
+)
 _KHMER_CONNECTOR_SPLIT = re.compile(
-    r"\s+(?=(?:ហើយ|ប៉ុន្តែ|ព្រោះ|ដើម្បី|ដែល|បើ|ដូច្នេះ|តែ|ឬ|និង|ទោះបី|ខណៈ|ពេល|បន្ទាប់មក|ដូចនេះ))"
+    r"(?:\s+|(?<=[\u1780-\u17FF]))(?=(?:ហើយ|ប៉ុន្តែ|ព្រោះ|ដើម្បី|ដែល|បើ|ដូច្នេះ|បន្ទាប់មក|ទោះបី|ខណៈ|ដូចនេះ|អញ្ចឹង|និង))"
 )
 
 
@@ -53,13 +61,81 @@ def get_autofit_preset_config(preset: str | None) -> dict[str, Any]:
     return AUTOFIT_PRESETS.get(key, AUTOFIT_PRESETS["timeline_lock"])
 
 
+def tokenize_khmer_clusters(text: str) -> list[str]:
+    """
+    Break text into atomic Khmer grapheme/syllable clusters so no split ever cuts
+    a base consonant from its Coeng subscript (\u17D2+C) or dependent vowels/signs.
+    """
+    if not text:
+        return []
+    return _KHMER_CLUSTER_RE.findall(text)
+
+
+def split_text_linguistically_safe(text: str, ratio: float = 0.5) -> tuple[str, str]:
+    """
+    Split a dialogue line into two natural halves near `ratio` (0.2..0.8) WITHOUT ever
+    cutting inside an English word or a Khmer syllable/phonetic cluster!
+    """
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return "", ""
+    r = max(0.2, min(0.8, float(ratio)))
+    target_idx = int(round(len(clean) * r))
+
+    # 1. Prefer sentence or clause punctuation near target_idx
+    punct_cuts = [
+        m.end()
+        for m in re.finditer(r"[។៕.!?,،;؛:]\s*", clean)
+        if int(len(clean) * 0.18) <= m.end() <= int(len(clean) * 0.85)
+    ]
+    if punct_cuts:
+        cut = min(punct_cuts, key=lambda idx: abs(idx - target_idx))
+        left, right = clean[:cut].strip(), clean[cut:].strip()
+        if left and right:
+            return left, right
+
+    # 2. Prefer Khmer discourse connectors (works even in space-less Khmer!)
+    if re.search(r"[\u1780-\u17FF]", clean):
+        conn_cuts = [
+            m.start()
+            for m in _KHMER_CONNECTOR_SPLIT.finditer(clean)
+            if int(len(clean) * 0.20) <= m.start() <= int(len(clean) * 0.82)
+            and not _KHMER_NON_STARTER.match(clean[m.start() : m.start() + 2])
+        ]
+        if conn_cuts:
+            cut = min(conn_cuts, key=lambda idx: abs(idx - target_idx))
+            left, right = clean[:cut].strip(), clean[cut:].strip()
+            if left and right:
+                return left, right
+
+    # 3. Prefer whitespace word boundaries (verifying next char is not a Khmer combining mark)
+    space_cuts = [
+        m.start()
+        for m in re.finditer(r"\s+", clean)
+        if int(len(clean) * 0.15) <= m.start() <= int(len(clean) * 0.88)
+        and not _KHMER_NON_STARTER.match(clean[m.end() : m.end() + 2])
+    ]
+    if space_cuts:
+        cut = min(space_cuts, key=lambda idx: abs(idx - target_idx))
+        left, right = clean[:cut].strip(), clean[cut:].strip()
+        if left and right:
+            return left, right
+
+    # 4. Space-less Khmer/CJK fallback: split strictly between atomic grapheme clusters!
+    clusters = tokenize_khmer_clusters(clean)
+    if len(clusters) >= 2:
+        k = max(1, min(len(clusters) - 1, int(round(len(clusters) * r))))
+        return "".join(clusters[:k]).strip(), "".join(clusters[k:]).strip()
+    return clean, ""
+
+
 # ---------------------------------------------------------------------------
 # 1. Khmer-Safe Natural Sentence & Phrase Segmentation (Requirement 4)
 # ---------------------------------------------------------------------------
-def split_khmer_natural_phrases(text: str, max_phrase_chars: int = 72) -> list[str]:
+def split_khmer_natural_phrases(text: str, max_phrase_chars: int = 68) -> list[str]:
     """
     Split long Khmer (or multilingual) dialogue into natural spoken phrases at meaningful
-    sentence/clause boundaries WITHOUT ever cutting inside a Khmer word or syllable cluster.
+    sentence/clause/connector boundaries WITHOUT ever cutting inside a Khmer word or syllable cluster.
     Preserves 100% of translated words in exact original order.
     """
     clean = re.sub(r"\s+", " ", (text or "").strip())
@@ -82,38 +158,33 @@ def split_khmer_natural_phrases(text: str, max_phrase_chars: int = 72) -> list[s
                 phrases.append(cl)
                 continue
 
-            # Level 3: Split at safe whitespace-preceded Khmer discourse connectors
+            # Level 3: Split at safe Khmer discourse connectors (works with OR without spaces!)
             sub_parts = [p.strip() for p in _KHMER_CONNECTOR_SPLIT.split(cl) if p.strip()]
             buf = ""
             for sp in sub_parts:
                 if not buf:
                     buf = sp
                 elif len(buf) + 1 + len(sp) <= max_phrase_chars:
-                    buf = f"{buf} {sp}"
+                    sep = " " if (not buf.endswith(" ") and not re.search(r"[\u1780-\u17FF]$", buf)) else " "
+                    buf = f"{buf}{sep}{sp}".strip()
                 else:
                     phrases.append(buf)
                     buf = sp
             if buf:
-                # Level 4: If still very long & has spaces, split ONLY at space boundaries where next char is NOT a Khmer combining mark
-                while len(buf) > max_phrase_chars * 1.45 and " " in buf:
-                    space_positions = [
-                        m.start()
-                        for m in re.finditer(r"\s+", buf)
-                        if 18 <= m.start() <= len(buf) - 12
-                        and not _KHMER_NON_STARTER.match(buf[m.end() : m.end() + 2])
-                    ]
-                    if not space_positions:
+                # Level 4: Split long remaining clause strictly on space or Khmer grapheme-cluster boundaries
+                while len(buf) > max_phrase_chars * 1.35:
+                    left, right = split_text_linguistically_safe(buf, ratio=min(0.65, max(0.35, max_phrase_chars / float(len(buf)))))
+                    if not left or not right or left == buf:
                         break
-                    cut = min(space_positions, key=lambda idx: abs(idx - max_phrase_chars))
-                    phrases.append(buf[:cut].strip())
-                    buf = buf[cut:].strip()
+                    phrases.append(left)
+                    buf = right
                 if buf:
                     phrases.append(buf)
 
     # Merge tiny trailing fragments (< 14 chars) back into previous phrase so rhythm stays natural
     merged: list[str] = []
     for ph in phrases:
-        if merged and len(ph) < 14 and len(merged[-1]) + len(ph) + 1 <= int(max_phrase_chars * 1.3):
+        if merged and len(ph) < 14 and len(merged[-1]) + len(ph) + 1 <= int(max_phrase_chars * 1.35):
             merged[-1] = f"{merged[-1]} {ph}".strip()
         else:
             merged.append(ph)
@@ -132,7 +203,10 @@ def compute_segment_timing_windows(
 ) -> dict[int, dict[str, float | bool]]:
     """
     Calculate exact per-segment timing windows in seconds using actual dialogue boundaries:
-      available_duration = next_dialogue_start - current_dialogue_start - safety_margin
+      - Sequential turns: available_duration = next_dialogue_start - current_dialogue_start - safety_margin
+      - Genuine overlapping original conversations (two different speakers talking simultaneously):
+        preserves each overlapping speaker's full original window up to the next non-overlapping or
+        same-speaker turn instead of crushing the first speaker into a tiny 0.2s slice!
     Never assumes the entire remaining video duration is available speech time.
     """
     ordered = sorted(segments or [], key=lambda s: (s.start, s.id))
@@ -146,25 +220,55 @@ def compute_segment_timing_windows(
         cur_end = max(cur_start + 0.15, seg.end + g_off + (seg.timing_offset_ms / 1000.0))
         orig_dur = round(cur_end - cur_start, 4)
 
-        if i + 1 < len(ordered):
-            nxt = ordered[i + 1]
-            nxt_start = max(cur_start + 0.15, nxt.start + g_off + (nxt.timing_offset_ms / 1000.0))
+        # Detect genuine simultaneous multi-speaker overlap with previous or next segment
+        prev_seg = ordered[i - 1] if i > 0 else None
+        prev_end = max(0.0, prev_seg.end + g_off + (prev_seg.timing_offset_ms / 1000.0)) if prev_seg else 0.0
+        overlaps_prev_diff_spk = bool(
+            prev_seg is not None
+            and prev_seg.speaker_id != seg.speaker_id
+            and (cur_start < prev_end - 0.10)
+        )
+
+        # Find the true bounding next turn (skipping simultaneous different-speaker overlaps!)
+        nxt_immediate = ordered[i + 1] if i + 1 < len(ordered) else None
+        overlaps_next_diff_spk = False
+        bounding_next = nxt_immediate
+        if nxt_immediate is not None:
+            nxt_imm_start = max(0.0, nxt_immediate.start + g_off + (nxt_immediate.timing_offset_ms / 1000.0))
+            if nxt_immediate.speaker_id != seg.speaker_id and (nxt_imm_start < cur_end - 0.10):
+                overlaps_next_diff_spk = True
+                # Look ahead for the next same-speaker turn or a turn starting after cur_end
+                bounding_next = None
+                for j in range(i + 1, len(ordered)):
+                    cand = ordered[j]
+                    cand_s = max(0.0, cand.start + g_off + (cand.timing_offset_ms / 1000.0))
+                    if cand.speaker_id == seg.speaker_id or cand_s >= cur_end - 0.05:
+                        bounding_next = cand
+                        break
+
+        is_genuine_overlap = bool(overlaps_prev_diff_spk or overlaps_next_diff_spk or seg.overlap_detected)
+
+        if bounding_next is not None:
+            nxt_start = max(cur_start + 0.15, bounding_next.start + g_off + (bounding_next.timing_offset_ms / 1000.0))
             raw_window = max(0.20, nxt_start - cur_start - margin_sec)
             if allow_gap_extension:
-                # Cap borrowed silent gap at +2.2s beyond orig_end while strictly staying before nxt_start - margin
                 avail_dur = round(min(raw_window, orig_dur + 2.2), 4)
             else:
                 avail_dur = round(min(orig_dur, raw_window), 4)
+            if overlaps_next_diff_spk:
+                # Never shrink a genuinely overlapping speaker below their real original spoken duration
+                avail_dur = round(max(avail_dur, min(orig_dur, raw_window)), 4)
             has_next = True
             next_start_out = round(nxt_start, 4)
+            safe_extend_end = round(max(cur_end, min(nxt_start - margin_sec, cur_end + 3.0)), 4)
         else:
             max_tail = min(1.5, max(0.0, vid_dur - cur_end)) if vid_dur > cur_end else 0.8
             avail_dur = round(orig_dur + (max_tail if allow_gap_extension else 0.0), 4)
             has_next = False
             next_start_out = round(min(vid_dur, cur_end + max_tail) if vid_dur > 0 else cur_end + max_tail, 4)
+            safe_extend_end = round(min(vid_dur, cur_end + max_tail) if vid_dur > 0 else cur_end + max_tail, 4)
 
         if i > 0:
-            prev_end = max(0.0, ordered[i - 1].end + g_off + (ordered[i - 1].timing_offset_ms / 1000.0))
             safe_lead_in = round(min(0.10, max(0.0, cur_start - prev_end - margin_sec)), 4)
         else:
             safe_lead_in = round(min(0.10, cur_start), 4)
@@ -179,6 +283,8 @@ def compute_segment_timing_windows(
             "safe_lead_in_sec": safe_lead_in,
             "available_duration": max(0.20, avail_dur),
             "silent_gap_after_sec": round(max(0.0, next_start_out - cur_end), 4),
+            "safe_extend_end": safe_extend_end,
+            "is_genuine_overlap": is_genuine_overlap,
         }
     return windows
 
@@ -323,22 +429,22 @@ def _synthesize_phrases_edge_measured(
     target_sr: int,
     work_dir: Path,
     seg_id: int,
+    target_duration_sec: float = 0.0,
 ) -> tuple[np.ndarray, float, int]:
     """
     Synthesize text via Primary Edge-TTS — automatically splitting long Khmer dialogue into
-    meaningful syllable-safe phrases, decoding MP3 natively in-memory via libsndfile (zero ffmpeg spawn!),
-    trimming each phrase's dead air, stitching in exact order with crisp 75ms natural pauses,
-    and measuring the ACTUAL decoded audio duration!
+    meaningful syllable-safe phrases, decoding MP3 natively in-memory via libsndfile,
+    trimming each phrase's dead air, adaptively distributing natural inter-phrase pauses
+    (35ms–105ms) to fit inside `target_duration_sec`, and measuring the ACTUAL decoded duration!
     Returns (audio_array, actual_measured_duration_sec, phrase_count).
     """
     from studio.voice_engine import _edge_tts_save, _prepare_tts_text, _resolve_script_safe_edge_voice, _run_async
 
     clean_full = _prepare_tts_text(text, target_language)
     is_khmer = bool(re.search(r"[\u1780-\u17FF]", clean_full))
-    phrases = split_khmer_natural_phrases(clean_full, max_phrase_chars=72) if (is_khmer and len(clean_full) >= 65) else [clean_full]
+    phrases = split_khmer_natural_phrases(clean_full, max_phrase_chars=68) if (is_khmer and len(clean_full) >= 58) else [clean_full]
 
     phrase_arrays: list[np.ndarray] = []
-    pause_gap = np.zeros(int(target_sr * 0.075), dtype=np.float32)  # 75ms crisp natural phrase pause
 
     for p_i, ph in enumerate(phrases):
         eff_vid = _resolve_script_safe_edge_voice(ph, voice_id, "female" if "Sreymom" in voice_id or "Jenny" in voice_id else "male")
@@ -372,6 +478,15 @@ def _synthesize_phrases_edge_measured(
     if len(phrase_arrays) == 1:
         stitched = phrase_arrays[0]
     else:
+        # Adaptive pause distribution across phrases within available timing window
+        speech_sum_sec = sum(len(a) for a in phrase_arrays) / float(target_sr)
+        n_gaps = len(phrase_arrays) - 1
+        if target_duration_sec > 0.3 and n_gaps > 0:
+            slack = max(0.0, target_duration_sec - speech_sum_sec)
+            pause_sec = max(0.035, min(0.105, slack / float(n_gaps)))
+        else:
+            pause_sec = 0.070
+        pause_gap = np.zeros(int(target_sr * pause_sec), dtype=np.float32)
         parts: list[np.ndarray] = []
         for idx, arr in enumerate(phrase_arrays):
             parts.append(arr)
@@ -401,14 +516,18 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
         global_offset_ms=mix.global_offset_ms,
     )
 
-    counts = {"MATCHED": 0, "AUTO-FITTED": 0, "OVERFLOW": 0, "NEEDS REVIEW": 0}
+    counts = {"MATCHED": 0, "AUTO-FITTED": 0, "OVERFLOW": 0, "NEEDS REVIEW": 0, "LOCKED": 0}
     rows: list[dict[str, Any]] = []
+    natural_limit = float(getattr(mix, "autofit_natural_speed_limit", 1.35) or 1.35)
 
     for seg in sorted(project.segments or [], key=lambda s: (s.start, s.id)):
         win = windows.get(seg.id, {})
         orig_dur = float(win.get("orig_duration", max(0.2, seg.end - seg.start)))
         avail_dur = float(win.get("available_duration", orig_dur))
+        gap_after = float(win.get("silent_gap_after_sec", 0.0))
+        is_gen_ov = bool(win.get("is_genuine_overlap", False))
         seg.autofit_available_sec = round(avail_dur, 3)
+        seg.gap_after_sec = round(gap_after, 3)
 
         cur_text = (seg.translated_text or seg.original_text or "").strip()
         cur_hash = compute_text_hash(cur_text) if cur_text else ""
@@ -425,6 +544,12 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
         if eff_dur > 0:
             seg.autofit_adjusted_duration = round(eff_dur, 4)
 
+        # Adaptive alignment calculations (Section 5)
+        req_spd = round(max(0.5, raw_dur / max(0.20, avail_dur)), 3) if raw_dur > 0 else 1.0
+        timing_adj_needed = round(max(0.0, raw_dur - avail_dur), 3) if raw_dur > 0 else 0.0
+        seg.required_playback_speed = req_spd
+        seg.timing_adjustment_needed_sec = timing_adj_needed
+
         text_stale = bool(cur_hash and seg.autofit_text_hash and seg.autofit_text_hash != cur_hash)
         if not text_stale and cur_hash and seg.source_text_hash and seg.voice_audio_path:
             if seg.translated_text.strip() and seg.source_text_hash != cur_hash and not seg.autofit_text_hash:
@@ -432,11 +557,26 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
                     text_stale = True
 
         overflow_sec = round(max(0.0, eff_dur - avail_dur), 3) if eff_dur > 0 else 0.0
-        if not raw_exists or seg.status == "error" or text_stale:
+        if is_gen_ov:
+            ov_risk = "genuine_overlap"
+        elif overflow_sec > 0.025:
+            ov_risk = "high"
+        elif eff_dur > 0 and eff_dur > avail_dur - 0.15:
+            ov_risk = "low"
+        else:
+            ov_risk = "none"
+        seg.overlap_risk = ov_risk
+
+        measured_spd = round(float(seg.actual_playback_speed or seg.autofit_applied_speed or 1.0), 3)
+        exceeds_nat = bool(measured_spd > natural_limit + 0.02)
+
+        if bool(getattr(seg, "timing_locked", False)):
+            status = "LOCKED"
+        elif not raw_exists or seg.status == "error" or text_stale:
             status = "NEEDS REVIEW"
         elif overflow_sec > 0.025:
             status = "OVERFLOW"
-        elif af_exists and (float(seg.actual_playback_speed or seg.autofit_applied_speed or 1.0) > 1.005 or len(seg.autofit_steps_applied) > 0):
+        elif af_exists and (measured_spd > 1.005 or len(seg.autofit_steps_applied) > 0):
             status = "AUTO-FITTED"
         else:
             status = "MATCHED"
@@ -446,7 +586,6 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
         seg.sync_overflow = status == "OVERFLOW"
         counts[status] = counts.get(status, 0) + 1
 
-        measured_spd = round(float(seg.actual_playback_speed or seg.autofit_applied_speed or 1.0), 3)
         rows.append(
             {
                 "segment_id": seg.id,
@@ -458,9 +597,16 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
                 "scheduled_end": seg.scheduled_end,
                 "orig_duration": round(orig_dur, 3),
                 "available_duration": round(avail_dur, 3),
+                "gap_after_sec": round(gap_after, 3),
                 "raw_voice_duration": round(raw_dur, 3),
                 "adjusted_duration": round(eff_dur, 3),
+                "required_playback_speed": req_spd,
                 "applied_speed": measured_spd,
+                "timing_adjustment_needed_sec": timing_adj_needed,
+                "overlap_risk": ov_risk,
+                "is_genuine_overlap": is_gen_ov,
+                "exceeds_natural_limit": exceeds_nat,
+                "timing_locked": bool(getattr(seg, "timing_locked", False)),
                 "overflow_sec": overflow_sec,
                 "status": status,
                 "steps_applied": list(seg.autofit_steps_applied or []),
@@ -560,6 +706,17 @@ def autofit_project_segments(
         if cancel_check and cancel_check():
             raise RuntimeError("Auto-Fit cancelled by user.")
 
+        # Respect user Timing Lock — never alter locked clips automatically!
+        if bool(getattr(seg, "timing_locked", False)):
+            seg.autofit_status = "LOCKED"
+            with counts_lock:
+                stats["matched"] += 1
+                stats["done"] += 1
+                d_n = stats["done"]
+            if progress_cb:
+                progress_cb(round((d_n / total) * 100.0, 1), f"Auto-Fit {d_n}/{len(targets)} (Locked #{seg.id})")
+            return
+
         win = windows.get(seg.id, {})
         avail_dur = float(win.get("available_duration", max(0.3, seg.end - seg.start)))
         seg.autofit_available_sec = round(avail_dur, 4)
@@ -627,18 +784,47 @@ def autofit_project_segments(
                 baseline_speech_dur = max(0.15, len(y_work) / float(target_sr))
                 cur_dur = baseline_speech_dur
 
-        # Step C: Smart measured native TTS rate + Khmer phrase segmentation
-        # Only perform network Edge-TTS regen when ratio is in the natural sweet spot:
-        # tiny <=4.5% nudges and extreme impossible overflows finish locally in ~10ms via Rubberband!
+        # Step C: Smart single-pass concise rephrase (Priority #4) + native TTS rate + Long Khmer phrase distribution
         need_ratio = cur_dur / max(0.25, avail_dur)
         max_regen_ratio = 4.5 if (mix.autofit_preset or "").lower() == "timeline_lock" else 2.25
+        natural_limit = float(getattr(mix, "autofit_natural_speed_limit", 1.35) or 1.35)
         if cur_dur > avail_dur + 0.015 and mix.autofit_allow_tts_regen and cur_text and (1.045 < need_ratio <= max_regen_ratio):
+            synth_text = cur_text
+            did_rephrase = False
+            if (
+                need_ratio > max(1.22, natural_limit * 0.92)
+                and bool(getattr(mix, "autofit_allow_auto_rephrase", True))
+                and not seg.user_edited_trans
+                and len(cur_text) >= 24
+            ):
+                try:
+                    from studio.translation_engine import suggest_concise_rewrite
+
+                    rw = suggest_concise_rewrite(
+                        seg=seg,
+                        target_language=project.target_language,
+                        available_sec=avail_dur,
+                        actual_dur_sec=cur_dur,
+                        settings=settings,
+                        story_context=project.name,
+                    )
+                    cand_txt = (rw.get("suggestion") or "").strip()
+                    if rw.get("changed") and cand_txt and len(cand_txt) < len(cur_text) and len(cand_txt) >= max(8, int(len(cur_text) * 0.42)):
+                        seg.ai_shortened_suggestion = cand_txt
+                        synth_text = cand_txt
+                        did_rephrase = True
+                except Exception as exc:
+                    log.debug("Concise rephrase skipped for seg #%d: %s", seg.id, exc)
+
             res = resolve_and_validate_segment(project, seg, settings, templates_map, single_voice_speaker=single_spk)
             if res.valid and res.selected_engine == "edge_tts":
-                needed_pct = int(round((need_ratio - 1.0) * 100.0))
+                # Estimate ratio after condensation so we pick a smooth, natural native rate in ONE network call!
+                len_factor = (len(synth_text) / float(max(1, len(cur_text)))) if did_rephrase else 1.0
+                est_ratio = max(1.0, need_ratio * len_factor)
+                needed_pct = int(round((est_ratio - 1.0) * 100.0))
                 req_rate = max(3, min(max_native_rate, needed_pct))
                 y_reg, reg_dur, n_ph = _synthesize_phrases_edge_measured(
-                    text=cur_text,
+                    text=synth_text,
                     target_language=project.target_language,
                     voice_id=res.edge_voice_id,
                     rate_pct=req_rate,
@@ -646,16 +832,27 @@ def autofit_project_segments(
                     target_sr=target_sr,
                     work_dir=voices_dir,
                     seg_id=seg.id,
+                    target_duration_sec=avail_dur,
                 )
                 if len(y_reg) > int(target_sr * 0.20):
                     if reg_dur > avail_dur:
                         y_reg, _ = optimize_khmer_phrase_pauses(y_reg, target_sr, target_duration_sec=avail_dur)
                     new_dur = len(y_reg) / float(target_sr)
-                    achieved_spd = baseline_speech_dur / max(0.10, new_dur)
-                    if new_dur < cur_dur - 0.02 and achieved_spd <= max_speed + 0.001:
+                    if did_rephrase and new_dur < cur_dur - 0.10:
                         y_work = y_reg
+                        seg.translated_text = synth_text
+                        cur_text = synth_text
+                        cur_hash = compute_text_hash(cur_text)
+                        # Natural 1.0x baseline of the rephrased text so Step D measures true speed honestly
+                        baseline_speech_dur = max(0.15, new_dur * (1.0 + (req_rate / 100.0)))
                         ph_tag = f",{n_ph}ph" if n_ph > 1 else ""
-                        steps.append(f"tts_rate(+{req_rate}%{ph_tag}->{achieved_spd:.2f}x)")
+                        steps.append(f"concise_rephrase+tts(+{req_rate}%{ph_tag},-{cur_dur - new_dur:.2f}s)")
+                    else:
+                        achieved_spd = baseline_speech_dur / max(0.10, new_dur)
+                        if new_dur < cur_dur - 0.02 and achieved_spd <= max_speed + 0.001:
+                            y_work = y_reg
+                            ph_tag = f",{n_ph}ph" if n_ph > 1 else ""
+                            steps.append(f"tts_rate(+{req_rate}%{ph_tag}->{achieved_spd:.2f}x)")
 
         # Step D: Closed-loop iterative Rubberband pitch-preserving time-stretch (up to 2 measured passes)
         for _spass in range(2):
@@ -727,7 +924,7 @@ def autofit_project_segments(
                 f"Auto-Fit {d_n}/{len(targets)}: #{seg.id} -> {seg.autofit_status} (meas {true_measured_speed:.2f}x)",
             )
 
-    workers = min(6, max(1, len(targets)))
+    workers = min(3 if mix.autofit_allow_tts_regen else 6, max(1, len(targets)))
     if workers <= 1:
         for seg in targets:
             _fit_one(seg)
@@ -790,7 +987,125 @@ def reset_project_autofit(project: Project, segment_ids: list[int] | None = None
 
 
 # ---------------------------------------------------------------------------
-# 7. Synchronization Verification, Auto-Repair & Structured Sync Report
+# 6. Manual Speaking Speed Control & Real Translated Waveform Peaks (Section 6)
+# ---------------------------------------------------------------------------
+def apply_manual_segment_speed(
+    project: Project,
+    seg: Segment,
+    speed: float,
+    settings: AppSettings,
+) -> dict[str, Any]:
+    """
+    Apply a user-selected speaking speed (0.75x..1.60x) to a single segment using
+    formant-preserving Rubber Band, save the adjusted WAV, and re-measure actual duration!
+    """
+    spd = max(0.75, min(1.60, float(speed)))
+    if not seg.voice_audio_path or not os.path.exists(seg.voice_audio_path):
+        raise RuntimeError(f"Segment #{seg.id} has no generated voice audio yet.")
+
+    target_sr = int(settings.audio_sample_rate or 24000)
+    voices_dir = Path(project.project_dir) / "voices"
+    voices_dir.mkdir(parents=True, exist_ok=True)
+    cur_text = (seg.translated_text or seg.original_text or "").strip()
+    cur_hash = compute_text_hash(cur_text) if cur_text else f"seg{seg.id}"
+
+    y_raw = _read_mono_f32(seg.voice_audio_path, target_sr)
+    y_base, _ = khmer_safe_trim_edges(y_raw, target_sr, threshold_db=-46.0, pad_ms=55)
+    base_dur = max(0.15, len(y_base) / float(target_sr))
+
+    if abs(spd - 1.0) <= 0.01:
+        y_out = y_base
+    else:
+        y_out = time_stretch_audio(y_base, target_sr, spd)
+
+    y_out = polish_vocal_clip(y_out, target_sr, normalize_loudness=project.audio_mix.normalize_dub_loudness)
+    y_out = _apply_short_edge_fades(y_out, target_sr, fade_ms=10)
+
+    out_af = voices_dir / f"autofit_seg_{seg.id:04d}_{cur_hash[:8]}.wav"
+    sf.write(str(out_af), np.clip(y_out, -0.96, 0.96), target_sr)
+
+    final_dur = probe_audio_duration_exact(out_af)
+    meas_spd = round(max(0.70, base_dur / max(0.10, final_dur)), 3)
+
+    seg.speed_override = round(spd, 2)
+    seg.autofit_audio_path = str(out_af)
+    seg.autofit_adjusted_duration = round(final_dur, 4)
+    seg.autofit_applied_speed = meas_spd
+    seg.actual_playback_speed = meas_spd
+    seg.autofit_text_hash = cur_hash
+    seg.autofit_steps_applied = [f"manual_speed({spd:.2f}x->meas {meas_spd:.2f}x)"]
+
+    rep = analyze_project_autofit_status(project)
+    row = next((r for r in rep.get("segments", []) if r["segment_id"] == seg.id), {})
+    return {"segment_id": seg.id, "measured_speed": meas_spd, "adjusted_duration": round(final_dur, 4), "row": row}
+
+
+def compute_translated_waveform_peaks(project: Project, num_bins: int = 700) -> dict[str, Any]:
+    """
+    Compute the REAL Translated Speech Waveform peak envelope aligned to the project timeline
+    from the actual generated/fitted segment WAV files on disk.
+    """
+    segs = sorted(project.segments or [], key=lambda s: (s.start, s.id))
+    total_dur = max(
+        float(project.video.duration or 0.0),
+        max((float(s.scheduled_end or s.end or 0.0) for s in segs), default=0.0),
+        1.0,
+    )
+    bins = max(100, min(2000, int(num_bins)))
+    peaks = np.zeros(bins, dtype=np.float32)
+    g_off = float(project.audio_mix.global_offset_ms or 0) / 1000.0
+    placed = 0
+
+    for seg in segs:
+        wav_p = seg.autofit_audio_path if (seg.autofit_audio_path and os.path.exists(seg.autofit_audio_path)) else seg.voice_audio_path
+        if not wav_p or not os.path.exists(wav_p):
+            continue
+        try:
+            y, sr = sf.read(str(wav_p), dtype="float32")
+            if y.ndim > 1:
+                y = y.mean(axis=1)
+            if len(y) == 0 or sr <= 0:
+                continue
+        except Exception:
+            continue
+
+        clip_dur = len(y) / float(sr)
+        c_start = (
+            float(seg.scheduled_start)
+            if seg.scheduled_start is not None
+            else max(0.0, float(seg.start) + g_off + (float(seg.timing_offset_ms or 0) / 1000.0))
+        )
+        c_end = min(total_dur, c_start + clip_dur)
+        if c_end <= c_start:
+            continue
+
+        b0 = max(0, min(bins - 1, int((c_start / total_dur) * bins)))
+        b1 = max(b0 + 1, min(bins, int(np.ceil((c_end / total_dur) * bins))))
+        n_b = b1 - b0
+        if n_b <= 0:
+            continue
+        edges = np.linspace(0, len(y), n_b + 1, dtype=int)
+        for k in range(n_b):
+            chunk = y[edges[k] : edges[k + 1]]
+            if len(chunk) > 0:
+                pk = float(np.max(np.abs(chunk)))
+                if pk > peaks[b0 + k]:
+                    peaks[b0 + k] = pk
+        placed += 1
+
+    mx = float(np.max(peaks)) if len(peaks) else 0.0
+    if mx > 1e-4:
+        peaks = peaks / mx
+
+    return {
+        "duration": round(total_dur, 3),
+        "placed_segments": placed,
+        "peaks": [round(float(v), 3) for v in peaks.tolist()],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Pre-Export 7-Point Synchronization Verification, Auto-Repair & Report
 # ---------------------------------------------------------------------------
 def verify_and_repair_timeline_sync(
     project: Project,
@@ -799,15 +1114,16 @@ def verify_and_repair_timeline_sync(
     auto_repair: bool = True,
 ) -> dict[str, Any]:
     """
-    Section 4 Synchronization Verification & Auto-Repair:
-      1. Inspects every segment against its assigned timeline window:
-         - Detects missing or corrupted WAV files (<= 128 bytes or 0s)
-         - Detects digital clipping (peak >= 0.985)
-         - Detects overlaps, overflows, and start-time drift
-      2. When auto_repair=True, automatically:
-         - Re-synthesizes missing/corrupted voice segments
-         - Runs measured Auto-Fit on overflowing or clipped segments
-      3. Produces and saves the complete structured Synchronization Report on `project.sync_report`.
+    Section 8 Synchronization Verification & Auto-Repair:
+      Validates ALL 7 mandatory pre-export sync criteria:
+        1. Valid timestamps (0 <= start < end)
+        2. Zero unintended dialogue overlaps (genuine simultaneous speakers preserved!)
+        3. Zero clipped speech (peak < 0.985)
+        4. No translated audio outside video duration
+        5. Consistent speaker assignments
+        6. All audio clips fit their intended timeline windows (measured WAV duration)
+        7. Original BGM and SFX preserved when enabled
+      Returns both detailed diagnostics and the structured Synchronization Report table.
     """
     from studio.voice_engine import build_speaker_from_character, synthesize_segment_voice
 
@@ -865,11 +1181,13 @@ def verify_and_repair_timeline_sync(
                         except Exception as exc:
                             repair_errors.append({"segment_id": seg.id, "issue": "missing_or_corrupt", "error": str(exc)})
 
-    # Pass B: Analyze current status & auto-repair overflowing or clipped segments
+    # Pass B: Analyze current status & auto-repair overflowing or clipped segments (respecting timing_locked)
     analyze_project_autofit_status(project)
     if auto_repair:
         need_fix: list[int] = []
         for seg in project.segments or []:
+            if bool(getattr(seg, "timing_locked", False)):
+                continue
             eff_path = seg.autofit_audio_path if (seg.autofit_audio_path and os.path.exists(seg.autofit_audio_path)) else seg.voice_audio_path
             if seg.autofit_status == "OVERFLOW" or _is_wav_clipped(eff_path):
                 need_fix.append(seg.id)
@@ -877,7 +1195,7 @@ def verify_and_repair_timeline_sync(
             autofit_project_segments(project, settings=settings, templates_map=tpl_map, segment_ids=need_fix)
             repaired_autofit = need_fix
 
-    # Final verification scan & Synchronization Report generation
+    # Final verification scan & 7-point Synchronization Report generation
     final_status = analyze_project_autofit_status(project)
     windows = compute_segment_timing_windows(
         project.segments,
@@ -887,58 +1205,146 @@ def verify_and_repair_timeline_sync(
         global_offset_ms=project.audio_mix.global_offset_ms,
     )
 
+    spk_lookup = {s.speaker_id: s for s in project.speakers or []}
+    vid_dur = float(project.video.duration or 0.0)
+    natural_limit = float(getattr(project.audio_mix, "autofit_natural_speed_limit", 1.35) or 1.35)
+
     report_rows: list[dict[str, Any]] = []
     missing_ids: list[int] = []
     clipped_ids: list[int] = []
-    overlap_ids: list[int] = []
+    overflow_ids: list[int] = []
+    unintended_overlap_ids: list[int] = []
+    invalid_timestamp_ids: list[int] = []
+    outside_video_ids: list[int] = []
+    inconsistent_speaker_ids: list[int] = []
     early_late_ids: list[int] = []
 
-    for seg in sorted(project.segments or [], key=lambda x: (x.start, x.id)):
+    ordered_segs = sorted(project.segments or [], key=lambda x: (x.start, x.id))
+    prev_end_actual = 0.0
+    prev_orig_end = 0.0
+    prev_spk_id = ""
+
+    for seg in ordered_segs:
         win = windows.get(seg.id, {})
         avail = float(win.get("available_duration", max(0.2, seg.end - seg.start)))
+        orig_dur = float(win.get("orig_duration", max(0.0, seg.end - seg.start)))
         raw_d = probe_audio_duration_exact(seg.voice_audio_path) if (seg.voice_audio_path and os.path.exists(seg.voice_audio_path)) else 0.0
         eff_p = seg.autofit_audio_path if (seg.autofit_audio_path and os.path.exists(seg.autofit_audio_path)) else seg.voice_audio_path
         fin_d = probe_audio_duration_exact(eff_p) if (eff_p and os.path.exists(eff_p)) else 0.0
 
+        a_start = float(seg.scheduled_start) if seg.scheduled_start is not None else float(win.get("start", seg.start))
+        a_end = float(seg.scheduled_end) if seg.scheduled_end is not None else (a_start + fin_d)
+
         is_miss = _is_wav_corrupt_or_missing(eff_p)
         is_clip = False if is_miss else _is_wav_clipped(eff_p)
         is_ov = bool(not is_miss and fin_d > avail + 0.025)
-        drift_s = round(abs((seg.scheduled_start if seg.scheduled_start is not None else seg.start) - seg.start), 3)
+        drift_s = round(abs(a_start - seg.start), 3)
         is_drift = drift_s > 0.35
+
+        # Check 1: Valid timestamps
+        if seg.start < 0 or seg.end <= seg.start:
+            invalid_timestamp_ids.append(seg.id)
+        # Check 2: Unintended overlap with previous clip (genuine simultaneous speakers allowed!)
+        if prev_spk_id and not is_miss:
+            is_genuine = bool(seg.speaker_id != prev_spk_id and (seg.start < prev_orig_end - 0.10))
+            if not is_genuine and a_start < prev_end_actual - 0.01:
+                unintended_overlap_ids.append(seg.id)
+        # Check 4: Outside video duration
+        if vid_dur > 0.5 and not is_miss and a_end > vid_dur + 0.55:
+            outside_video_ids.append(seg.id)
+        # Check 5: Speaker consistency
+        spk_obj = spk_lookup.get(seg.speaker_id)
+        if project.voice_mode != "single" and (
+            spk_obj is None
+            or spk_obj.assignment_status in ("unassigned", "incompatible")
+            or seg.validation_status in ("unassigned", "incompatible_gender", "missing_speaker")
+        ):
+            inconsistent_speaker_ids.append(seg.id)
 
         if is_miss:
             missing_ids.append(seg.id)
         if is_clip:
             clipped_ids.append(seg.id)
         if is_ov:
-            overlap_ids.append(seg.id)
+            overflow_ids.append(seg.id)
         if is_drift:
             early_late_ids.append(seg.id)
 
+        spd = round(float(seg.actual_playback_speed or seg.autofit_applied_speed or 1.0), 3)
+        if is_miss:
+            friendly_status = "Missing"
+        elif bool(getattr(seg, "timing_locked", False)):
+            friendly_status = "Locked"
+        elif is_clip:
+            friendly_status = "Clipped"
+        elif is_ov or seg.id in unintended_overlap_ids or seg.id in outside_video_ids:
+            friendly_status = "Needs adjustment"
+        elif seg.autofit_status == "AUTO-FITTED" or spd > 1.005:
+            friendly_status = "Fitted"
+        else:
+            friendly_status = "Matched"
+
+        spk_label = spk_obj.display_name if spk_obj else seg.speaker_id
         report_rows.append(
             {
                 "segment_number": seg.id,
                 "speaker_id": seg.speaker_id,
+                "speaker_name": spk_label,
                 "emotion": getattr(seg, "emotion", "neutral") or "neutral",
                 "original_start": round(seg.start, 3),
                 "original_end": round(seg.end, 3),
+                "original_duration": round(orig_dur, 3),
                 "available_duration": round(avail, 3),
                 "generated_duration": round(raw_d, 3),
                 "final_duration": round(fin_d, 3),
-                "speed_adjustment": round(float(seg.actual_playback_speed or seg.autofit_applied_speed or 1.0), 3),
+                "duration_diff": round(fin_d - orig_dur, 3) if fin_d > 0 else 0.0,
+                "speed_adjustment": spd,
+                "exceeds_natural_limit": bool(spd > natural_limit + 0.02),
                 "drift_sec": drift_s,
+                "overlap_risk": getattr(seg, "overlap_risk", "none") or "none",
+                "timing_locked": bool(getattr(seg, "timing_locked", False)),
                 "sync_status": "MISSING" if is_miss else (seg.autofit_status or ("OVERFLOW" if is_ov else "MATCHED")),
+                "status_label": friendly_status,
                 "clipped": is_clip,
             }
         )
 
+        if not is_miss:
+            prev_end_actual = max(prev_end_actual, a_end)
+            prev_orig_end = max(prev_orig_end, seg.end)
+            prev_spk_id = seg.speaker_id
+
+    # Check 7: Original BGM and SFX preserved
+    audio_dir = Path(project.project_dir) / "audio"
+    bgm_ok = (not project.audio_mix.bgm_enabled) or (audio_dir / "bgm.wav").exists() or (not project.stems_ready)
+    sfx_ok = (not project.audio_mix.sfx_enabled) or (audio_dir / "sfx.wav").exists() or (not project.stems_ready)
+    bgm_sfx_ok = bool(bgm_ok and sfx_ok)
+
+    checks = {
+        "valid_timestamps": len(invalid_timestamp_ids) == 0,
+        "no_unintended_overlaps": len(unintended_overlap_ids) == 0,
+        "no_clipped_speech": len(clipped_ids) == 0,
+        "within_video_duration": len(outside_video_ids) == 0,
+        "consistent_speakers": len(inconsistent_speaker_ids) == 0,
+        "clips_fit_windows": len(overflow_ids) == 0 and len(missing_ids) == 0,
+        "bgm_sfx_preserved": bgm_sfx_ok,
+    }
+    all_passed = all(checks.values())
+
     sync_report = {
+        "passed": all_passed,
         "preset": project.audio_mix.autofit_preset,
+        "natural_speed_limit": natural_limit,
         "total_segments": len(report_rows),
         "counts": final_status.get("counts", {}),
+        "checks": checks,
         "missing_or_corrupt_ids": missing_ids,
         "clipped_ids": clipped_ids,
-        "overflow_or_overlap_ids": overlap_ids,
+        "overflow_or_overlap_ids": sorted(set(overflow_ids + unintended_overlap_ids)),
+        "unintended_overlap_ids": unintended_overlap_ids,
+        "invalid_timestamp_ids": invalid_timestamp_ids,
+        "outside_video_ids": outside_video_ids,
+        "inconsistent_speaker_ids": inconsistent_speaker_ids,
         "early_or_late_ids": early_late_ids,
         "repaired_missing_ids": repaired_missing,
         "repaired_autofit_ids": repaired_autofit,

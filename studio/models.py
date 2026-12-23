@@ -118,6 +118,13 @@ class Segment(BaseModel):
     scheduled_start: Optional[float] = None
     scheduled_end: Optional[float] = None
     actual_playback_speed: float = 1.0
+    required_playback_speed: float = 1.0
+    gap_after_sec: float = 0.0
+    overlap_risk: str = "none"  # none | low | high | genuine_overlap
+    timing_adjustment_needed_sec: float = 0.0
+    timing_locked: bool = False
+    original_start_locked: Optional[float] = None
+    original_end_locked: Optional[float] = None
     subtitle_id: int = 0
     ai_shortened_suggestion: str = ""
     scene_id: str = ""
@@ -223,9 +230,11 @@ class AudioMixSettings(BaseModel):
     max_speed_factor: float = 2.20
     min_speed_factor: float = 0.90
     autofit_preset: str = "timeline_lock"  # timeline_lock (Fit Video) | natural (1.05x) | balanced (1.10x) | maximum (1.15x)
+    autofit_natural_speed_limit: float = 1.35
     autofit_safety_margin_ms: int = 80
     autofit_allow_gap_extension: bool = True
     autofit_allow_tts_regen: bool = True
+    autofit_allow_auto_rephrase: bool = True
     global_offset_ms: int = 0
     preserve_silence: bool = True
     use_demucs: bool = True
