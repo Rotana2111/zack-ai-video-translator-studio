@@ -104,10 +104,12 @@ from studio.speaker_engine import (
     delete_speaker_profile,
     diarize_and_match_speakers,
     merge_speaker_profiles,
+    reanalyze_all_speakers_voices,
     recompute_speaker_stats,
     reset_speaker_assignment,
     split_speaker_profile,
 )
+from studio.voice_classifier import diagnose_audio_file, invalidate_voice_classification_cache
 from studio.subtitle_engine import generate_ass, generate_srt, generate_vtt, write_project_subtitles
 from studio.sync_engine import build_synchronized_mix
 from studio.transcription_engine import build_audio_validation_report, transcribe_audio_range
@@ -1216,21 +1218,25 @@ def api_merge_speakers(project_id: str, req: MergeSpeakersReq):
 
 
 @app.post("/api/projects/{project_id}/speakers/rediarize")
-def api_rediarize(project_id: str, req: RediarizeReq, force_unlock: bool = Query(False)):
+def api_rediarize(project_id: str, req: RediarizeReq, force_unlock: bool = Query(False), force_reanalyze: bool = Query(True)):
     proj = _require_project(project_id)
     if not proj.segments:
         raise HTTPException(status_code=400, detail="Transcribe video first.")
     folders = ensure_project_folders(Path(proj.project_dir))
     settings = load_settings()
-    vocals = folders["audio"] / "vocals.wav"
-    if not vocals.exists():
-        vocals = folders["audio"] / "original_16k.wav"
-    if not vocals.exists() and proj.video.source_path:
-        extract_audio_wav(proj.video.source_path, vocals, 16000, 1)
+    if force_reanalyze:
+        invalidate_voice_classification_cache(proj.project_dir)
+
+    # Prefer untouched original_16k.wav so neural Wav2Vec2 & ECAPA-TDNN see clean natural acoustics!
+    audio_src = folders["audio"] / "original_16k.wav"
+    if not audio_src.exists():
+        audio_src = folders["audio"] / "vocals.wav"
+    if not audio_src.exists() and proj.video.source_path:
+        extract_audio_wav(proj.video.source_path, audio_src, 16000, 1)
 
     eff_engine = proj.default_tts_engine or settings.default_tts_engine or "edge_tts"
     proj.segments, proj.speakers = diarize_and_match_speakers(
-        vocals_wav_path=vocals,
+        vocals_wav_path=audio_src,
         segments=proj.segments,
         voices_dir=folders["voices"],
         target_language=proj.target_language,
@@ -1250,28 +1256,84 @@ def api_rediarize(project_id: str, req: RediarizeReq, force_unlock: bool = Query
     return proj.model_dump()
 
 
+@app.post("/api/projects/{project_id}/speakers/reanalyze-voices")
+def api_reanalyze_all_voices(project_id: str, force_reanalyze: bool = Query(True), force_unlock: bool = Query(False)):
+    """Force-reanalyze ALL speaker voice classifications directly from the untouched original audio waveform."""
+    proj = _require_project(project_id)
+    if not proj.speakers:
+        raise HTTPException(status_code=400, detail="No speakers detected yet.")
+    folders = ensure_project_folders(Path(proj.project_dir))
+    audio_src = folders["audio"] / "original_16k.wav"
+    if not audio_src.exists():
+        audio_src = folders["audio"] / "vocals.wav"
+    if not audio_src.exists() and proj.video.source_path:
+        extract_audio_wav(proj.video.source_path, audio_src, 16000, 1)
+    if not audio_src.exists():
+        raise HTTPException(status_code=400, detail="Original audio not available.")
+    settings = load_settings()
+    eff_engine = proj.default_tts_engine or settings.default_tts_engine or "edge_tts"
+    results = reanalyze_all_speakers_voices(
+        proj,
+        audio_src,
+        preferred_engine=eff_engine,
+        force_reanalyze=force_reanalyze,
+        force_unlock=force_unlock,
+    )
+    if proj.characters:
+        build_scenes_and_characters(proj, analyze_visuals=False)
+    save_project(proj)
+    return {"results": results, "project": proj.model_dump()}
+
+
 class LockSpeakerReq(BaseModel):
     locked: bool = True
 
 
 @app.post("/api/projects/{project_id}/speakers/{speaker_id}/analyze")
-def api_analyze_speaker(project_id: str, speaker_id: str):
-    """Run deep multi-feature acoustic voice analysis (F0, F1/F2/F3, VTL, HNR, H1-H2, VAD) on one speaker."""
+def api_analyze_speaker(project_id: str, speaker_id: str, force_reanalyze: bool = Query(True)):
+    """Run pretrained Wav2Vec2 neural + full acoustic voice analysis on one speaker."""
     proj = _require_project(project_id)
     folders = ensure_project_folders(Path(proj.project_dir))
-    audio_src = folders["audio"] / "vocals.wav"
+    audio_src = folders["audio"] / "original_16k.wav"
     if not audio_src.exists():
-        audio_src = folders["audio"] / "original_16k.wav"
+        audio_src = folders["audio"] / "vocals.wav"
     if not audio_src.exists() and proj.video.source_path:
         extract_audio_wav(proj.video.source_path, audio_src, 16000, 1)
     if not audio_src.exists():
         raise HTTPException(status_code=400, detail="Original audio not available for analysis.")
     try:
-        res = analyze_single_speaker_voice(proj, speaker_id, audio_src)
+        res = analyze_single_speaker_voice(proj, speaker_id, audio_src, force_reanalyze=force_reanalyze)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     save_project(proj)
     return {"result": res, "project": proj.model_dump()}
+
+
+@app.post("/api/diagnostics/classify-voice-audio")
+async def api_diagnostics_classify_voice_audio(
+    file: UploadFile = File(...),
+    expected_label: str = Query(""),
+):
+    """
+    Diagnostic Voice Classifier Testing Interface:
+    Accepts any uploaded audio/video file, normalizes to 16 kHz mono WAV, runs Silero VAD +
+    pretrained `audeering/wav2vec2-large-robust-24-ft-age-gender` + full acoustic feature summary,
+    and returns waveform peaks, speech segments, pitch distribution, probabilities, model metadata,
+    processing time, and optional verification against a manually supplied ground-truth label.
+    """
+    suffix = Path(file.filename or "sample.wav").suffix.lower() or ".wav"
+    with tempfile.TemporaryDirectory(prefix="diag_voice_") as td:
+        raw_path = Path(td) / f"upload{suffix}"
+        wav_path = Path(td) / "diag_16k.wav"
+        with open(raw_path, "wb") as out_f:
+            shutil.copyfileobj(file.file, out_f)
+        try:
+            extract_audio_wav(str(raw_path), wav_path, sample_rate=16000, channels=1)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not decode uploaded audio: {exc}")
+        report = diagnose_audio_file(wav_path, expected_label=expected_label)
+        report["filename"] = file.filename or "sample.wav"
+        return report
 
 
 @app.post("/api/projects/{project_id}/speakers/{speaker_id}/lock")

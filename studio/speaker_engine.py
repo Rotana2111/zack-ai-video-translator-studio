@@ -42,6 +42,14 @@ from studio.voice_analyzer import (
     extract_ecapa_embedding,
     extract_ecapa_embeddings_batch,
 )
+from studio.voice_classifier import (
+    LABEL_FEMININE,
+    LABEL_MASCULINE,
+    LABEL_UNKNOWN,
+    classify_speaker_audio_segments,
+    invalidate_voice_classification_cache,
+    save_voice_classification_cache,
+)
 
 log = get_logger("speakers")
 
@@ -876,7 +884,8 @@ def _cluster_ecapa_embeddings(
         return np.zeros(n, dtype=int), 1
 
     # Single-speaker homogeneity check in calibrated ECAPA-TDNN cosine distance space:
-    # Same-speaker clips (normal/fast/quiet/BGM) stay well below p90 < 0.62 & median < 0.48
+    # Same-speaker clips (normal/fast/quiet/BGM) stay well below p90 < 0.58 & median < 0.45.
+    # Real multi-speaker TV/movie scenes (e.g., 4-5 family members in one room) have median >= 0.68!
     dists = pdist(E, metric="cosine") if n >= 2 else np.array([0.0])
     d_med = float(np.median(dists))
     d_p90 = float(np.percentile(dists, 90))
@@ -884,7 +893,9 @@ def _cluster_ecapa_embeddings(
         return np.zeros(n, dtype=int), 1
 
     best_k = 1
-    best_score = 0.24  # Empirically calibrated silhouette threshold for 192-dim ECAPA-TDNN cosine space
+    # Adaptive silhouette threshold: real multi-speaker rooms (d_med >= 0.68) have naturally
+    # tighter inter-cluster silhouettes (0.16..0.24) than studio-clean synthetic 2-speaker clips!
+    best_score = 0.16 if d_med >= 0.68 else 0.24
     best_labels = np.zeros(n, dtype=int)
 
     for k in range(2, upper_k + 1):
@@ -903,7 +914,7 @@ def _cluster_ecapa_embeddings(
             continue
 
     # Post-cluster Returning-Speaker Merge:
-    # Two clusters with ECAPA-TDNN centroid cosine similarity >= 0.50 are the SAME returning speaker -> merge!
+    # Two clusters with ECAPA-TDNN centroid cosine similarity >= 0.56 are the SAME returning speaker -> merge!
     if best_k > 1:
         merged = best_labels.copy()
         changed = True
@@ -920,7 +931,7 @@ def _cluster_ecapa_embeddings(
                 for j_idx in range(i_idx + 1, len(uniq)):
                     c1, c2 = uniq[i_idx], uniq[j_idx]
                     sim = float(np.dot(centers[c1], centers[c2]))
-                    if sim >= 0.50:
+                    if sim >= 0.56:
                         merged[merged == c2] = c1
                         changed = True
                         break
@@ -1001,14 +1012,58 @@ def _save_project_speaker_cache(
     speakers: list[SpeakerProfile],
     embedding_backend: str,
 ) -> None:
-    """Persist speaker analysis & embeddings exclusively inside THIS project's isolated cache folder."""
+    """
+    Persist speaker embeddings and voice classifications in TWO STRICTLY SEPARATED
+    per-project cache files inside `<project_dir>/cache/` (zero cross-project contamination):
+      1. `speaker_embeddings_cache.json` (ECAPA-TDNN speaker identity embeddings only)
+      2. `voice_classification_cache.json` (Wav2Vec2 voice-characteristic probabilities only)
+    """
     if not project_dir:
         return
     try:
-        cache_path = Path(project_dir) / "cache" / "speaker_analysis_cache.json"
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "schema_version": "speaker_ecapa_v1",
+        cache_dir = Path(project_dir) / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Separate Speaker Embeddings Cache
+        emb_payload = {
+            "schema_version": "speaker_embeddings_v1",
+            "project_id": project_id,
+            "video_fingerprint": video_fingerprint,
+            "audio_fingerprint": audio_fingerprint,
+            "embedding_backend": embedding_backend,
+            "speakers": [
+                {
+                    "speaker_id": s.speaker_id,
+                    "embedding_dim": len(s.voice_embedding or []),
+                    "voice_embedding": s.voice_embedding or [],
+                }
+                for s in speakers
+            ],
+        }
+        (cache_dir / "speaker_embeddings_cache.json").write_text(
+            json.dumps(emb_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        # 2. Separate Voice Classification Cache
+        cls_map: dict[str, dict[str, Any]] = {}
+        for s in speakers:
+            vc = s.voice_characteristics or {}
+            cls_map[s.speaker_id] = {
+                "final_classification": vc.get("classification_label", LABEL_UNKNOWN),
+                "masculine_prob": vc.get("masculine_prob", 0.0),
+                "feminine_prob": vc.get("feminine_prob", 0.0),
+                "child_prob": vc.get("child_prob", 0.0),
+                "confidence": s.gender_confidence,
+                "estimated_age": vc.get("estimated_age", 0.0),
+                "usable_speech_sec": vc.get("usable_speech_sec", 0.0),
+                "model_name": vc.get("classifier_model", ""),
+                "model_version": vc.get("classifier_version", ""),
+            }
+        save_voice_classification_cache(project_dir, project_id, video_fingerprint, audio_fingerprint, cls_map)
+
+        # Legacy summary file kept cleanly in sync for backwards compatibility
+        legacy_payload = {
+            "schema_version": "speaker_ecapa_v2",
             "project_id": project_id,
             "video_fingerprint": video_fingerprint,
             "audio_fingerprint": audio_fingerprint,
@@ -1018,16 +1073,20 @@ def _save_project_speaker_cache(
                     "speaker_id": s.speaker_id,
                     "detected_gender": s.detected_gender,
                     "effective_gender": s.gender,
+                    "classification_label": (s.voice_characteristics or {}).get("classification_label", LABEL_UNKNOWN),
+                    "masculine_prob": (s.voice_characteristics or {}).get("masculine_prob", 0.0),
+                    "feminine_prob": (s.voice_characteristics or {}).get("feminine_prob", 0.0),
                     "confidence_pct": int(round((s.gender_confidence or 0.5) * 100)),
-                    "voice_characteristics": s.voice_characteristics,
                     "embedding_dim": len(s.voice_embedding or []),
                 }
                 for s in speakers
             ],
         }
-        cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        (cache_dir / "speaker_analysis_cache.json").write_text(
+            json.dumps(legacy_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
     except Exception as exc:
-        log.debug("Could not write isolated speaker cache: %s", exc)
+        log.debug("Could not write isolated speaker caches: %s", exc)
 
 
 def diarize_and_match_speakers(
@@ -1270,33 +1329,29 @@ def diarize_and_match_speakers(
         first_app = round(min(s.start for s in spk_segs), 2)
         last_app = round(max(s.end for s in spk_segs), 2)
         total_dur = round(sum(max(0.0, s.end - s.start) for s in spk_segs), 2)
-        eff_speech_dur = spk_vad_secs if spk_vad_secs > 0.1 else total_dur
 
-        cls_res = classify_voice_characteristics(
-            spk_f0s,
-            spk_cents,
-            total_duration=eff_speech_dur,
-            vtl_ratios=spk_vtls,
-            lpc_f3_values=spk_f3s,
-            f0_p25_values=spk_p25s,
-            low_hi_f0_values=spk_lhs,
-            formant_f1_values=spk_f1s,
-            formant_f2_values=spk_f2s,
-            vtl_cm_values=spk_vtls_cm,
-            hnr_values=spk_hnrs,
-            h1_h2_values=spk_h12s,
-        )
-        # Rule: Medium confidence -> analyze more audio from the same speaker!
-        if cls_res["confidence_level"] == "medium":
-            cls_res = _refine_medium_confidence_speaker(y_16k, sr_16k, spk_segs, cls_res)
+        # Dedicated Pretrained Neural Voice-Characteristic Classifier (`audeering/wav2vec2-large-robust-24-ft-age-gender`):
+        # Evaluates multiple clean Silero-VAD speech segments (targeting 5-12s+ usable speech),
+        # aggregates masculine/feminine/child probabilities, and flags individual conflicting segments
+        # WITHOUT ever reclassifying a stable speaker from one unusual sentence!
+        cls_res = classify_speaker_audio_segments(y_16k, sr_16k, spk_segs, max_segments=16, target_speech_sec=12.0)
 
         gender = str(cls_res["gender"])
         g_conf = float(cls_res["confidence"])
         conf_level = str(cls_res["confidence_level"])
-        med_f0 = float(cls_res["median_f0_hz"])
+        ac_feat = cls_res.get("acoustic_features") or {}
+        pitch_dist = cls_res.get("pitch_distribution") or {}
+        med_f0 = float(ac_feat.get("f0_median_hz") or (float(np.median(spk_f0s)) if spk_f0s else 0.0))
 
-        med_iqr = float(np.median(spk_iqrs)) if spk_iqrs else 0.0
-        med_cent = float(np.median(spk_cents)) if spk_cents else 1500.0
+        # Flag any individual segments that strongly contradict the stable speaker classification for review
+        conflict_ids = set(cls_res.get("conflicting_segment_ids") or [])
+        if conflict_ids:
+            for seg_obj in spk_segs:
+                if seg_obj.id in conflict_ids:
+                    seg_obj.needs_review = True
+
+        med_iqr = float(pitch_dist.get("iqr_hz") or (float(np.median(spk_iqrs)) if spk_iqrs else 0.0))
+        med_cent = float(ac_feat.get("spectral_centroid_hz") or (float(np.median(spk_cents)) if spk_cents else 1500.0))
         med_energy = float(np.median(spk_energies)) if spk_energies else -25.0
         avg_wps = round(float(np.mean([float(s.speech_speed_wps or 0.0) for s in spk_segs if (s.speech_speed_wps or 0.0) > 0])) if any((s.speech_speed_wps or 0.0) > 0 for s in spk_segs) else 2.6, 2)
         emo_counts: dict[str, int] = {}
@@ -1307,29 +1362,41 @@ def diarize_and_match_speakers(
 
         voice_chars = summarize_voice_characteristics(med_f0, med_iqr, med_cent, med_energy, gender)
         voice_chars.update({
+            "classification_label": cls_res["final_classification"],  # MASCULINE_SOUNDING | FEMININE_SOUNDING | UNKNOWN
             "voice_profile": cls_res["voice_profile"],
+            "masculine_prob": cls_res["masculine_prob"],
+            "feminine_prob": cls_res["feminine_prob"],
+            "child_prob": cls_res["child_prob"],
+            "estimated_age": cls_res["estimated_age"],
             "confidence_pct": cls_res["confidence_pct"],
             "vocal_age_profile": cls_res["vocal_age_profile"],
-            "resonance": cls_res["resonance"],
+            "resonance": voice_chars.get("tone_summary", "Balanced"),
             "classification_reason": cls_res["reason"],
-            "f0_p25_hz": round(float(np.median(spk_p25s)), 1) if spk_p25s else 0.0,
-            "f0_p75_hz": round(float(np.median(spk_p75s)), 1) if spk_p75s else 0.0,
-            "formant_f1_hz": round(float(np.median(spk_f1s)), 1) if spk_f1s else 0.0,
-            "formant_f2_hz": round(float(np.median(spk_f2s)), 1) if spk_f2s else 0.0,
-            "formant_f3_hz": round(float(np.median(spk_f3s)), 1) if spk_f3s else 0.0,
-            "lpc_f3_hz": round(float(np.median(spk_f3s)), 1) if spk_f3s else 0.0,
-            "vtl_cm": round(float(np.median(spk_vtls_cm)), 2) if spk_vtls_cm else 0.0,
+            "classifier_model": cls_res["model_name"],
+            "classifier_version": cls_res["model_version"],
+            "classification_time_ms": cls_res["processing_time_ms"],
+            "usable_speech_sec": cls_res["usable_speech_sec"],
+            "analyzed_segment_count": cls_res["analyzed_segment_count"],
+            "conflicting_segment_ids": list(conflict_ids),
+            "f0_p10_hz": pitch_dist.get("p10_hz", 0.0),
+            "f0_p25_hz": pitch_dist.get("p25_hz", round(float(np.median(spk_p25s)), 1) if spk_p25s else 0.0),
+            "f0_p75_hz": pitch_dist.get("p75_hz", round(float(np.median(spk_p75s)), 1) if spk_p75s else 0.0),
+            "f0_p90_hz": pitch_dist.get("p90_hz", 0.0),
+            "formant_f1_hz": ac_feat.get("formant_f1_hz", round(float(np.median(spk_f1s)), 1) if spk_f1s else 0.0),
+            "formant_f2_hz": ac_feat.get("formant_f2_hz", round(float(np.median(spk_f2s)), 1) if spk_f2s else 0.0),
+            "formant_f3_hz": ac_feat.get("formant_f3_hz", round(float(np.median(spk_f3s)), 1) if spk_f3s else 0.0),
+            "lpc_f3_hz": ac_feat.get("formant_f3_hz", round(float(np.median(spk_f3s)), 1) if spk_f3s else 0.0),
+            "vtl_cm": ac_feat.get("vtl_cm", round(float(np.median(spk_vtls_cm)), 2) if spk_vtls_cm else 0.0),
             "vtl_ratio": round(float(np.median(spk_vtls)), 3) if spk_vtls else 0.0,
-            "low_hi_f0_ratio": round(float(np.median(spk_lhs)), 4) if spk_lhs else 0.0,
-            "hnr_db": round(float(np.median(spk_hnrs)), 2) if spk_hnrs else 0.0,
-            "h1_h2_db": round(float(np.median(spk_h12s)), 2) if spk_h12s else 0.0,
-            "snr_db": round(float(np.median(spk_snrs)), 1) if spk_snrs else 0.0,
-            "vad_speech_sec": round(spk_vad_secs, 2),
+            "low_hi_f0_ratio": ac_feat.get("low_hi_f0_ratio", round(float(np.median(spk_lhs)), 4) if spk_lhs else 0.0),
+            "hnr_db": ac_feat.get("hnr_db", round(float(np.median(spk_hnrs)), 2) if spk_hnrs else 0.0),
+            "h1_h2_db": ac_feat.get("h1_h2_db", round(float(np.median(spk_h12s)), 2) if spk_h12s else 0.0),
+            "snr_db": ac_feat.get("snr_db", round(float(np.median(spk_snrs)), 1) if spk_snrs else 0.0),
+            "vad_speech_sec": round(cls_res["usable_speech_sec"] or spk_vad_secs, 2),
             "vad_speech_ratio": round(float(np.mean(spk_vad_ratios)), 2) if spk_vad_ratios else 0.0,
             "avg_wps": avg_wps,
             "dominant_emotion": dom_emotion,
             "embedding_backend": embedding_backend,
-            "refined_multi_sample": bool(cls_res.get("refined_multi_sample", False)),
         })
 
         ref_wav_path, ref_text = _extract_best_speaker_reference(
@@ -1437,19 +1504,25 @@ def analyze_single_speaker_voice(
     project: Project,
     speaker_id: str,
     audio_wav_path: str | Path,
+    force_reanalyze: bool = True,
 ) -> dict[str, Any]:
     """
-    Deep acoustic re-analysis for ONE speaker ('Analyze Voice' button):
-      - Pools all non-overlapping Silero-VAD verified speech segments of this speaker
-      - Computes full F0 percentiles, F1/F2/F3 formants, VTL cm, HNR, H1-H2, SNR, VAD ratio,
-        vocal age profile, resonance & ECAPA-TDNN embedding
-      - Updates speaker.voice_characteristics & detected_gender (never overrides locked speaker!)
+    Deep neural + acoustic re-analysis for ONE speaker ('Analyze Voice' button):
+      - Invalidates stale voice_classification_cache.json when force_reanalyze=True
+      - Runs pretrained `audeering/wav2vec2-large-robust-24-ft-age-gender` across multiple clean
+        Silero-VAD speech segments (targeting 5-12s+ usable speech)
+      - Computes Masculine / Feminine / Child probabilities, F0 percentiles, F1/F2/F3 formants,
+        VTL cm, HNR, H1-H2, SNR, VAD ratio & conflicting segment flags
+      - Updates speaker.voice_characteristics & detected_gender (never overrides a LOCKED speaker!)
     """
     spk = next((s for s in project.speakers if s.speaker_id == speaker_id), None)
     if not spk:
         raise ValueError(f"Speaker '{speaker_id}' not found.")
     if not os.path.exists(str(audio_wav_path)):
         raise FileNotFoundError(f"Audio file not found: {audio_wav_path}")
+
+    if force_reanalyze and project.project_dir:
+        invalidate_voice_classification_cache(project.project_dir)
 
     spk_segs = [s for s in project.segments if s.speaker_id == speaker_id]
     y, sr = sf.read(str(audio_wav_path), dtype="float32")
@@ -1460,77 +1533,49 @@ def analyze_single_speaker_voice(
     else:
         y_16k = y
 
-    clips: list[np.ndarray] = []
-    stats_list: list[dict[str, Any]] = []
-    total_vad_sec = 0.0
-    ordered = sorted(spk_segs, key=lambda s: (1 if s.overlap_detected else 0, -(s.end - s.start)))
-    for seg in ordered[:40]:
-        s_i = max(0, int(seg.start * 16000))
-        e_i = min(len(y_16k), int(seg.end * 16000))
-        _, st, clip = analyze_speech_acoustics(y_16k[s_i:e_i], 16000, use_vad=True, apply_denoise_if_noisy=True)
-        if st.get("is_speech") and clip is not None and len(clip) >= 2400:
-            stats_list.append(st)
-            clips.append(clip)
-            total_vad_sec += float(st.get("vad_speech_sec", 0.0))
-            if total_vad_sec >= 30.0:
-                break
+    cls_res = classify_speaker_audio_segments(y_16k, 16000, spk_segs, max_segments=16, target_speech_sec=12.0)
+    ac_feat = cls_res.get("acoustic_features") or {}
+    pitch_dist = cls_res.get("pitch_distribution") or {}
+    conflict_ids = set(cls_res.get("conflicting_segment_ids") or [])
+    for seg_obj in spk_segs:
+        if seg_obj.id in conflict_ids:
+            seg_obj.needs_review = True
 
-    if not stats_list and spk.reference_audio_path and os.path.exists(spk.reference_audio_path):
-        yr, srr = sf.read(spk.reference_audio_path, dtype="float32")
-        if yr.ndim > 1:
-            yr = yr.mean(axis=1)
-        _, st, clip = analyze_speech_acoustics(yr, srr, use_vad=True, apply_denoise_if_noisy=True)
-        if st.get("is_speech"):
-            stats_list.append(st)
-            if clip is not None:
-                clips.append(clip)
-            total_vad_sec = float(st.get("vad_speech_sec", 0.0))
-
-    cls_res = classify_voice_characteristics(
-        [st["f0_med"] for st in stats_list if st["f0_med"] > 0],
-        [st["centroid"] for st in stats_list if st["centroid"] > 0],
-        total_duration=total_vad_sec,
-        vtl_ratios=[st["vtl_ratio"] for st in stats_list if st["vtl_ratio"] > 0],
-        lpc_f3_values=[st["formant_f3"] for st in stats_list if st["formant_f3"] > 0],
-        f0_p25_values=[st["f0_p25"] for st in stats_list if st["f0_p25"] > 0],
-        low_hi_f0_values=[st["low_hi_f0"] for st in stats_list if st["low_hi_f0"] >= 0],
-        formant_f1_values=[st["formant_f1"] for st in stats_list if st["formant_f1"] > 0],
-        formant_f2_values=[st["formant_f2"] for st in stats_list if st["formant_f2"] > 0],
-        vtl_cm_values=[st["vtl_cm"] for st in stats_list if st["vtl_cm"] > 0],
-        hnr_values=[st["hnr_db"] for st in stats_list],
-        h1_h2_values=[st["h1_h2_db"] for st in stats_list if st["f0_med"] > 0],
-    )
-
-    if clips:
-        pooled = np.concatenate(clips)[: 16000 * 12]
-        emb = extract_ecapa_embedding(pooled, 16000)
-        if emb is not None:
-            spk.voice_embedding = [round(float(v), 4) for v in emb]
-
-    ev = cls_res["evidence"]
     spk.detected_gender = cls_res["gender"]
     spk.gender_confidence = cls_res["confidence"]
     spk.confidence_level = cls_res["confidence_level"]
-    spk.avg_pitch_hz = cls_res["median_f0_hz"]
+    spk.avg_pitch_hz = float(ac_feat.get("f0_median_hz") or spk.avg_pitch_hz or 0.0)
     spk.voice_characteristics = {
         **(spk.voice_characteristics or {}),
+        "classification_label": cls_res["final_classification"],
         "voice_profile": cls_res["voice_profile"],
+        "masculine_prob": cls_res["masculine_prob"],
+        "feminine_prob": cls_res["feminine_prob"],
+        "child_prob": cls_res["child_prob"],
+        "estimated_age": cls_res["estimated_age"],
         "confidence_pct": cls_res["confidence_pct"],
         "vocal_age_profile": cls_res["vocal_age_profile"],
-        "resonance": cls_res["resonance"],
         "classification_reason": cls_res["reason"],
-        "f0_p25_hz": ev["f0_p25_hz"],
-        "formant_f1_hz": ev["formant_f1_hz"],
-        "formant_f2_hz": ev["formant_f2_hz"],
-        "formant_f3_hz": ev["formant_f3_hz"],
-        "lpc_f3_hz": ev["formant_f3_hz"],
-        "vtl_cm": ev["vtl_cm"],
-        "low_hi_f0_ratio": ev["low_hi_f0_ratio"],
-        "hnr_db": ev["hnr_db"],
-        "h1_h2_db": ev["h1_h2_db"],
-        "vad_speech_sec": round(total_vad_sec, 2),
-        "snr_db": round(float(np.median([st["snr_db"] for st in stats_list])), 1) if stats_list else 0.0,
-        "vad_speech_ratio": round(float(np.mean([st["vad_speech_ratio"] for st in stats_list])), 2) if stats_list else 0.0,
+        "classifier_model": cls_res["model_name"],
+        "classifier_version": cls_res["model_version"],
+        "classification_time_ms": cls_res["processing_time_ms"],
+        "usable_speech_sec": cls_res["usable_speech_sec"],
+        "analyzed_segment_count": cls_res["analyzed_segment_count"],
+        "conflicting_segment_ids": list(conflict_ids),
+        "f0_p10_hz": pitch_dist.get("p10_hz", 0.0),
+        "f0_p25_hz": pitch_dist.get("p25_hz", 0.0),
+        "f0_p75_hz": pitch_dist.get("p75_hz", 0.0),
+        "f0_p90_hz": pitch_dist.get("p90_hz", 0.0),
+        "formant_f1_hz": ac_feat.get("formant_f1_hz", 0.0),
+        "formant_f2_hz": ac_feat.get("formant_f2_hz", 0.0),
+        "formant_f3_hz": ac_feat.get("formant_f3_hz", 0.0),
+        "lpc_f3_hz": ac_feat.get("formant_f3_hz", 0.0),
+        "vtl_cm": ac_feat.get("vtl_cm", 0.0),
+        "low_hi_f0_ratio": ac_feat.get("low_hi_f0_ratio", 0.0),
+        "hnr_db": ac_feat.get("hnr_db", 0.0),
+        "h1_h2_db": ac_feat.get("h1_h2_db", 0.0),
+        "vad_speech_sec": cls_res["usable_speech_sec"],
+        "snr_db": ac_feat.get("snr_db", 0.0),
     }
 
     # Never alter a LOCKED or manually confirmed speaker's effective gender!
@@ -1548,6 +1593,41 @@ def analyze_single_speaker_voice(
         "analysis": cls_res,
         "voice_characteristics": spk.voice_characteristics,
     }
+
+
+def reanalyze_all_speakers_voices(
+    project: Project,
+    audio_wav_path: str | Path,
+    preferred_engine: str = "edge_tts",
+    force_reanalyze: bool = True,
+    force_unlock: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Force-reanalyze ALL speakers' voice classifications directly from the original audio waveform,
+    invalidating old `voice_classification_cache.json` without re-transcribing!
+    """
+    if force_reanalyze and project.project_dir:
+        invalidate_voice_classification_cache(project.project_dir)
+
+    results: list[dict[str, Any]] = []
+    for spk in project.speakers:
+        if force_unlock:
+            spk.locked = False
+            spk.manual_override = False
+        res = analyze_single_speaker_voice(project, spk.speaker_id, audio_wav_path, force_reanalyze=False)
+        results.append(res)
+
+    assign_distinct_speaker_voices(project.speakers, project.target_language, preferred_engine, force_reassign=force_unlock)
+    recompute_speaker_stats(project)
+    _save_project_speaker_cache(
+        project.project_dir,
+        project.id,
+        project.video_fingerprint,
+        project.audio_fingerprint,
+        project.speakers,
+        (project.speakers[0].voice_characteristics or {}).get("embedding_backend", "ecapa_tdnn_192d") if project.speakers else "ecapa_tdnn_192d",
+    )
+    return results
 
 
 def reset_speaker_assignment(

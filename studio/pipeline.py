@@ -360,7 +360,7 @@ class PipelineManager:
             if run_diarization:
                 self._update_job(job_id, stage="diarizing", progress=68.0, message="Detecting speakers & matching Male/Female voices...")
                 segments, speakers = diarize_and_match_speakers(
-                    vocals_wav_path=stems["vocals"] if os.path.exists(stems["vocals"]) else str(wav_16k),
+                    vocals_wav_path=str(wav_16k) if wav_16k.exists() else stems["vocals"],
                     segments=segments,
                     voices_dir=folders["voices"],
                     target_language=project.target_language,
@@ -903,7 +903,7 @@ class PipelineManager:
 
             if need_diarize:
                 self._update_job(job_id, stage="diarizing", progress=44.0, message="Detecting speaking characters & voice characteristics...")
-                voc_src = stems["vocals"] if os.path.exists(stems["vocals"]) else str(wav_16k)
+                voc_src = str(wav_16k) if wav_16k.exists() else stems["vocals"]
                 project.segments, project.speakers = diarize_and_match_speakers(
                     vocals_wav_path=voc_src,
                     segments=project.segments,

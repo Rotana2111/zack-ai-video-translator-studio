@@ -818,7 +818,9 @@ window.StudioViews = (function () {
               </div>
               <div id="sm-eng-status" class="small muted" style="margin-bottom:8px;">Loading engine status...</div>
               <div class="toolbar-group" style="gap:5px;flex-wrap:wrap;">
-                <button class="btn btn-xs btn-primary" id="sm-redetect-spk" ${segs.length === 0 ? "disabled" : ""} title="Re-detect speakers with ECAPA-TDNN & Silero VAD (preserves locked speakers)">🔄 Re-detect Speakers</button>
+                <button class="btn btn-xs btn-primary" id="sm-redetect-spk" ${segs.length === 0 ? "disabled" : ""} title="Re-detect speakers with ECAPA-TDNN & Wav2Vec2 neural voice classifier (preserves locked speakers)">🔄 Re-detect Speakers</button>
+                <button class="btn btn-xs" id="sm-force-reanalyze" ${spks.length === 0 ? "disabled" : ""} title="Invalidate cached voice classifications and force-reanalyze directly from original audio">🧠 Force Re-Analyze</button>
+                <button class="btn btn-xs" id="sm-diag-lab" title="Upload an audio sample to inspect waveform, pitch distribution, Masculine/Feminine probabilities & verify against manual labels">🧪 Voice Classifier Lab</button>
                 <button class="btn btn-xs" id="sm-add-spk" title="Manually add a new speaker">＋ Add</button>
                 <button class="btn btn-xs" id="sm-auto-match" title="Intelligently match speakers to Voice Library">⚡ Auto-Match</button>
                 <button class="btn btn-xs" id="sm-merge-spk" ${spks.length < 2 ? "disabled" : ""} title="Merge two duplicate speakers">🔗 Merge</button>
@@ -835,43 +837,48 @@ window.StudioViews = (function () {
                 ? `<div class="studio-card" style="padding:8px 10px;margin-bottom:10px;overflow-x:auto;">
                      <div class="section-heading" style="margin-bottom:6px;">
                        <span>🎙 Speaker Detection &amp; Voice Management</span>
-                       <span class="small muted">${spks[0]?.voice_characteristics?.embedding_backend === "ecapa_tdnn_192d" ? "ECAPA-TDNN + Silero VAD" : "Acoustic Embeddings"}</span>
+                       <span class="small muted">${esc(spks[0]?.voice_characteristics?.classifier_model ? "Wav2Vec2-AgeGender + ECAPA-TDNN + Silero VAD" : "ECAPA-TDNN + Silero VAD")}</span>
                      </div>
                      <table class="seg-table" style="font-size:12px;">
                        <thead>
                          <tr>
                            <th>Speaker</th>
                            <th>Voice Profile</th>
-                           <th>Confidence</th>
+                           <th>Prob (M / F)</th>
                            <th>Assigned TTS</th>
                            <th>Controls</th>
                          </tr>
                        </thead>
                        <tbody>
                          ${spks.map((s, si) => {
+                           const vc = s.voice_characteristics || {};
                            const vpLabel = s.gender === "male"
                              ? "♂ Masculine-sounding"
                              : s.gender === "female"
                              ? "♀ Feminine-sounding"
                              : s.gender === "neutral"
                              ? "⚪ Neutral"
-                             : "❓ Uncertain";
+                             : "❓ Unknown";
                            const vpCls = s.gender === "male" ? "tag-male" : s.gender === "female" ? "tag-female" : s.gender === "neutral" ? "tag-accent" : "tag-warn";
                            const cPct = Math.round((s.gender_confidence || 0.5) * 100);
                            const cLvl = s.confidence_level || (cPct >= 78 ? "high" : cPct >= 58 ? "medium" : "low");
                            const cCls = cLvl === "high" ? "tag-ok" : cLvl === "medium" ? "tag-accent" : "tag-warn";
+                           const pm = vc.masculine_prob != null ? Math.round(vc.masculine_prob * 100) : null;
+                           const pf = vc.feminine_prob != null ? Math.round(vc.feminine_prob * 100) : null;
+                           const probTxt = pm != null && pf != null ? `${cPct}% (${pm}M/${pf}F)` : `${cPct}%`;
+                           const confConflicts = (vc.conflicting_segment_ids || []).length;
                            const ttsName = s.assigned_character_name || (s.voice_engine === "voxcpm2" && s.reference_audio_path ? "🧬 VoxCPM2 Clone" : "⚠ Manual Selection");
                            return `
                              <tr>
                                <td style="white-space:nowrap;">
                                  <span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${esc(s.color)};margin-right:5px;"></span>
-                                 <strong>Speaker ${String(si + 1).padStart(2, "0")}</strong>${s.locked ? " 🔒" : ""}
+                                 <strong>Speaker ${String(si + 1).padStart(2, "0")}</strong>${s.locked ? " 🔒" : ""}${confConflicts ? ` <span class="tag tag-warn" title="${confConflicts} conflicting segment(s) flagged for review">⚠ ${confConflicts}</span>` : ""}
                                </td>
                                <td><span class="tag ${vpCls}">${vpLabel}</span></td>
-                               <td class="mono"><span class="tag ${cCls}">${cPct}%</span></td>
+                               <td class="mono"><span class="tag ${cCls}">${probTxt}</span></td>
                                <td class="small" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(ttsName)}">${esc(ttsName)}</td>
                                <td style="white-space:nowrap;">
-                                 <button class="btn btn-xs" data-smt-act="analyze" data-smt-id="${esc(s.speaker_id)}" title="Analyze Voice (F0, F1/F2/F3, VTL, HNR, VAD)">🔬</button>
+                                 <button class="btn btn-xs" data-smt-act="analyze" data-smt-id="${esc(s.speaker_id)}" title="Analyze Voice (Wav2Vec2 Probabilities + F0/F1/F2/F3/VTL/HNR)">🔬</button>
                                  <button class="btn btn-xs" data-smt-act="preview" data-smt-id="${esc(s.speaker_id)}" title="Preview Voice">🔊</button>
                                  <button class="btn btn-xs" data-smt-act="change" data-smt-id="${esc(s.speaker_id)}" title="Change Voice">🎭</button>
                                  <button class="btn btn-xs ${s.locked ? "btn-primary" : ""}" data-smt-act="lock" data-smt-id="${esc(s.speaker_id)}" title="${s.locked ? "Unlock Speaker Voice" : "Lock Speaker Voice"}">${s.locked ? "🔒" : "🔓"}</button>
@@ -1202,6 +1209,21 @@ window.StudioViews = (function () {
     document.getElementById("sm-debug-btn")?.addEventListener("click", () => openTtsDebugLogModal());
     document.getElementById("sm-asr-report-btn")?.addEventListener("click", () => openAudioValidationReportModal());
     document.getElementById("sm-clear-cache")?.addEventListener("click", () => openCacheManagerModal());
+    document.getElementById("sm-diag-lab")?.addEventListener("click", () => openVoiceClassifierLabModal());
+    document.getElementById("sm-force-reanalyze")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      A().toast("Force re-analyzing all speakers from original audio with Wav2Vec2...", "info");
+      try {
+        const res = await A().api(`/api/projects/${p.id}/speakers/reanalyze-voices?force_reanalyze=true`, { method: "POST" });
+        A().state.project = res.project;
+        A().toast(`Re-analyzed ${(res.results || []).length} speaker(s) directly from original audio!`, "ok");
+        W().refreshVisiblePanels(["speaker_manager", "transcription", "translation", "smart_inspector"]);
+      } catch (err) {
+        A().toast(`Force re-analyze failed: ${err.message}`, "err");
+      } finally {
+        e.target.disabled = false;
+      }
+    });
     document.getElementById("sm-redetect-spk")?.addEventListener("click", async (e) => {
       e.target.disabled = true;
       A().toast("Re-detecting speakers with ECAPA-TDNN & Silero VAD...", "info");
@@ -3484,33 +3506,242 @@ window.StudioViews = (function () {
   function openSpeakerAcousticModal(result) {
     if (!result) return;
     const a = result.analysis || {};
-    const ev = a.evidence || {};
+    const af = a.acoustic_features || {};
+    const pd = a.pitch_distribution || {};
     const vc = result.voice_characteristics || {};
-    A().openModal(`🔬 Voice Acoustic Analysis — ${result.display_name || result.speaker_id}`, (body) => {
+    const pm = Math.round(((a.masculine_prob ?? vc.masculine_prob ?? 0) * 100));
+    const pf = Math.round(((a.feminine_prob ?? vc.feminine_prob ?? 0) * 100));
+    const pc = Math.round(((a.child_prob ?? vc.child_prob ?? 0) * 100));
+    const clsLbl = a.final_classification || vc.classification_label || "UNKNOWN";
+    const conflicts = a.conflicting_segment_ids || vc.conflicting_segment_ids || [];
+    A().openModal(`🔬 Neural Voice Analysis — ${result.display_name || result.speaker_id}`, (body) => {
       body.innerHTML = `
         <div class="studio-card" style="margin-bottom:10px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <div>
-              <strong style="font-size:15px;">${esc(a.voice_profile || "Uncertain")}</strong>
+              <strong style="font-size:15px;">${esc(clsLbl)}</strong>
               <span class="tag ${a.confidence_level === "high" ? "tag-ok" : a.confidence_level === "medium" ? "tag-accent" : "tag-warn"}" style="margin-left:6px;">${a.confidence_pct ?? 50}% (${esc((a.confidence_level || "low").toUpperCase())})</span>
               ${result.locked ? `<span class="tag tag-ok" style="margin-left:6px;">🔒 Locked</span>` : ""}
             </div>
-            <span class="tag">${esc(a.vocal_age_profile || "adult")} · ${esc(a.resonance || "Balanced")}</span>
+            <span class="tag">Est. Age ~${a.estimated_age ?? vc.estimated_age ?? "--"}y · ${esc(a.vocal_age_profile || "adult")}</span>
+          </div>
+          <div class="grid-3" style="gap:8px;margin-top:8px;">
+            <div><div class="small muted">Masculine Prob</div><strong class="mono" style="color:#60a5fa;">${pm}% (${(a.masculine_prob ?? 0).toFixed(2)})</strong></div>
+            <div><div class="small muted">Feminine Prob</div><strong class="mono" style="color:#f472b6;">${pf}% (${(a.feminine_prob ?? 0).toFixed(2)})</strong></div>
+            <div><div class="small muted">Child Prob</div><strong class="mono">${pc}% (${(a.child_prob ?? 0).toFixed(2)})</strong></div>
           </div>
           <div class="small muted" style="margin-top:6px;">${esc(a.reason || "")}</div>
+          ${conflicts.length ? `<div class="compat-warning" style="margin-top:8px;">⚠ ${conflicts.length} individual segment(s) conflicted with speaker classification and were flagged for review (IDs: ${conflicts.join(", ")}). Speaker identity was preserved.</div>` : ""}
         </div>
         <div class="grid-4" style="gap:8px;margin-bottom:10px;">
-          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">F0 Median / p25</div><strong class="mono">${ev.f0_p50_hz || 0} / ${ev.f0_p25_hz || 0} Hz</strong></div>
-          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Formants F1/F2/F3</div><strong class="mono">${ev.formant_f1_hz || 0} / ${ev.formant_f2_hz || 0} / ${ev.formant_f3_hz || 0} Hz</strong></div>
-          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Vocal Tract (VTL)</div><strong class="mono">${ev.vtl_cm || 0} cm</strong></div>
-          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Chest 80–150Hz Ratio</div><strong class="mono">${ev.low_hi_f0_ratio ?? 0}</strong></div>
-          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">HNR / H1–H2</div><strong class="mono">${ev.hnr_db ?? 0} dB / ${ev.h1_h2_db ?? 0} dB</strong></div>
-          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Silero VAD Speech</div><strong class="mono">${vc.vad_speech_sec || ev.speech_duration_sec || 0}s (${Math.round((vc.vad_speech_ratio || 0) * 100)}%)</strong></div>
-          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Estimated SNR</div><strong class="mono">${vc.snr_db ?? 0} dB</strong></div>
-          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Embedding Model</div><strong class="mono">${esc(vc.embedding_backend || "ecapa_tdnn_192d")}</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">F0 p25 / Median / p75</div><strong class="mono">${pd.p25_hz || vc.f0_p25_hz || 0} / ${pd.median_hz || af.f0_median_hz || 0} / ${pd.p75_hz || vc.f0_p75_hz || 0} Hz</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Formants F1/F2/F3</div><strong class="mono">${af.formant_f1_hz || vc.formant_f1_hz || 0} / ${af.formant_f2_hz || vc.formant_f2_hz || 0} / ${af.formant_f3_hz || vc.formant_f3_hz || 0} Hz</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Vocal Tract (VTL)</div><strong class="mono">${af.vtl_cm || vc.vtl_cm || 0} cm</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Usable Speech / Segs</div><strong class="mono">${a.usable_speech_sec ?? vc.usable_speech_sec ?? 0}s (${a.analyzed_segment_count ?? vc.analyzed_segment_count ?? 0} segs)</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">HNR / H1–H2</div><strong class="mono">${af.hnr_db ?? vc.hnr_db ?? 0} dB / ${af.h1_h2_db ?? vc.h1_h2_db ?? 0} dB</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Estimated SNR</div><strong class="mono">${af.snr_db ?? vc.snr_db ?? 0} dB</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Model &amp; Version</div><strong class="small">${esc(a.model_name || vc.classifier_model || "wav2vec2")}</strong></div>
+          <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">Inference Time</div><strong class="mono">${a.processing_time_ms ?? vc.classification_time_ms ?? 0} ms (${esc(a.device || "cuda")})</strong></div>
         </div>
         <div class="small muted">Audio waveform analysis only — transcript text &amp; subtitles are never used to classify voice characteristics.</div>
       `;
+    });
+  }
+
+  function openVoiceClassifierLabModal() {
+    if (!window._voiceDiagHistory) window._voiceDiagHistory = [];
+    A().openModal("🧪 Voice Characteristic Classifier — Diagnostic Testing Lab", (body) => {
+      const renderLab = (lastRes) => {
+        const hist = window._voiceDiagHistory || [];
+        const labeled = hist.filter((h) => h.expected_label);
+        let tpM = 0, fnM = 0, fpM = 0, tpF = 0, unkM = 0, unkF = 0;
+        labeled.forEach((h) => {
+          if (h.expected_label === "MASCULINE_SOUNDING") {
+            if (h.final_classification === "MASCULINE_SOUNDING") tpM++;
+            else if (h.final_classification === "FEMININE_SOUNDING") fnM++;
+            else unkM++;
+          } else if (h.expected_label === "FEMININE_SOUNDING") {
+            if (h.final_classification === "FEMININE_SOUNDING") tpF++;
+            else if (h.final_classification === "MASCULINE_SOUNDING") fpM++;
+            else unkF++;
+          }
+        });
+        const totM = tpM + fnM + unkM;
+        const totF = tpF + fpM + unkF;
+        const precM = (tpM + fpM) ? ((tpM / (tpM + fpM)) * 100).toFixed(1) : "--";
+        const recM = totM ? ((tpM / totM) * 100).toFixed(1) : "--";
+        const precF = (tpF + fnM) ? ((tpF / (tpF + fnM)) * 100).toFixed(1) : "--";
+        const recF = totF ? ((tpF / totF) * 100).toFixed(1) : "--";
+
+        body.innerHTML = `
+          <div class="studio-card" style="margin-bottom:10px;">
+            <div class="grid-3" style="gap:8px;align-items:end;">
+              <div class="field" style="margin:0;">
+                <label>Upload Original Audio / Video Sample</label>
+                <input type="file" id="vcl-file" accept="audio/*,video/*" />
+              </div>
+              <div class="field" style="margin:0;">
+                <label>Manual Ground-Truth Label (Test Mode)</label>
+                <select id="vcl-exp">
+                  <option value="">None (Inspect Only)</option>
+                  <option value="MASCULINE_SOUNDING">MASCULINE_SOUNDING</option>
+                  <option value="FEMININE_SOUNDING">FEMININE_SOUNDING</option>
+                  <option value="UNKNOWN">UNKNOWN</option>
+                </select>
+              </div>
+              <div>
+                <button class="btn btn-primary" id="vcl-run" style="width:100%;">🔬 Analyze Sample</button>
+              </div>
+            </div>
+            <div id="vcl-status" class="small muted" style="margin-top:6px;">
+              Uses Silero VAD + pretrained <strong>audeering/wav2vec2-large-robust-24-ft-age-gender</strong> + full F0/F1/F2/F3/VTL/HNR acoustics directly on raw 16 kHz audio.
+            </div>
+          </div>
+
+          ${
+            lastRes
+              ? (() => {
+                  const pm = (lastRes.masculine_prob * 100).toFixed(1);
+                  const pf = (lastRes.feminine_prob * 100).toFixed(1);
+                  const pc = (lastRes.child_prob * 100).toFixed(1);
+                  const af = lastRes.acoustic_features || {};
+                  const pd = lastRes.pitch_distribution || {};
+                  const segs = lastRes.detected_speech_segments || [];
+                  const ph = lastRes.pitch_histogram || [];
+                  const clsCls = lastRes.final_classification === "MASCULINE_SOUNDING" ? "tag-male" : lastRes.final_classification === "FEMININE_SOUNDING" ? "tag-female" : "tag-warn";
+                  return `
+                    <div class="studio-card" style="margin-bottom:10px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                        <div>
+                          <strong>${esc(lastRes.filename || "Sample")}</strong>
+                          <span class="tag ${clsCls}" style="margin-left:6px;">${esc(lastRes.final_classification)}</span>
+                          ${lastRes.expected_label ? `<span class="tag ${lastRes.verification_match ? "tag-ok" : "tag-err"}" style="margin-left:6px;">${lastRes.verification_match ? "✅ MATCH" : "❌ MISMATCH"} vs ${esc(lastRes.expected_label)}</span>` : ""}
+                        </div>
+                        <span class="small mono muted">${esc(lastRes.model_name)} (${esc(lastRes.model_version)}) · ${lastRes.processing_time_ms}ms · ${esc(lastRes.device)}</span>
+                      </div>
+
+                      <canvas id="vcl-wave" width="760" height="74" style="width:100%;height:74px;background:rgba(15,23,42,0.55);border-radius:6px;margin-bottom:8px;"></canvas>
+
+                      <div class="grid-3" style="gap:8px;margin-bottom:8px;">
+                        <div class="studio-card" style="margin:0;padding:8px;">
+                          <div class="small muted">Masculine Probability</div>
+                          <div style="font-size:18px;font-weight:700;color:#60a5fa;">${pm}% <span class="small mono">(${lastRes.masculine_prob.toFixed(3)})</span></div>
+                          <div style="height:6px;background:rgba(255,255,255,0.1);border-radius:4px;margin-top:4px;"><div style="height:100%;width:${pm}%;background:#3b82f6;border-radius:4px;"></div></div>
+                        </div>
+                        <div class="studio-card" style="margin:0;padding:8px;">
+                          <div class="small muted">Feminine Probability</div>
+                          <div style="font-size:18px;font-weight:700;color:#f472b6;">${pf}% <span class="small mono">(${lastRes.feminine_prob.toFixed(3)})</span></div>
+                          <div style="height:6px;background:rgba(255,255,255,0.1);border-radius:4px;margin-top:4px;"><div style="height:100%;width:${pf}%;background:#ec4899;border-radius:4px;"></div></div>
+                        </div>
+                        <div class="studio-card" style="margin:0;padding:8px;">
+                          <div class="small muted">Child Prob / Est. Age</div>
+                          <div style="font-size:18px;font-weight:700;">${pc}% · ~${lastRes.estimated_age}y</div>
+                          <div class="small muted">${lastRes.usable_speech_sec}s clean / ${lastRes.original_duration_sec}s total (${lastRes.original_sample_rate_hz}Hz)</div>
+                        </div>
+                      </div>
+
+                      <div class="grid-4" style="gap:6px;margin-bottom:8px;">
+                        <div class="studio-card" style="margin:0;padding:6px 8px;"><div class="small muted">F0 p10/p50/p90</div><strong class="mono small">${pd.p10_hz || 0} / ${pd.median_hz || 0} / ${pd.p90_hz || 0} Hz</strong></div>
+                        <div class="studio-card" style="margin:0;padding:6px 8px;"><div class="small muted">Formants F1/F2/F3</div><strong class="mono small">${af.formant_f1_hz || 0}/${af.formant_f2_hz || 0}/${af.formant_f3_hz || 0} Hz</strong></div>
+                        <div class="studio-card" style="margin:0;padding:6px 8px;"><div class="small muted">VTL / HNR / H1–H2</div><strong class="mono small">${af.vtl_cm || 0}cm · ${af.hnr_db ?? 0}dB · ${af.h1_h2_db ?? 0}dB</strong></div>
+                        <div class="studio-card" style="margin:0;padding:6px 8px;"><div class="small muted">Chest Ratio / SNR</div><strong class="mono small">${af.low_hi_f0_ratio ?? 0} · ${af.snr_db ?? 0} dB</strong></div>
+                      </div>
+
+                      ${
+                        ph.length
+                          ? `<div class="small muted" style="margin-bottom:4px;">Pitch Distribution (Hz): ${ph.map((b) => `<span class="tag">${b.range_hz}Hz: ${b.pct}%</span>`).join(" ")}</div>`
+                          : ""
+                      }
+
+                      <details>
+                        <summary style="cursor:pointer;font-weight:600;font-size:12px;">Detected Speech Segments (${segs.length})</summary>
+                        <div style="max-height:150px;overflow:auto;margin-top:6px;">
+                          <table class="seg-table">
+                            <thead><tr><th>#</th><th>Time</th><th>Speech</th><th>SNR</th><th>P(M)</th><th>P(F)</th><th>P(C)</th></tr></thead>
+                            <tbody>
+                              ${segs.map((sg) => `
+                                <tr>
+                                  <td>#${sg.segment_id}</td>
+                                  <td class="mono small">${sg.start}s–${sg.end}s</td>
+                                  <td class="mono small">${sg.usable_speech_sec}s</td>
+                                  <td class="mono small">${sg.snr_db} dB</td>
+                                  <td class="mono small">${(sg.masculine_prob * 100).toFixed(1)}%</td>
+                                  <td class="mono small">${(sg.feminine_prob * 100).toFixed(1)}%</td>
+                                  <td class="mono small">${(sg.child_prob * 100).toFixed(1)}%</td>
+                                </tr>`).join("")}
+                            </tbody>
+                          </table>
+                        </div>
+                      </details>
+                    </div>`;
+                })()
+              : ""
+          }
+
+          ${
+            labeled.length
+              ? `<div class="studio-card" style="margin:0;">
+                   <div class="section-heading"><span>📊 Manual Verification Session Metrics (${labeled.length} labeled sample(s))</span><button class="btn btn-xs" id="vcl-clr-hist">Clear</button></div>
+                   <div class="grid-4" style="gap:6px;">
+                     <div class="small">M Precision / Recall: <strong>${precM}% / ${recM}%</strong></div>
+                     <div class="small">F Precision / Recall: <strong>${precF}% / ${recF}%</strong></div>
+                     <div class="small">False M→F: <strong>${fnM}/${totM}</strong></div>
+                     <div class="small">False F→M: <strong>${fpM}/${totF}</strong></div>
+                   </div>
+                 </div>`
+              : ""
+          }
+        `;
+
+        // Draw waveform canvas + highlight detected VAD speech regions
+        if (lastRes && Array.isArray(lastRes.waveform_peaks)) {
+          const cv = document.getElementById("vcl-wave");
+          if (cv) {
+            const ctx = cv.getContext("2d");
+            const W = cv.width, H = cv.height;
+            ctx.clearRect(0, 0, W, H);
+            const dur = Math.max(0.1, lastRes.original_duration_sec || 1);
+            ctx.fillStyle = "rgba(59,130,246,0.18)";
+            (lastRes.detected_speech_segments || []).forEach((sg) => {
+              const x0 = (sg.start / dur) * W;
+              const x1 = (sg.end / dur) * W;
+              ctx.fillRect(x0, 0, Math.max(2, x1 - x0), H);
+            });
+            const pks = lastRes.waveform_peaks;
+            const bw = W / Math.max(1, pks.length);
+            ctx.fillStyle = "#93c5fd";
+            pks.forEach((v, idx) => {
+              const bh = Math.max(2, v * (H - 8));
+              ctx.fillRect(idx * bw, (H - bh) / 2, Math.max(1, bw - 1), bh);
+            });
+          }
+        }
+
+        document.getElementById("vcl-clr-hist")?.addEventListener("click", () => { window._voiceDiagHistory = []; renderLab(lastRes); });
+        document.getElementById("vcl-run").onclick = async () => {
+          const inp = document.getElementById("vcl-file");
+          if (!inp?.files?.length) { A().toast("Choose an audio or video file first.", "warn"); return; }
+          const exp = document.getElementById("vcl-exp").value;
+          const btn = document.getElementById("vcl-run");
+          const st = document.getElementById("vcl-status");
+          btn.disabled = true;
+          st.textContent = "Running Silero VAD + Wav2Vec2 neural voice classifier + acoustic analysis...";
+          try {
+            const fd = new FormData();
+            fd.append("file", inp.files[0]);
+            const resp = await fetch(`/api/diagnostics/classify-voice-audio?expected_label=${encodeURIComponent(exp)}`, { method: "POST", body: fd });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.detail || "Classification failed");
+            window._voiceDiagHistory.push(data);
+            renderLab(data);
+          } catch (err) {
+            A().toast(err.message, "err");
+            st.textContent = `Error: ${err.message}`;
+            btn.disabled = false;
+          }
+        };
+      };
+      renderLab(window._voiceDiagHistory[window._voiceDiagHistory.length - 1] || null);
     });
   }
 
