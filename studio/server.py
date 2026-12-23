@@ -30,6 +30,7 @@ from studio.assignment_manager import (
     sync_speaker_character_fields,
     validate_project_assignments,
 )
+from studio.audio_event_engine import analyze_audio_event_timeline, invalidate_speech_detection_cache
 from studio.audio_qc import build_audio_qc_report
 from studio.autofit_engine import (
     AUTOFIT_PRESETS,
@@ -112,7 +113,7 @@ from studio.speaker_engine import (
 from studio.voice_classifier import diagnose_audio_file, invalidate_voice_classification_cache
 from studio.subtitle_engine import generate_ass, generate_srt, generate_vtt, write_project_subtitles
 from studio.sync_engine import build_synchronized_mix
-from studio.transcription_engine import build_audio_validation_report, transcribe_audio_range
+from studio.transcription_engine import build_audio_validation_report, recheck_unclear_segments, transcribe_audio_range
 from studio.translation_engine import get_tm_stats, record_user_translation_edit, suggest_concise_rewrite
 from studio.voice_engine import (
     build_speaker_from_character,
@@ -573,6 +574,8 @@ def api_update_project(project_id: str, payload: dict[str, Any]):
         "whisper_model",
         "processing_profile",
         "transcription_mode",
+        "speech_isolation_mode",
+        "transcribe_singing",
         "translation_style",
         "workflow_mode",
         "review_approved",
@@ -752,6 +755,75 @@ def api_transcribe_range(project_id: str, req: TranscribeRangeReq):
     recompute_speaker_stats(proj)
     save_project(proj)
     return {"added": len(new_segs), "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/clear-transcription")
+def api_clear_transcription(project_id: str):
+    """Clear ONLY this project's transcription segments, speech detection cache, and transcription cache."""
+    proj = _require_project(project_id)
+    clear_project_stage_cache(proj, "transcription")
+    invalidate_speech_detection_cache(proj.project_dir)
+    proj.segments = []
+    proj.detected_language = ""
+    proj.audio_event_report = {}
+    proj.transcription_qc = {}
+    if proj.status in ("transcribed", "translated", "voiced"):
+        proj.status = "imported" if proj.video.source_path else "created"
+        proj.last_completed_stage = proj.status
+    save_project(proj)
+    return {"cleared": True, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/audio/reanalyze")
+def api_reanalyze_audio_events(project_id: str, force_reanalyze: bool = Query(True)):
+    """Re-analyze original audio into 7 Speech/Music/SFX/Noise/Silence classes via Silero VAD + MIT AST."""
+    proj = _require_project(project_id)
+    folders = ensure_project_folders(Path(proj.project_dir))
+    wav_16k = folders["audio"] / "original_16k.wav"
+    if not wav_16k.exists() and proj.video.source_path:
+        extract_audio_wav(proj.video.source_path, wav_16k, 16000, 1)
+    if not wav_16k.exists():
+        raise HTTPException(status_code=400, detail="Original audio not available.")
+    report = analyze_audio_event_timeline(
+        wav_16k,
+        allow_singing=bool(proj.transcribe_singing),
+        project_id=proj.id,
+        project_dir=proj.project_dir,
+        video_fingerprint=proj.video_fingerprint,
+        audio_fingerprint=proj.audio_fingerprint,
+        force_reanalyze=force_reanalyze,
+    )
+    proj.audio_event_report = {k: v for k, v in report.items() if k != "regions"}
+    save_project(proj)
+    return {"report": report, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/retranscribe")
+def api_retranscribe_selected_segment(project_id: str, seg_id: int):
+    """Re-transcribe ONE selected segment in High Accuracy mode while preserving its timestamps & other segments."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    folders = ensure_project_folders(Path(proj.project_dir))
+    wav_16k = folders["audio"] / "original_16k.wav"
+    if not wav_16k.exists() and proj.video.source_path:
+        extract_audio_wav(proj.video.source_path, wav_16k, 16000, 1)
+    if not wav_16k.exists():
+        raise HTTPException(status_code=400, detail="Original audio not available.")
+    settings = load_settings()
+    proj.segments, stats = recheck_unclear_segments(
+        wav_16k,
+        proj.segments,
+        source_language=proj.source_language if proj.source_language != "auto" else (proj.detected_language or "auto"),
+        model_id=proj.whisper_model,
+        settings=settings,
+        segment_ids=[seg_id],
+        respect_user_edits=False,
+    )
+    save_project(proj)
+    updated_seg = next((s for s in proj.segments if s.id == seg_id), seg)
+    return {"segment": updated_seg.model_dump(), "stats": stats, "project": proj.model_dump()}
 
 
 @app.get("/api/projects/{project_id}/audio/range-preview")

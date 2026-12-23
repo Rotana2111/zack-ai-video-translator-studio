@@ -1558,34 +1558,46 @@ window.StudioViews = (function () {
       : p.segments;
     const visible = filtered.slice(0, state.segDisplayLimit);
     const trMode = p.transcription_mode || p.processing_profile || "balanced";
+    const isoMode = p.speech_isolation_mode || "standard";
+    const allowSing = Boolean(p.transcribe_singing);
+    const evtRep = p.audio_event_report || {};
+    const evtDurs = evtRep.class_durations_sec || {};
     const reviewCnt = p.segments.filter((s) => s.needs_review || s.confidence_color === "yellow" || s.confidence_color === "red").length;
 
     document.documentElement.style.setProperty("--orig-col-pct", `${state.origColPct || 48}%`);
 
     el.innerHTML = `
       <div class="toolbar" style="margin-bottom:8px;">
-        <div class="toolbar-group">
+        <div class="toolbar-group" style="flex-wrap:wrap;gap:6px;">
           <select id="tr-profile" class="compact-select" title="Transcription Accuracy Profile">
             <option value="fast" ${trMode === "fast" ? "selected" : ""}>⚡ Fast Mode</option>
             <option value="balanced" ${trMode === "balanced" ? "selected" : ""}>⚖ Balanced (2-Pass)</option>
             <option value="high_accuracy" ${trMode === "high_accuracy" ? "selected" : ""}>🎯 High Accuracy (Fast Speech)</option>
           </select>
+          <select id="tr-iso" class="compact-select" title="Speech Isolation Mode (Standard vs Advanced Music Suppression for ASR)">
+            <option value="standard" ${isoMode === "standard" ? "selected" : ""}>🎙 Standard Audio</option>
+            <option value="advanced" ${isoMode === "advanced" ? "selected" : ""}>🎚 Advanced Isolation (BGM)</option>
+          </select>
           <select id="tr-model" class="compact-select">${whisperOptions(p.whisper_model)}</select>
           <select id="tr-src" class="compact-select" title="Source Language (Auto or Manual)">${langOptions(p.source_language, true)}</select>
           <button class="btn btn-sm btn-primary" id="tr-go">${p.segments.length ? "🔄 Re-Transcribe" : "🎙 Transcribe"}</button>
+          <button class="btn btn-sm" id="tr-reanalyze-audio" title="Classify Speech vs Background Music, Sound Effects, Noise &amp; Silence (Silero VAD + MIT AST)">🎵 Re-analyze Audio</button>
           ${p.segments.length ? `<button class="btn btn-sm" id="tr-recheck" title="Recheck unclear &amp; low-confidence segments in High Accuracy mode (preserves manual edits)">🔍 Recheck Unclear</button>` : ""}
+          ${p.segments.length ? `<button class="btn btn-sm btn-danger" id="tr-clear" title="Clear transcription &amp; speech detection cache (keeps video &amp; settings)">🗑 Clear Transcription</button>` : ""}
           <button class="btn btn-sm" id="tr-add">＋ Add</button>
-          <input type="text" id="tr-find" placeholder="Search script..." value="${esc(state.searchQuery)}" style="width:155px;height:32px;" />
+          <input type="text" id="tr-find" placeholder="Search script..." value="${esc(state.searchQuery)}" style="width:145px;height:32px;" />
           ${p.segments.length ? `<span class="tag ${reviewCnt === 0 ? "tag-ok" : "tag-warn"}">${reviewCnt === 0 ? "✓ All Clear" : `⚠ ${reviewCnt} Review`}</span>` : ""}
+          ${evtRep.total_duration_sec ? `<span class="tag" title="Silero VAD + MIT AST Audio Event Breakdown">🎙 ${Math.round(evtRep.speech_total_sec || 0)}s · 🎵 ${Math.round(evtDurs.BACKGROUND_MUSIC || 0)}s · 💥 ${Math.round(evtDurs.SOUND_EFFECT || 0)}s</span>` : ""}
         </div>
       </div>
 
       <!-- Expandable Advanced Transcription Tools (Range Re-Transcribe, Replay Range, Search & Replace) -->
       <details class="studio-card" style="padding:8px 12px;margin-bottom:10px;">
-        <summary style="cursor:pointer;font-weight:700;font-size:12.5px;color:var(--text-muted);">⚙ Advanced Transcription — Range Re-Transcribe, Replay Range &amp; Search/Replace</summary>
-        <div class="toolbar-group" style="margin-top:10px;gap:8px;">
+        <summary style="cursor:pointer;font-weight:700;font-size:12.5px;color:var(--text-muted);">⚙ Advanced Transcription — Speech/Music Filtering, Range Re-Transcribe &amp; Search/Replace</summary>
+        <div class="toolbar-group" style="margin-top:10px;gap:8px;flex-wrap:wrap;">
           <label class="small"><input type="checkbox" id="tr-diar" checked /> Detect Speakers</label>
           <label class="small"><input type="checkbox" id="tr-autotr" checked /> Auto-Translate</label>
+          <label class="small" title="Keep OFF to prevent singing/vocals in BGM from generating dialogue subtitles"><input type="checkbox" id="tr-singing" ${allowSing ? "checked" : ""} /> Transcribe Singing</label>
           <select id="tr-nspk" class="compact-select" style="height:28px;">
             <option value="">Auto Speakers</option><option value="1">1 Speaker</option><option value="2">2 Speakers</option><option value="3">3 Speakers</option><option value="4">4 Speakers</option><option value="5">5 Speakers</option>
           </select>
@@ -1634,6 +1646,8 @@ window.StudioViews = (function () {
                           .map((s) => `<option value="${esc(s.speaker_id)}" ${s.speaker_id === seg.speaker_id ? "selected" : ""}>${s.gender === "female" ? "♀" : "♂"} ${esc(s.display_name)}</option>`).join("")}
                       </select>
                       <span class="tag ${confTagCls}" title="Recognition confidence (advisory)">${confDot} ${Math.round((seg.confidence || 0) * 100)}%</span>
+                      ${seg.detected_segment_lang ? `<span class="tag" title="Detected speech language">${esc(seg.detected_segment_lang.toUpperCase())}</span>` : ""}
+                      ${seg.audio_event_class === "OVERLAPPING_SPEECH" ? `<span class="tag tag-warn" title="Overlapping dialogue detected">👥 Overlap</span>` : ""}
                       ${spdBadge}
                       ${seg.audio_quality === "noisy" ? `<span class="tag tag-warn">Noisy</span>` : ""}
                       ${seg.missing_speech_warning ? `<span class="tag tag-err" title="Active speech detected in nearby gap — review!">⚠ Missed Speech?</span>` : ""}
@@ -1694,6 +1708,34 @@ window.StudioViews = (function () {
     document.getElementById("tr-profile").onchange = async (e) => {
       await A().saveProjectConfig({ transcription_mode: e.target.value, processing_profile: e.target.value });
     };
+    document.getElementById("tr-iso")?.addEventListener("change", async (e) => {
+      await A().saveProjectConfig({ speech_isolation_mode: e.target.value });
+      A().toast(`Speech isolation mode: ${e.target.value === "advanced" ? "Advanced (Music Isolation for ASR)" : "Standard (Fast)"}.`, "info");
+    });
+    document.getElementById("tr-singing")?.addEventListener("change", async (e) => {
+      await A().saveProjectConfig({ transcribe_singing: e.target.checked });
+      A().toast(`Singing transcription ${e.target.checked ? "ENABLED" : "DISABLED (default)"}.`, "info");
+    });
+    document.getElementById("tr-reanalyze-audio")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      A().toast("Analyzing Speech vs Background Music, SFX, Noise & Silence (Silero VAD + MIT AST)...", "info");
+      try {
+        const res = await A().api(`/api/projects/${p.id}/audio/reanalyze?force_reanalyze=true`, { method: "POST" });
+        A().state.project = res.project;
+        const cd = res.report?.class_durations_sec || {};
+        A().toast(`Audio analyzed: Speech ${Math.round(res.report?.speech_total_sec || 0)}s · Music ${Math.round(cd.BACKGROUND_MUSIC || 0)}s · SFX ${Math.round(cd.SOUND_EFFECT || 0)}s · Noise ${Math.round(cd.ENVIRONMENTAL_NOISE || 0)}s`, "ok");
+        renderTranscription(el, state);
+      } catch (err) { A().toast(err.message, "err"); }
+      finally { e.target.disabled = false; }
+    });
+    document.getElementById("tr-clear")?.addEventListener("click", async () => {
+      if (!confirm("Clear current transcription segments & speech-detection cache? Your original video, Voice Library, and settings will NOT be deleted.")) return;
+      const res = await A().api(`/api/projects/${p.id}/clear-transcription`, { method: "POST" });
+      A().state.project = res.project;
+      A().toast("Transcription & speech cache cleared!", "ok");
+      W().refreshVisiblePanels(["transcription", "translation", "subtitle_editor"]);
+      A().drawStudioWaveform();
+    });
     document.getElementById("tr-recheck")?.addEventListener("click", async () => {
       const job = await A().api(`/api/projects/${p.id}/transcription/recheck-unclear`, {
         method: "POST",
@@ -1768,9 +1810,9 @@ window.StudioViews = (function () {
       row.querySelector("[data-ra='retrans']").onclick = async (e) => {
         e.target.disabled = true;
         try {
-          const res = await A().api(`/api/projects/${p.id}/transcribe-range`, { method: "POST", body: { start_sec: Math.max(0, seg.start - 0.25), end_sec: seg.end + 0.25 } });
+          const res = await A().api(`/api/projects/${p.id}/segments/${id}/retranscribe`, { method: "POST" });
           A().state.project = res.project;
-          A().toast(`Re-transcribed segment #${id} in High Accuracy mode!`, "ok");
+          A().toast(`Re-transcribed segment #${id} in High Accuracy mode (timestamps preserved)!`, "ok");
           W().refreshVisiblePanels(["transcription", "translation"]);
         } catch (err) { A().toast(err.message, "err"); }
         finally { e.target.disabled = false; }

@@ -132,6 +132,12 @@ WHISPER_MODELS: list[dict[str, str | int]] = [
         "label": "Whisper Large-v3-Turbo (Fast + Studio Accuracy, ~1.6GB)",
         "vram_mb": 2800,
     },
+    {
+        "id": "whisper-khmer",
+        "hf_repo": "PhanithLIM/whisper-small-khmer-ct2",
+        "label": "Whisper Khmer Specialist (Best for Khmer ASR, ~480MB)",
+        "vram_mb": 1200,
+    },
     {"id": "large-v3", "label": "Whisper Large-v3 (Maximum Accuracy, ~3GB)", "vram_mb": 4500},
 ]
 

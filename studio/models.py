@@ -132,6 +132,8 @@ class Segment(BaseModel):
     voice_classification: str = ""  # female | male | neutral | uncertain
     classification_confidence: float = 0.0
     verification_status: str = ""  # verified | needs_review | low_confidence | uncertain_speaker
+    audio_event_class: str = "HUMAN_SPEECH"  # HUMAN_SPEECH | OVERLAPPING_SPEECH | UNCERTAIN
+    detected_segment_lang: str = ""  # km | en | zh-CN | km-en | zh-en
     error_message: Optional[str] = None
 
 
@@ -285,11 +287,14 @@ class Project(BaseModel):
     whisper_model: str = "large-v3-turbo"
     processing_profile: str = "balanced"  # fast | balanced | high_accuracy
     transcription_mode: str = "balanced"  # fast | balanced | high_accuracy
+    speech_isolation_mode: str = "standard"  # standard | advanced
+    transcribe_singing: bool = False
     translation_style: str = "movie_dubbing"
     workflow_mode: str = "auto_review"  # auto | auto_review | manual
     diarization_done: bool = False
     review_approved: bool = False
     separation_report: dict[str, Any] = Field(default_factory=dict)
+    audio_event_report: dict[str, Any] = Field(default_factory=dict)
     transcription_qc: dict[str, Any] = Field(default_factory=dict)
     sync_report: dict[str, Any] = Field(default_factory=dict)
     voice_mode: str = "multi"  # multi | single

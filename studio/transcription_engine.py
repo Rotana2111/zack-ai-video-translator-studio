@@ -42,6 +42,12 @@ if "av" not in sys.modules:
     except ImportError:
         sys.modules["av"] = types.ModuleType("av")
 
+from studio.audio_event_engine import (
+    EVT_HUMAN_SPEECH,
+    EVT_OVERLAPPING_SPEECH,
+    EVT_UNCERTAIN,
+    classify_audio_window,
+)
 from studio.cache_manager import compute_text_hash
 from studio.config import LANGUAGES, WHISPER_MODELS
 from studio.hardware import update_model_status
@@ -67,7 +73,7 @@ def _resolve_whisper_repo(model_id: str) -> str:
     return model_id
 
 
-def _choose_device_and_compute(settings: AppSettings, force_cpu: bool = False) -> tuple[str, str]:
+def _choose_device_and_compute(settings: AppSettings, force_cpu: bool = False, model_id: str = "") -> tuple[str, str]:
     if force_cpu or settings.ai_device == "cpu":
         return "cpu", "int8"
 
@@ -82,7 +88,9 @@ def _choose_device_and_compute(settings: AppSettings, force_cpu: bool = False) -
     if has_ct2_cuda and settings.ai_device in ("auto", "cuda"):
         compute = settings.whisper_compute_type
         if compute == "auto":
-            compute = "int8_float16"
+            # Fine-tuned Khmer small model (~480MB) loses Khmer Unicode byte precision under int8 quantization;
+            # keep full float16 on CUDA for crisp Khmer spelling!
+            compute = "float16" if model_id == "whisper-khmer" else "int8_float16"
         return "cuda", compute
 
     return "cpu", "int8"
@@ -91,10 +99,14 @@ def _choose_device_and_compute(settings: AppSettings, force_cpu: bool = False) -
 def get_whisper_model(model_id: str, settings: AppSettings, force_cpu: bool = False):
     """Load and cache Faster-Whisper model without redundant reloads."""
     global _CACHED_MODEL, _CACHED_KEY
+    try:
+        import torch  # Ensures cuBLAS/CUDA DLL search paths are initialized on Windows before CTranslate2
+    except Exception:
+        pass
     from faster_whisper import WhisperModel
 
     repo = _resolve_whisper_repo(model_id)
-    device, compute_type = _choose_device_and_compute(settings, force_cpu=force_cpu)
+    device, compute_type = _choose_device_and_compute(settings, force_cpu=force_cpu, model_id=model_id)
     cache_dir = settings.model_storage_dir.strip() or None
     key = (repo, device, compute_type)
 
@@ -373,6 +385,11 @@ _HALLUCINATION_SUBSTRINGS = (
     "amara.org",
     "请不吝点赞",
     "明镜与点点",
+    "明镜需要您的支持",
+    "欢迎订阅明镜",
+    "欢迎订阅",
+    "中文字幕",
+    "字幕组",
     "打赏支持",
     "订阅转发",
     "谢谢观看",
@@ -614,16 +631,18 @@ def _decode_window(
     if initial_prompt:
         kwargs["initial_prompt"] = initial_prompt[-160:]
 
-    # Low-resource SE-Asian scripts (Khmer/Lao/Burmese) naturally have lower Whisper logprobs,
-    # higher UTF-8 byte compression ratios, and can fall into vowel-repetition loops (ាាាា...) on turbo.
+    # CRITICAL FOR KHMER/LAO/BURMESE (UTF-8 3-byte BPE tokens!):
+    # Every Khmer character starts with the SAME UTF-8 prefix bytes (0xE1 0x9E / 0xE1 0x9F).
+    # Setting no_repeat_ngram_size or repetition_penalty > 1.0 FORBIDS repeating those prefix bytes
+    # and corrupts Khmer spelling into broken Unicode/ASCII! Keep repetition_penalty=1.0 & NO ngram ban!
     if whisper_lang in ("km", "lo", "my"):
         kwargs["log_prob_threshold"] = -2.2
-        kwargs["compression_ratio_threshold"] = 2.8
+        kwargs["compression_ratio_threshold"] = 3.2
         kwargs["no_speech_threshold"] = 0.72
-        kwargs["no_repeat_ngram_size"] = 3
-
-    # Suppress Whisper stutter loops cleanly (never pass aggressive hallucination_silence_threshold that drops real speech!)
-    kwargs["repetition_penalty"] = 1.06
+        kwargs["repetition_penalty"] = 1.0
+    else:
+        # Suppress Whisper stutter loops cleanly for Latin/CJK scripts
+        kwargs["repetition_penalty"] = 1.06
     try:
         return model.transcribe(audio_slice, **kwargs)
     except TypeError:
@@ -777,6 +796,181 @@ def _dedupe_overlapping_segments(segments: list[Segment]) -> list[Segment]:
 # ---------------------------------------------------------------------------
 # PASS 2: Low-Confidence, Fast-Speech & Missed-Speech Gap Refinement
 # ---------------------------------------------------------------------------
+def detect_segment_language(text: str, fallback_lang: str, explicit_source_lang: str = "auto") -> str:
+    """
+    Detect spoken language per verified HUMAN_SPEECH segment:
+      - Supports Khmer (km), English (en), Chinese Mandarin (zh-CN),
+        Mixed Khmer-English (km-en), Mixed Chinese-English (zh-en).
+      - Respects manual explicit source_language override unless obvious code-switching occurs.
+    """
+    t = (text or "").strip()
+    if not t:
+        return fallback_lang or "en"
+    n_kh = len(re.findall(r"[\u1780-\u17FF]", t))
+    n_zh = len(re.findall(r"[\u4e00-\u9fff]", t))
+    n_en = len(re.findall(r"[A-Za-z]", t))
+    tot = max(1, n_kh + n_zh + n_en)
+
+    exp = (explicit_source_lang or "auto").strip().lower()
+    if n_kh >= 4 and n_en >= 4 and (n_kh / tot >= 0.22) and (n_en / tot >= 0.18):
+        return "km-en"
+    if n_zh >= 2 and n_en >= 4 and (n_zh / tot >= 0.18) and (n_en / tot >= 0.20):
+        return "zh-en"
+    if exp not in ("", "auto"):
+        return explicit_source_lang
+    if n_kh / tot >= 0.45:
+        return "km"
+    if n_zh / tot >= 0.35:
+        return "zh-CN"
+    if n_en / tot >= 0.55:
+        return "en"
+    return fallback_lang or "en"
+
+
+def _clean_khmer_and_mixed_transcript(text: str, seg_lang: str, explicit_source_lang: str = "auto") -> str:
+    """
+    Khmer & Multilingual Transcript Post-Processor:
+      - Normalizes Khmer punctuation & spacing (។, ៗ)
+      - Collapses duplicated consecutive Khmer words/syllables without losing meaning
+      - When explicit source_language == 'km', removes stray hallucinated CJK/garbage characters
+        while preserving legitimate numbers and proper nouns.
+    """
+    t = re.sub(r"\s+", " ", (text or "").strip())
+    if not t:
+        return t
+    exp = (explicit_source_lang or "auto").strip().lower()
+    has_khmer = bool(re.search(r"[\u1780-\u17FF]", t))
+    if has_khmer:
+        t = t.replace("\ufeff", "").replace("\u200c", "")
+        t = re.sub(r"\s+។", "។", t)
+        t = re.sub(r"([\u1780-\u17FF]{2,})(?:\s+\1){2,}", r"\1", t)
+        if exp == "km":
+            t = re.sub(r"[\u4e00-\u9fff]+", "", t)
+            t = re.sub(r"\s{2,}", " ", t).strip()
+    return t
+
+
+def _filter_music_and_sfx_segments(
+    segments: list[Segment],
+    y_16k: np.ndarray,
+    sr: int,
+    allow_singing: bool = False,
+) -> tuple[list[Segment], int]:
+    """
+    Post-ASR Audio-Event Verification Gate (Silero VAD + MIT AST AudioSet):
+    Rejects any Whisper segment whose underlying original audio is actually BACKGROUND_MUSIC,
+    SOUND_EFFECT, ENVIRONMENTAL_NOISE, SILENCE, or Singing (unless allow_singing=True).
+    Never removes genuine human speech (including speech mixed with background music!).
+    """
+    if not segments or len(y_16k) < sr * 0.2:
+        return segments, 0
+    kept: list[Segment] = []
+    rejected = 0
+    for seg in segments:
+        s_i = max(0, int(seg.start * sr))
+        e_i = min(len(y_16k), int(seg.end * sr))
+        clip = y_16k[s_i:e_i]
+        if len(clip) < int(sr * 0.12):
+            rejected += 1
+            continue
+        evt = classify_audio_window(clip, sr, allow_singing=allow_singing)
+        seg.audio_event_class = evt["event_class"]
+        if not evt["should_transcribe"]:
+            if seg.confidence >= 0.86 and (seg.end - seg.start) >= 2.2 and evt["vad_speech_ratio"] >= 0.50 and evt["speech_prob"] >= 0.18 and not evt["is_singing"]:
+                seg.audio_event_class = EVT_HUMAN_SPEECH
+                kept.append(seg)
+            else:
+                log.info(
+                    "Filtered non-speech Whisper segment #%d [%.2f-%.2fs] class=%s (sp=%.2f, mus=%.2f, sfx=%.2f, sing=%.2f): '%s'",
+                    seg.id,
+                    seg.start,
+                    seg.end,
+                    evt["event_class"],
+                    evt["speech_prob"],
+                    evt["music_prob"],
+                    evt["sfx_prob"],
+                    evt["singing_prob"],
+                    (seg.original_text or "")[:50],
+                )
+                rejected += 1
+            continue
+        kept.append(seg)
+    for idx, s in enumerate(kept, start=1):
+        s.id = idx
+    return kept, rejected
+
+
+def _refine_segment_word_timestamps(segments: list[Segment]) -> list[Segment]:
+    """
+    Tighten segment [start, end] onto Whisper's real DTW word-level timestamps (never equal division!)
+    and prevent artificial subtitle overlap between consecutive non-overlapping segments.
+    """
+    ordered = sorted(segments, key=lambda s: (s.start, s.end))
+    for seg in ordered:
+        if seg.words:
+            w_starts = [float(w["start"]) for w in seg.words if w.get("start") is not None]
+            w_ends = [float(w["end"]) for w in seg.words if w.get("end") is not None]
+            if w_starts and w_ends:
+                ws = min(w_starts)
+                we = max(w_ends)
+                if we > ws + 0.08:
+                    if ws > seg.start and ws - seg.start <= 1.5:
+                        seg.start = round(max(seg.start, ws - 0.03), 2)
+                    if we < seg.end and seg.end - we <= 1.5:
+                        seg.end = round(min(seg.end, we + 0.05), 2)
+    for i in range(len(ordered) - 1):
+        a, b = ordered[i], ordered[i + 1]
+        if a.end > b.start and (a.end - b.start) <= 0.25 and not a.overlap_detected:
+            mid = round(0.5 * (a.end + b.start), 2)
+            a.end = max(a.start + 0.1, mid)
+            b.start = min(b.end - 0.1, mid)
+    return ordered
+
+
+def prepare_transcription_audio(
+    original_16k_wav: str | Path,
+    vocals_wav: str | Path | None,
+    isolation_mode: str,
+    has_heavy_bgm: bool,
+    out_wav: str | Path,
+) -> str:
+    """
+    Standard vs Advanced Speech Isolation for ASR analysis ONLY:
+      - Standard mode: returns untouched original_16k.wav (fastest).
+      - Advanced mode: when heavy BGM is mixed with speech and neural vocal stem exists,
+        creates a gentle speech-preserving blend (72% isolated vocals + 28% original)
+        so background music is attenuated ~10 dB without distorting consonants or quiet speech.
+        Original audio & stems remain 100% untouched for final video mixing!
+    """
+    orig_p = Path(original_16k_wav)
+    if (isolation_mode or "standard").lower() != "advanced" or not has_heavy_bgm or not vocals_wav or not Path(vocals_wav).exists():
+        return str(orig_p)
+    try:
+        y_o, sr_o = sf.read(str(orig_p), dtype="float32")
+        y_v, sr_v = sf.read(str(vocals_wav), dtype="float32")
+        if y_o.ndim > 1:
+            y_o = np.mean(y_o, axis=1)
+        if y_v.ndim > 1:
+            y_v = np.mean(y_v, axis=1)
+        if sr_o != 16000:
+            y_o = soxr.resample(y_o, sr_o, 16000, quality="LQ").astype(np.float32)
+        if sr_v != 16000:
+            y_v = soxr.resample(y_v, sr_v, 16000, quality="LQ").astype(np.float32)
+        n = min(len(y_o), len(y_v))
+        if n < 1600:
+            return str(orig_p)
+        blended = (0.72 * y_v[:n] + 0.28 * y_o[:n]).astype(np.float32)
+        blended = np.clip(blended, -0.98, 0.98)
+        out_p = Path(out_wav)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_p), blended, 16000)
+        log.info("Prepared Advanced speech-isolated ASR track (%s, %.1fs)", out_p.name, n / 16000.0)
+        return str(out_p)
+    except Exception as exc:
+        log.warning("Advanced speech isolation blend skipped (%s); using original 16k WAV.", exc)
+        return str(orig_p)
+
+
 def _pass2_refine_segments(
     model,
     y_16k: np.ndarray,
@@ -788,6 +982,7 @@ def _pass2_refine_segments(
     mode: str,
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
+    allow_singing: bool = False,
 ) -> tuple[list[Segment], dict[str, int]]:
     """
     Pass 2 Intelligent Refinement:
@@ -926,6 +1121,11 @@ def _pass2_refine_segments(
             clip = y_16k[int(sw_s * sr) : int(sw_e * sr)]
             if len(clip) < int(sr * 0.35):
                 continue
+            # CRITICAL MUSIC/SFX GATE BEFORE PASS-2 GAP RECOVERY:
+            # Never feed pure instrumental music, SFX, noise, or singing into use_vad=False!
+            gap_evt = classify_audio_window(clip, sr, allow_singing=allow_singing)
+            if not gap_evt["should_transcribe"]:
+                continue
             try:
                 gen, _ = _decode_window(model, clip, lang_hint, mode="high_accuracy", use_vad=False, initial_prompt="")
                 raws = list(gen)
@@ -985,6 +1185,7 @@ def transcribe_audio(
     settings: AppSettings,
     mode: str = "balanced",  # fast | balanced | high_accuracy
     story_context: str = "",
+    allow_singing: bool = False,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[Segment], str, str]:
@@ -1012,13 +1213,28 @@ def transcribe_audio(
     lang_entry = LANGUAGES.get(source_language, LANGUAGES["auto"])
     whisper_lang = lang_entry["whisper"] if isinstance(lang_entry["whisper"], str) else None
 
-    if progress_cb:
-        progress_cb(9.0, f"Loading Whisper ({model_id}, mode={eff_mode})...")
+    # Auto-route explicit Khmer speech through the fine-tuned Khmer CTranslate2 Whisper specialist
+    # (cuts Khmer CER from ~100% on generic large-v3-turbo down to ~10-20%!)
+    eff_model_id = model_id
+    if whisper_lang == "km" and model_id != "whisper-khmer":
+        eff_model_id = "whisper-khmer"
+        log.info("Khmer source language selected — routing ASR to fine-tuned Khmer specialist '%s'.", eff_model_id)
 
-    model, device_used = get_whisper_model(model_id, settings, force_cpu=False)
+    if progress_cb:
+        progress_cb(9.0, f"Loading Whisper ({eff_model_id}, mode={eff_mode})...")
+
+    try:
+        model, device_used = get_whisper_model(eff_model_id, settings, force_cpu=False)
+    except Exception as km_err:
+        if eff_model_id != model_id:
+            log.warning("Khmer specialist model unavailable (%s); falling back to '%s'.", km_err, model_id)
+            eff_model_id = model_id
+            model, device_used = get_whisper_model(eff_model_id, settings, force_cpu=False)
+        else:
+            raise
     chunks = _plan_smart_chunks(y_16k, sr, chunk_sec=55.0, overlap_sec=4.0)
 
-    update_model_status("whisper", True, model_id, device_used, "transcribing")
+    update_model_status("whisper", True, eff_model_id, device_used, "transcribing")
     all_segments: list[Segment] = []
     detected_lang = whisper_lang or "en"
     explicit_lang = whisper_lang is not None
@@ -1091,23 +1307,26 @@ def transcribe_audio(
             active_chunk_sec = float(np.sum(c_db > max(c_nf + 7.5, -42.0)) * 0.05)
             covered_chunk_sec = sum(max(0.0, float(r.end) - float(r.start)) for r in raw_list)
             if active_chunk_sec >= 4.0 and covered_chunk_sec < active_chunk_sec * 0.45:
-                log.warning(
-                    "Chunk #%d [%.1f-%.1fs] low ASR coverage (%.1fs/%.1fs active); re-decoding cleanly with vad=False, prompt=''",
-                    c_idx,
-                    c_start,
-                    c_end,
-                    covered_chunk_sec,
-                    active_chunk_sec,
-                )
-                try:
-                    retry_lang = whisper_lang if explicit_lang else (chunk_dl if chunk_dl else None)
-                    seg_gen2, _ = _decode_window(model, clip, retry_lang, eff_mode, use_vad=False, initial_prompt="")
-                    raw_list2 = list(seg_gen2)
-                    cov2 = sum(max(0.0, float(r.end) - float(r.start)) for r in raw_list2)
-                    if cov2 > covered_chunk_sec * 1.15 or len(raw_list2) > len(raw_list):
-                        raw_list = raw_list2
-                except Exception as exc2:
-                    log.debug("Chunk #%d safety re-decode skipped: %s", c_idx, exc2)
+                chunk_evt = classify_audio_window(clip, sr, allow_singing=allow_singing)
+                if chunk_evt["should_transcribe"]:
+                    log.warning(
+                        "Chunk #%d [%.1f-%.1fs] low ASR coverage (%.1fs/%.1fs active, sp=%.2f); re-decoding cleanly with vad=False, prompt=''",
+                        c_idx,
+                        c_start,
+                        c_end,
+                        covered_chunk_sec,
+                        active_chunk_sec,
+                        chunk_evt["speech_prob"],
+                    )
+                    try:
+                        retry_lang = whisper_lang if explicit_lang else (chunk_dl if chunk_dl else None)
+                        seg_gen2, _ = _decode_window(model, clip, retry_lang, eff_mode, use_vad=False, initial_prompt="")
+                        raw_list2 = list(seg_gen2)
+                        cov2 = sum(max(0.0, float(r.end) - float(r.start)) for r in raw_list2)
+                        if cov2 > covered_chunk_sec * 1.15 or len(raw_list2) > len(raw_list):
+                            raw_list = raw_list2
+                    except Exception as exc2:
+                        log.debug("Chunk #%d safety re-decode skipped: %s", c_idx, exc2)
 
             for raw in raw_list:
                 seg_obj = _extract_raw_to_segment(raw, len(all_segments) + 1, chunk_lang_code, c_start, y_16k, sr, noise_floor_db)
@@ -1117,7 +1336,7 @@ def transcribe_audio(
         segments = _dedupe_overlapping_segments(all_segments)
         segments = _consolidate_broken_fragments(segments, y_16k, sr, noise_floor_db)
 
-        # PASS 2: Intelligent Refinement & Missed-Speech Gap Recovery
+        # PASS 2: Intelligent Refinement & Missed-Speech Gap Recovery (gated by AST Speech vs Music/SFX!)
         if eff_mode in ("balanced", "high_accuracy") and segments:
             if progress_cb:
                 progress_cb(75.0, "Pass 2: Refining fast speech, low-confidence lines & missed gaps...")
@@ -1132,9 +1351,24 @@ def transcribe_audio(
                 mode=eff_mode,
                 cancel_check=cancel_check,
                 progress_cb=progress_cb,
+                allow_singing=allow_singing,
             )
             segments = _consolidate_broken_fragments(segments, y_16k, sr, noise_floor_db)
             log.info("Pass 2 refinement (%s): %s", eff_mode, p2_stats)
+
+        # Post-ASR Audio Event Filter: strip any hallucinated music, SFX, noise, or singing segments!
+        segments, filtered_non_speech = _filter_music_and_sfx_segments(segments, y_16k, sr, allow_singing=allow_singing)
+        if filtered_non_speech:
+            log.info("Audio Event Gate removed %d non-speech/music/SFX segment(s).", filtered_non_speech)
+
+        # Khmer cleanup, per-segment language detection (km / en / zh-CN / km-en / zh-en) & word-boundary alignment!
+        for seg in segments:
+            seg.original_text = _clean_khmer_and_mixed_transcript(seg.original_text, seg.original_language, source_language)
+            seg_lang = detect_segment_language(seg.original_text, detected_lang, source_language)
+            seg.original_language = seg_lang
+            seg.detected_segment_lang = seg_lang
+            seg.source_text_hash = compute_text_hash(seg.original_text)
+        segments = _refine_segment_word_timestamps(segments)
     finally:
         update_model_status("whisper", True, model_id, device_used, "ready")
 

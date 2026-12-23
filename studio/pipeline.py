@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
+from studio.audio_event_engine import analyze_audio_event_timeline
 from studio.audio_qc import build_audio_qc_report, verify_exported_media_sync
 from studio.autofit_engine import analyze_project_autofit_status, autofit_project_segments
 from studio.cache_manager import (
@@ -50,7 +51,12 @@ from studio.speaker_engine import (
 )
 from studio.subtitle_engine import write_project_subtitles
 from studio.sync_engine import build_synchronized_mix
-from studio.transcription_engine import build_audio_validation_report, recheck_unclear_segments, transcribe_audio
+from studio.transcription_engine import (
+    build_audio_validation_report,
+    prepare_transcription_audio,
+    recheck_unclear_segments,
+    transcribe_audio,
+)
 from studio.translation_engine import translate_segments
 from studio.voice_engine import build_speaker_from_character, synthesize_all_segments
 
@@ -326,14 +332,29 @@ class PipelineManager:
                 extract_waveform_peaks(wav_16k, folders["audio"] / "waveform.json", num_bins=700)
                 project.waveform_ready = True
 
-            # Always feed clean original_16k.wav to Whisper by default!
-            # Music-trained vocal separators (HDEMUCS) strip speech consonants & Mandarin tones;
-            # Whisper is trained on full mixed dialogue and handles BGM natively with much higher accuracy.
-            # Keep stems["vocals"] for speaker diarization and final audio mixing.
-            transcribe_src = str(wav_16k)
+            # Stage: Speech vs Music / SFX / Noise Detection (Silero VAD + MIT AST AudioSet)
+            self._update_job(job_id, stage="speech_detection", progress=11.0, message="Classifying speech vs background music & SFX...")
+            evt_report = analyze_audio_event_timeline(
+                wav_16k,
+                allow_singing=bool(project.transcribe_singing),
+                project_id=project.id,
+                project_dir=project.project_dir,
+                video_fingerprint=project.video_fingerprint,
+                audio_fingerprint=project.audio_fingerprint,
+            )
+            project.audio_event_report = {k: v for k, v in evt_report.items() if k != "regions"}
+
+            # Standard vs Advanced Speech Isolation (for ASR analysis ONLY; original audio & stems stay untouched!)
+            transcribe_src = prepare_transcription_audio(
+                wav_16k,
+                stems.get("vocals"),
+                isolation_mode=project.speech_isolation_mode or "standard",
+                has_heavy_bgm=bool(evt_report.get("has_heavy_bgm", False)),
+                out_wav=folders["temp"] / "asr_isolated_16k.wav",
+            )
             tr_mode = project.transcription_mode or project.processing_profile or "balanced"
 
-            self._update_job(job_id, stage="transcribing", progress=15.0, message=f"Running Whisper ({project.whisper_model}, {tr_mode})...")
+            self._update_job(job_id, stage="transcribing", progress=15.0, message=f"Running Whisper ({project.whisper_model}, {tr_mode}, iso={project.speech_isolation_mode})...")
             story_ctx = _build_story_context(project)
             segments, detected_lang, device_used = transcribe_audio(
                 transcribe_src,
@@ -342,6 +363,7 @@ class PipelineManager:
                 settings=settings,
                 mode=tr_mode,
                 story_context=story_ctx,
+                allow_singing=bool(project.transcribe_singing),
                 progress_cb=lambda p, m: self._update_job(
                     job_id,
                     stage="transcribing",
@@ -877,8 +899,23 @@ class PipelineManager:
             need_diarize = force_rediarize or (not resume) or (not project.diarization_done) or (not project.speakers)
 
             if need_transcribe:
-                # Feed clean original_16k.wav to Whisper so HDEMUCS artifacts never degrade speech accuracy
-                transcribe_src = str(wav_16k)
+                self._update_job(job_id, stage="speech_detection", progress=11.0, message="Classifying speech vs background music & SFX...")
+                evt_report = analyze_audio_event_timeline(
+                    wav_16k,
+                    allow_singing=bool(project.transcribe_singing),
+                    project_id=project.id,
+                    project_dir=project.project_dir,
+                    video_fingerprint=project.video_fingerprint,
+                    audio_fingerprint=project.audio_fingerprint,
+                )
+                project.audio_event_report = {k: v for k, v in evt_report.items() if k != "regions"}
+                transcribe_src = prepare_transcription_audio(
+                    wav_16k,
+                    stems.get("vocals"),
+                    isolation_mode=project.speech_isolation_mode or "standard",
+                    has_heavy_bgm=bool(evt_report.get("has_heavy_bgm", False)),
+                    out_wav=folders["temp"] / "asr_isolated_16k.wav",
+                )
                 tr_mode = project.transcription_mode or project.processing_profile or "balanced"
                 story_ctx = _build_story_context(project)
                 self._update_job(job_id, stage="transcribing", progress=14.0, message=f"Transcribing dialogue ({project.whisper_model}, {tr_mode})...")
@@ -889,6 +926,7 @@ class PipelineManager:
                     settings=settings,
                     mode=tr_mode,
                     story_context=story_ctx,
+                    allow_singing=bool(project.transcribe_singing),
                     progress_cb=lambda p, m: self._update_job(job_id, stage="transcribing", progress=round(14.0 + p * 0.28, 1), message=m),
                     cancel_check=cancel_ev.is_set,
                 )
