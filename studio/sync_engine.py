@@ -274,22 +274,29 @@ def build_synchronized_mix(
     want_dub_cfg = _want_stem_read("dub_voice", mix_settings.dub_voice_enabled, mix_settings.dub_voice_muted, mix_settings.dub_voice_volume)
     want_bgm_cfg = _want_stem_read("bgm", mix_settings.bgm_enabled, mix_settings.bgm_muted, mix_settings.bgm_volume)
     want_sfx_cfg = _want_stem_read("sfx", mix_settings.sfx_enabled, mix_settings.sfx_muted, mix_settings.sfx_volume)
+    want_amb_cfg = _want_stem_read(
+        "ambient",
+        getattr(mix_settings, "ambient_enabled", True),
+        getattr(mix_settings, "ambient_muted", False),
+        getattr(mix_settings, "ambient_volume", 0.45),
+    )
     want_voc_cfg = _want_stem_read("original_vocals", mix_settings.original_vocals_enabled, mix_settings.original_vocals_muted, mix_settings.original_vocals_volume)
     if not solo_cfg and want_dub_cfg and dlg_mode_cfg == "background" and not mix_settings.original_vocals_muted:
         want_voc_cfg = True
     if not solo_cfg and want_dub_cfg and dlg_mode_cfg == "removed" and len(segments) > 0:
         want_voc_cfg = False
     want_orig_cfg = _want_stem_read("original", mix_settings.original_audio_enabled, False, mix_settings.original_audio_volume)
-    if not solo_cfg and want_orig_cfg and (want_voc_cfg or want_bgm_cfg or want_sfx_cfg or (want_dub_cfg and len(segments) > 0)):
+    if not solo_cfg and want_orig_cfg and (want_voc_cfg or want_bgm_cfg or want_sfx_cfg or want_amb_cfg or (want_dub_cfg and len(segments) > 0)):
         want_orig_cfg = False
 
     orig_arr = _read_mono_resampled(stems.get("original", ""), sample_rate, r_start, r_end) if want_orig_cfg else np.zeros(0, dtype=np.float32)
     vocals_arr = _read_mono_resampled(stems.get("vocals", ""), sample_rate, r_start, r_end) if want_voc_cfg else np.zeros(0, dtype=np.float32)
     bgm_arr = _read_mono_resampled(stems.get("bgm", ""), sample_rate, r_start, r_end) if want_bgm_cfg else np.zeros(0, dtype=np.float32)
     sfx_arr = _read_mono_resampled(stems.get("sfx", ""), sample_rate, r_start, r_end) if want_sfx_cfg else np.zeros(0, dtype=np.float32)
+    amb_arr = _read_mono_resampled(stems.get("ambient", ""), sample_rate, r_start, r_end) if (want_amb_cfg and stems.get("ambient")) else np.zeros(0, dtype=np.float32)
 
     min_target_samples = int(round(max(0.5, win_end - win_start) * sample_rate))
-    total_samples = max(min_target_samples, len(orig_arr), len(vocals_arr), len(bgm_arr), len(sfx_arr), sample_rate)
+    total_samples = max(min_target_samples, len(orig_arr), len(vocals_arr), len(bgm_arr), len(sfx_arr), len(amb_arr), sample_rate)
 
     def _fit_len(arr: np.ndarray) -> np.ndarray:
         if len(arr) == 0:
@@ -304,6 +311,7 @@ def build_synchronized_mix(
     vocals_arr = _fit_len(vocals_arr)
     bgm_arr = _fit_len(bgm_arr)
     sfx_arr = _fit_len(sfx_arr)
+    amb_arr = _fit_len(amb_arr)
 
     dub_track = np.zeros(total_samples, dtype=np.float32)
     global_off = mix_settings.global_offset_ms / 1000.0
@@ -550,6 +558,8 @@ def build_synchronized_mix(
                 bgm_arr = np.pad(bgm_arr, (0, pad_n))
             if len(sfx_arr) > 0:
                 sfx_arr = np.pad(sfx_arr, (0, pad_n))
+            if len(amb_arr) > 0:
+                amb_arr = np.pad(amb_arr, (0, pad_n))
             total_samples = needed_end
 
         if start_sample >= total_samples:
@@ -690,10 +700,16 @@ def build_synchronized_mix(
     use_voc = _track_active("original_vocals", mix_settings.original_vocals_enabled, mix_settings.original_vocals_muted, mix_settings.original_vocals_volume)
     use_bgm = _track_active("bgm", mix_settings.bgm_enabled, mix_settings.bgm_muted, mix_settings.bgm_volume)
     use_sfx = _track_active("sfx", mix_settings.sfx_enabled, mix_settings.sfx_muted, mix_settings.sfx_volume)
+    use_amb = _track_active(
+        "ambient",
+        getattr(mix_settings, "ambient_enabled", True),
+        getattr(mix_settings, "ambient_muted", False),
+        getattr(mix_settings, "ambient_volume", 0.45),
+    )
     use_dub = _track_active("dub_voice", mix_settings.dub_voice_enabled, mix_settings.dub_voice_muted, mix_settings.dub_voice_volume)
 
     # Guard 1: Never double-mix raw full original audio alongside separated stems!
-    if not solo and use_orig and (use_voc or use_bgm or use_sfx):
+    if not solo and use_orig and (use_voc or use_bgm or use_sfx or use_amb):
         use_orig = False
         routing_notes.append("Suppressed raw full-mix track to prevent double-mixing with separated stems.")
 
@@ -750,8 +766,9 @@ def build_synchronized_mix(
     mixed = np.zeros(total_samples, dtype=np.float32)
     dub_gain = float(mix_settings.dub_voice_volume)
     orig_gain = float(mix_settings.original_audio_volume)
+    amb_gain = float(getattr(mix_settings, "ambient_volume", 0.45) or 0.45)
     master_gain = max(0.0, min(2.0, float(mix_settings.master_volume or 1.0)))
-    pk_voc = pk_dub = pk_bgm = pk_sfx = 0.0
+    pk_voc = pk_dub = pk_bgm = pk_sfx = pk_amb = 0.0
     chunk_n = 2_000_000
     for c0 in range(0, total_samples, chunk_n):
         c1 = min(total_samples, c0 + chunk_n)
@@ -768,6 +785,11 @@ def build_synchronized_mix(
         if use_sfx and len(sfx_arr) >= c1:
             seg_c = sfx_arr[c0:c1] * (sfx_gain * (1.0 - (1.0 - d_env) * 0.35))
             pk_sfx = max(pk_sfx, float(np.max(np.abs(seg_c))))
+            acc += seg_c
+        if use_amb and len(amb_arr) >= c1:
+            # Keep diffuse environmental ambience alive (very subtle 25% ducking during speech)
+            seg_c = amb_arr[c0:c1] * (amb_gain * (1.0 - (1.0 - d_env) * 0.25))
+            pk_amb = max(pk_amb, float(np.max(np.abs(seg_c))))
             acc += seg_c
         if use_voc and len(vocals_arr) >= c1:
             seg_c = vocals_arr[c0:c1] * (voc_gain * d_env)

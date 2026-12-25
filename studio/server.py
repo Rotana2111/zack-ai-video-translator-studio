@@ -581,6 +581,13 @@ def api_update_project(project_id: str, payload: dict[str, Any]):
         "speech_isolation_mode",
         "transcribe_singing",
         "translation_style",
+        "auto_translation_style",
+        "khmer_numeral_style",
+        "vad_threshold",
+        "vad_min_speech_ms",
+        "vad_min_silence_ms",
+        "vad_speech_pad_ms",
+        "vad_low_volume_boost",
         "workflow_mode",
         "review_approved",
         "voice_mode",
@@ -1357,7 +1364,7 @@ def api_tts_debug_log(project_id: str, limit: int = Query(250, ge=1, le=1000)):
 
 @app.get("/api/projects/{project_id}/audio-validation-report")
 def api_audio_validation_report(project_id: str, recompute: bool = Query(True)):
-    """Return the 10-metric Real Audio Validation & Pre-Translation Verification debugging report."""
+    """Return the 10-metric Real Audio Validation & Part 3 Completeness Dashboard report."""
     proj = _require_project(project_id)
     folders = ensure_project_folders(Path(proj.project_dir))
     rep_file = folders["audio"] / "audio_validation_report.json"
@@ -1370,6 +1377,133 @@ def api_audio_validation_report(project_id: str, recompute: bool = Query(True)):
     report = build_audio_validation_report(proj, str(wav_16k) if wav_16k.exists() else None)
     save_project(proj)
     return report
+
+
+@app.get("/api/projects/{project_id}/transcription-completeness")
+def api_transcription_completeness(project_id: str):
+    """Part 3 Speech Recognition Completeness Dashboard + 6-category audio coverage timeline."""
+    return api_audio_validation_report(project_id, recompute=True)
+
+
+class VerifySegReq(BaseModel):
+    verified: Optional[bool] = None
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/verify")
+def api_verify_segment(project_id: str, seg_id: int, req: VerifySegReq):
+    """Mark a transcript segment as manually verified (updates Completeness Timeline)."""
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    seg.manually_verified = (not seg.manually_verified) if req.verified is None else bool(req.verified)
+    if seg.manually_verified:
+        seg.needs_review = False
+        seg.verification_status = "verified"
+    save_project(proj)
+    return {"segment": seg.model_dump(), "project": proj.model_dump()}
+
+
+class TranslationReviewReq(BaseModel):
+    action: str = "approve"  # approve | use_alternative | restore_previous | regenerate
+    custom_text: Optional[str] = None
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/translation-review")
+def api_translation_review(project_id: str, seg_id: int, req: TranslationReviewReq):
+    """
+    Part 1 Section 5 Khmer Translation Review Panel action:
+      - approve: marks segment translation approved (with optional manual text)
+      - use_alternative: swaps to alternative_translation cleanly & preserves previous in history
+      - restore_previous: restores the most recent previous version from translation_history
+      - regenerate: re-translates this single segment with context, number localization & QA
+    """
+    from studio.khmer_localizer import run_translation_qa
+    from studio.translation_engine import translate_segments
+
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+
+    act = (req.action or "approve").strip().lower()
+    spk = next((s for s in proj.speakers if s.speaker_id == seg.speaker_id), None)
+    gender = spk.gender if spk else "uncertain"
+
+    def _push_history(old_t: str) -> None:
+        ot = (old_t or "").strip()
+        if ot:
+            hist = list(seg.translation_history or [])
+            if not hist or hist[-1] != ot:
+                hist.append(ot)
+                seg.translation_history = hist[-8:]
+
+    if act == "approve":
+        if req.custom_text is not None and req.custom_text.strip() != seg.translated_text.strip():
+            _push_history(seg.translated_text)
+            seg.translated_text = req.custom_text.strip()
+            seg.user_edited_trans = True
+        seg.translation_approved = True
+        seg.status = "translated"
+    elif act == "use_alternative":
+        alt = (seg.alternative_translation or "").strip()
+        if not alt:
+            raise HTTPException(status_code=400, detail="No alternative translation available for this segment.")
+        old_t = seg.translated_text
+        _push_history(old_t)
+        seg.translated_text = alt
+        seg.alternative_translation = old_t
+        seg.user_edited_trans = True
+        seg.translation_approved = True
+        seg.status = "edited"
+    elif act == "restore_previous":
+        hist = list(seg.translation_history or [])
+        if not hist:
+            raise HTTPException(status_code=400, detail="No previous translation version stored for this segment.")
+        prev_v = hist.pop()
+        seg.translation_history = hist
+        seg.translated_text = prev_v
+        seg.user_edited_trans = True
+        seg.status = "edited"
+    elif act == "regenerate":
+        settings = load_settings()
+        _push_history(seg.translated_text)
+        translate_segments(
+            [seg],
+            proj.speakers,
+            source_language=proj.detected_language or proj.source_language,
+            target_language=proj.target_language,
+            style_key=proj.translation_style,
+            glossary=proj.glossary,
+            settings=settings,
+            respect_user_edits=False,
+            use_tm=False,
+            story_context=proj.name,
+            project_id=proj.id,
+            project_dir=proj.project_dir,
+            video_fingerprint=proj.video_fingerprint,
+            audio_fingerprint=proj.audio_fingerprint,
+            numeral_style=proj.khmer_numeral_style,
+            auto_select_style=False,
+        )
+        seg.translation_approved = False
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported review action: {act}")
+
+    qa = run_translation_qa(
+        seg,
+        target_language=proj.target_language,
+        style_key=proj.translation_style,
+        speaker_gender=gender,
+        numeral_style=proj.khmer_numeral_style,
+        glossary=proj.glossary,
+    )
+    seg.translation_qa_score = qa["score"]
+    seg.translation_qa_warnings = qa["warnings"]
+    if not seg.alternative_translation:
+        seg.alternative_translation = qa["alternative"]
+    save_project(proj)
+    return {"segment": seg.model_dump(), "qa": qa, "project": proj.model_dump()}
 
 
 @app.post("/api/projects/{project_id}/auto-pipeline")
@@ -1952,6 +2086,7 @@ def api_get_audio_stems(project_id: str):
         "vocals": folders["audio"] / "vocals.wav",
         "bgm": folders["audio"] / "bgm.wav",
         "sfx": folders["audio"] / "sfx.wav",
+        "ambient": folders["audio"] / "ambient.wav",
     }
     report = proj.separation_report or {}
     rep_path = folders["audio"] / "separation_report.json"
@@ -1983,6 +2118,7 @@ def api_download_stem(project_id: str, stem_name: str):
         "vocals": folders["audio"] / "vocals.wav",
         "bgm": folders["audio"] / "bgm.wav",
         "sfx": folders["audio"] / "sfx.wav",
+        "ambient": folders["audio"] / "ambient.wav",
     }
     target = mapping.get(stem_name)
     if not target or not target.exists():

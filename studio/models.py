@@ -141,6 +141,13 @@ class Segment(BaseModel):
     verification_status: str = ""  # verified | needs_review | low_confidence | uncertain_speaker
     audio_event_class: str = "HUMAN_SPEECH"  # HUMAN_SPEECH | OVERLAPPING_SPEECH | UNCERTAIN
     detected_segment_lang: str = ""  # km | en | zh-CN | km-en | zh-en
+    literal_translation: str = ""
+    alternative_translation: str = ""
+    translation_qa_warnings: list[str] = Field(default_factory=list)
+    translation_qa_score: int = 100
+    translation_approved: bool = False
+    translation_history: list[str] = Field(default_factory=list)
+    manually_verified: bool = False
     error_message: Optional[str] = None
 
 
@@ -206,6 +213,8 @@ class AudioMixSettings(BaseModel):
     bgm_volume: float = 0.35
     sfx_enabled: bool = True
     sfx_volume: float = 0.55
+    ambient_enabled: bool = True
+    ambient_volume: float = 0.45
     dub_voice_enabled: bool = True
     dub_voice_volume: float = 1.15
     auto_duck_background: bool = True
@@ -220,7 +229,8 @@ class AudioMixSettings(BaseModel):
     dub_voice_muted: bool = False
     bgm_muted: bool = False
     sfx_muted: bool = False
-    solo_track: str = ""  # "" | original_vocals | dub_voice | bgm | sfx
+    ambient_muted: bool = False
+    solo_track: str = ""  # "" | original_vocals | dub_voice | bgm | sfx | ambient
     original_voice_denoise: bool = False
     bgm_fade_in_sec: float = 0.0
     bgm_fade_out_sec: float = 0.0
@@ -299,6 +309,13 @@ class Project(BaseModel):
     speech_isolation_mode: str = "standard"  # standard | advanced
     transcribe_singing: bool = False
     translation_style: str = "movie_dubbing"
+    auto_translation_style: bool = False
+    khmer_numeral_style: str = "khmer"  # khmer (១ លាន) | western (1 លាន)
+    vad_threshold: float = 0.24
+    vad_min_speech_ms: int = 100
+    vad_min_silence_ms: int = 200
+    vad_speech_pad_ms: int = 320
+    vad_low_volume_boost: bool = True
     workflow_mode: str = "auto_review"  # auto | auto_review | manual
     diarization_done: bool = False
     review_approved: bool = False
@@ -336,6 +353,12 @@ class AppSettings(BaseModel):
     ai_device: str = "auto"  # auto | cuda | cpu
     whisper_compute_type: str = "auto"  # auto | float16 | int8_float16 | int8
     whisper_vad_filter: bool = True
+    vad_threshold: float = 0.24
+    vad_min_speech_ms: int = 100
+    vad_min_silence_ms: int = 200
+    vad_speech_pad_ms: int = 320
+    vad_low_volume_boost: bool = True
+    khmer_numeral_style: str = "khmer"  # khmer | western
     translation_provider: str = "smart_free"  # smart_free | openai_compatible | ollama
     llm_base_url: str = "http://127.0.0.1:11434/v1"
     llm_api_key: str = ""

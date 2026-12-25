@@ -143,31 +143,39 @@ WHISPER_MODELS: list[dict[str, str | int]] = [
 
 TRANSLATION_STYLES: dict[str, dict[str, str]] = {
     "natural": {
-        "label": "Natural Conversation",
-        "guidance": "Translate into natural, everyday spoken dialogue with smooth phrasing and warmth.",
+        "label": "Natural Everyday Khmer",
+        "guidance": "Translate into natural, everyday spoken dialogue with smooth phrasing, authentic particles, and warmth.",
+    },
+    "professional": {
+        "label": "Professional Khmer",
+        "guidance": "Polished, respectful, business-appropriate language without sounding stiff or robotic.",
+    },
+    "formal": {
+        "label": "Formal Khmer",
+        "guidance": "Courteous, dignified formal Khmer suitable for ceremonies, news, speeches, and official address.",
+    },
+    "casual": {
+        "label": "Casual Conversational Khmer",
+        "guidance": "Lively, modern, expressive casual speech suitable for friends, vlogs, comedy, and social videos.",
     },
     "movie_dubbing": {
-        "label": "Movie Dubbing",
+        "label": "Cinematic Storytelling Khmer",
         "guidance": (
-            "Translate for cinematic dubbing: concise spoken dialogue that matches character emotion, "
-            "rhythm, humor, and roughly the original speaking duration."
+            "Translate for cinematic storytelling and movie dubbing: vivid, concise spoken dialogue that matches "
+            "character emotion, rhythm, humor, and roughly the original speaking duration."
         ),
     },
+    "emotional": {
+        "label": "Emotional Dialogue Khmer",
+        "guidance": "Deeply expressive, heartfelt spoken dialogue capturing raw feelings, intimacy, conflict, and drama.",
+    },
     "documentary": {
-        "label": "Documentary",
-        "guidance": "Clear, authoritative, engaging narration preserving factual precision.",
+        "label": "Documentary Narration Khmer",
+        "guidance": "Clear, authoritative, engaging narration preserving factual precision, numbers, and smooth cadence.",
     },
     "educational": {
         "label": "Educational",
-        "guidance": "Clear, easy-to-follow instructional phrasing keeping technical terms consistent.",
-    },
-    "professional": {
-        "label": "Professional",
-        "guidance": "Polished, respectful, business-appropriate language without sounding stiff.",
-    },
-    "casual": {
-        "label": "Casual / Social Media",
-        "guidance": "Lively, modern, expressive casual speech suitable for social videos and vlogs.",
+        "guidance": "Clear, easy-to-follow instructional phrasing keeping technical terms and examples consistent.",
     },
 }
 

@@ -364,6 +364,13 @@ class PipelineManager:
                 mode=tr_mode,
                 story_context=story_ctx,
                 allow_singing=bool(project.transcribe_singing),
+                vad_config={
+                    "threshold": project.vad_threshold,
+                    "min_speech_duration_ms": project.vad_min_speech_ms,
+                    "min_silence_duration_ms": project.vad_min_silence_ms,
+                    "speech_pad_ms": project.vad_speech_pad_ms,
+                    "low_volume_boost": project.vad_low_volume_boost,
+                },
                 progress_cb=lambda p, m: self._update_job(
                     job_id,
                     stage="transcribing",
@@ -434,6 +441,8 @@ class PipelineManager:
                     project_dir=project.project_dir,
                     video_fingerprint=project.video_fingerprint,
                     audio_fingerprint=project.audio_fingerprint,
+                    numeral_style=project.khmer_numeral_style,
+                    auto_select_style=bool(project.auto_translation_style),
                     progress_cb=lambda p, m: self._update_job(
                         job_id,
                         stage="translating",
@@ -442,6 +451,8 @@ class PipelineManager:
                     ),
                     cancel_check=cancel_ev.is_set,
                 )
+                if trans_summary.get("style_used"):
+                    project.translation_style = trans_summary["style_used"]
                 project.status = "translated"
                 project.last_completed_stage = "translated"
                 write_project_subtitles(folders["subtitles"], project.segments, project.subtitles, project.video.width, project.video.height)
@@ -501,6 +512,8 @@ class PipelineManager:
                     project_dir=project.project_dir,
                     video_fingerprint=project.video_fingerprint,
                     audio_fingerprint=project.audio_fingerprint,
+                    numeral_style=project.khmer_numeral_style,
+                    auto_select_style=False,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=p, message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -519,9 +532,13 @@ class PipelineManager:
                     project_dir=project.project_dir,
                     video_fingerprint=project.video_fingerprint,
                     audio_fingerprint=project.audio_fingerprint,
+                    numeral_style=project.khmer_numeral_style,
+                    auto_select_style=bool(project.auto_translation_style),
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=p, message=m),
                     cancel_check=cancel_ev.is_set,
                 )
+                if summary.get("style_used"):
+                    project.translation_style = summary["style_used"]
 
             project.status = "translated"
             project.last_completed_stage = "translated"
@@ -927,6 +944,13 @@ class PipelineManager:
                     mode=tr_mode,
                     story_context=story_ctx,
                     allow_singing=bool(project.transcribe_singing),
+                    vad_config={
+                        "threshold": project.vad_threshold,
+                        "min_speech_duration_ms": project.vad_min_speech_ms,
+                        "min_silence_duration_ms": project.vad_min_silence_ms,
+                        "speech_pad_ms": project.vad_speech_pad_ms,
+                        "low_volume_boost": project.vad_low_volume_boost,
+                    },
                     progress_cb=lambda p, m: self._update_job(job_id, stage="transcribing", progress=round(14.0 + p * 0.28, 1), message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -985,7 +1009,7 @@ class PipelineManager:
             untranslated = [s for s in project.segments if not (s.translated_text or "").strip()]
             if untranslated or not resume:
                 self._update_job(job_id, stage="translating", progress=60.0, message="Translating full conversation with story context...")
-                project.segments, _ = translate_segments(
+                project.segments, tr_sum_auto = translate_segments(
                     project.segments,
                     project.speakers,
                     source_language=project.detected_language or project.source_language,
@@ -999,9 +1023,13 @@ class PipelineManager:
                     project_dir=project.project_dir,
                     video_fingerprint=project.video_fingerprint,
                     audio_fingerprint=project.audio_fingerprint,
+                    numeral_style=project.khmer_numeral_style,
+                    auto_select_style=bool(project.auto_translation_style),
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=round(60.0 + p * 0.16, 1), message=m),
                     cancel_check=cancel_ev.is_set,
                 )
+                if tr_sum_auto.get("style_used"):
+                    project.translation_style = tr_sum_auto["style_used"]
                 project.status = "translated"
                 project.last_completed_stage = "translated"
 

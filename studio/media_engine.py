@@ -788,6 +788,7 @@ def separate_stems(
     vocals_wav = audio_dir / "vocals.wav"
     bgm_wav = audio_dir / "bgm.wav"
     sfx_wav = audio_dir / "sfx.wav"
+    ambient_wav = audio_dir / "ambient.wav"
     report_json = audio_dir / "separation_report.json"
 
     from studio.cache_manager import compute_file_fingerprint
@@ -824,12 +825,22 @@ def separate_stems(
                 rep = json.loads(report_json.read_text(encoding="utf-8"))
             except Exception:
                 rep = {}
+        if not ambient_wav.exists():
+            try:
+                y_b, sr_b = sf.read(str(bgm_wav), dtype="float32")
+                y_s, _ = sf.read(str(sfx_wav), dtype="float32")
+                n_a = min(len(y_b), len(y_s))
+                amb = _extract_ambient_bed(y_b[:n_a], y_s[:n_a], sr_b)
+                sf.write(str(ambient_wav), np.clip(amb, -0.99, 0.99), sr_b)
+            except Exception:
+                pass
         return {
             "original": str(orig_wav),
             "original_16k": str(orig_16k) if orig_16k.exists() else str(orig_wav),
             "vocals": str(vocals_wav),
             "bgm": str(bgm_wav),
             "sfx": str(sfx_wav),
+            "ambient": str(ambient_wav) if ambient_wav.exists() else str(bgm_wav),
             "method": rep.get("method", "cached"),
             "report": rep,
         }
@@ -880,15 +891,26 @@ def separate_stems(
             orig_mono, vocals_arr, bgm_arr, sfx_arr, is_stereo = _spectral_hpss_separate(raw_stereo, sample_rate)
             method = "spectral_hpss"
 
+        ambient_arr = _extract_ambient_bed(bgm_arr, sfx_arr, sample_rate)
         sf.write(str(orig_wav), np.clip(orig_mono, -0.99, 0.99), sample_rate)
         sf.write(str(vocals_wav), np.clip(vocals_arr, -0.99, 0.99), sample_rate)
         sf.write(str(bgm_wav), np.clip(bgm_arr, -0.99, 0.99), sample_rate)
         sf.write(str(sfx_wav), np.clip(sfx_arr, -0.99, 0.99), sample_rate)
+        sf.write(str(ambient_wav), np.clip(ambient_arr, -0.99, 0.99), sample_rate)
 
         report = _analyze_separation_quality(orig_mono, vocals_arr, bgm_arr, sfx_arr, sample_rate, method, is_stereo)
+        amb_rms = float(np.sqrt(np.mean(ambient_arr**2) + 1e-12)) if len(ambient_arr) else 1e-6
+        amb_pk = float(np.max(np.abs(ambient_arr))) if len(ambient_arr) else 1e-6
+        report.setdefault("tracks", {})["ambient"] = {
+            "label": "Ambient / Environmental",
+            "rms_db": round(float(20.0 * np.log10(max(amb_rms, 1e-6))), 1),
+            "peak_db": round(float(20.0 * np.log10(max(amb_pk, 1e-6))), 1),
+            "share_pct": round(min(100.0, float(amb_rms / max(1e-5, float(np.sqrt(np.mean(orig_mono**2) + 1e-12)))) * 100.0), 1),
+            "status": "Separated" if amb_rms > 1e-4 else "Quiet",
+        }
         report["source_video_fingerprint"] = src_video_fp
         report_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        log.info("Separated 3 stems using %s (voc=%.1f%%, bgm=%.1f%%, sfx=%.1f%%)", method, report["tracks"]["vocals"]["share_pct"], report["tracks"]["bgm"]["share_pct"], report["tracks"]["sfx"]["share_pct"])
+        log.info("Separated 4 stems using %s (voc=%.1f%%, bgm=%.1f%%, sfx=%.1f%%, amb=%.1f%%)", method, report["tracks"]["vocals"]["share_pct"], report["tracks"]["bgm"]["share_pct"], report["tracks"]["sfx"]["share_pct"], report["tracks"]["ambient"]["share_pct"])
 
         return {
             "original": str(orig_wav),
@@ -896,11 +918,38 @@ def separate_stems(
             "vocals": str(vocals_wav),
             "bgm": str(bgm_wav),
             "sfx": str(sfx_wav),
+            "ambient": str(ambient_wav),
             "method": method,
             "report": report,
         }
     finally:
         raw_stereo.unlink(missing_ok=True)
+
+
+def _extract_ambient_bed(bgm_arr: np.ndarray, sfx_arr: np.ndarray, sr: int) -> np.ndarray:
+    """
+    Extract diffuse environmental / room-tone ambience from the non-vocal bed cleanly:
+    keeps steady low-level broadband room tone & environmental atmosphere while suppressing
+    loud melodic peaks and sharp impulsive SFX transients.
+    """
+    n = min(len(bgm_arr), len(sfx_arr))
+    if n < max(256, int(sr * 0.2)):
+        return np.zeros(max(len(bgm_arr), 1), dtype=np.float32)
+    bed = (0.55 * bgm_arr[:n] + 0.45 * sfx_arr[:n]).astype(np.float32)
+    hop = max(64, int(sr * 0.04))  # 40ms envelope
+    nf = n // hop
+    if nf < 4:
+        return (bed * 0.35).astype(np.float32)
+    rms_fr = np.sqrt(np.mean(bed[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    amb_ceil = max(0.008, float(np.percentile(rms_fr, 38)))
+    # Smooth diffuse mask: full pass for quiet environmental room tone, softly attenuated during loud hits
+    mask = np.clip(amb_ceil / np.maximum(rms_fr, amb_ceil), 0.18, 1.0).astype(np.float32)
+    kern = np.ones(7, dtype=np.float32) / 7.0
+    mask = np.convolve(mask, kern, mode="same")
+    env = np.repeat(mask, hop)
+    if len(env) < n:
+        env = np.pad(env, (0, n - len(env)), mode="edge")
+    return (bed * env[:n] * 0.55).astype(np.float32)
 
 
 def _escape_ffmpeg_filter_path(file_path: str) -> str:

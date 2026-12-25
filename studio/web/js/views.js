@@ -1616,6 +1616,13 @@ window.StudioViews = (function () {
           <input type="text" id="tr-rep-txt" placeholder="Replace with..." value="${esc(state.replaceQuery)}" style="width:125px;height:28px;" />
           <button class="btn btn-xs" id="tr-rep-go">Replace</button>
         </div>
+        <div class="toolbar-group" style="margin-top:8px;gap:8px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border);">
+          <span class="small muted"><strong>High-Recall VAD:</strong></span>
+          <label class="small" title="Lower = higher sensitivity to quiet/whispered speech (0.08–0.65)">Sens: <input type="number" step="0.02" min="0.08" max="0.65" id="tr-vad-th" value="${p.vad_threshold ?? 0.20}" style="width:58px;height:26px;" /></label>
+          <label class="small" title="Minimum speech duration in ms (captures short single words)">MinSpeech(ms): <input type="number" step="10" min="40" max="500" id="tr-vad-ms" value="${p.vad_min_speech_ms ?? 80}" style="width:58px;height:26px;" /></label>
+          <label class="small" title="Pre/post speech padding in ms">Pad(ms): <input type="number" step="20" min="120" max="800" id="tr-vad-pad" value="${p.vad_speech_pad_ms ?? 340}" style="width:62px;height:26px;" /></label>
+          <label class="small" title="Boost quiet/whispered dialogue during ASR analysis only"><input type="checkbox" id="tr-vad-boost" ${p.vad_low_volume_boost !== false ? "checked" : ""} /> Quiet-Speech Boost</label>
+        </div>
       </details>
 
       ${
@@ -1663,6 +1670,7 @@ window.StudioViews = (function () {
                     <div class="script-row-actions">
                       <button class="btn btn-xs" data-ra="play" title="Play original audio">▶ Orig</button>
                       ${seg.voice_audio_path ? `<button class="btn btn-xs" data-ra="dub" title="Play dubbed audio">🔊 Dub</button>` : ""}
+                      <button class="btn btn-xs ${seg.manually_verified ? "btn-primary" : ""}" data-ra="verify" title="Mark segment manually verified on Completeness Timeline">${seg.manually_verified ? "✓ Verified" : "✓ Verify"}</button>
                       <button class="btn btn-xs" data-ra="retrans" title="Re-transcribe just this segment in High Accuracy mode">🎯</button>
                       <button class="btn btn-xs" data-ra="regen" title="Regenerate voice for this line">🔄</button>
                       <button class="btn btn-xs" data-ra="split" title="Split segment">✂</button>
@@ -1769,6 +1777,15 @@ window.StudioViews = (function () {
       } catch (err) { A().toast(err.message, "err"); }
       finally { e.target.disabled = false; }
     });
+    const saveVadCfg = () => A().saveProjectConfig({
+      vad_threshold: parseFloat(document.getElementById("tr-vad-th")?.value) || 0.20,
+      vad_min_speech_ms: parseInt(document.getElementById("tr-vad-ms")?.value, 10) || 80,
+      vad_speech_pad_ms: parseInt(document.getElementById("tr-vad-pad")?.value, 10) || 340,
+      vad_low_volume_boost: document.getElementById("tr-vad-boost")?.checked ?? true,
+    });
+    ["tr-vad-th", "tr-vad-ms", "tr-vad-pad", "tr-vad-boost"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", saveVadCfg);
+    });
     document.getElementById("tr-rep-go")?.addEventListener("click", async () => {
       const f = document.getElementById("tr-find").value;
       const r = document.getElementById("tr-rep-txt").value;
@@ -1811,6 +1828,14 @@ window.StudioViews = (function () {
       row.querySelector(".seg-spk-dd").onchange = (e) => { A().pushUndo(); seg.speaker_id = e.target.value; A().scheduleAutosave(); A().drawStudioWaveform(); };
       row.querySelector("[data-ra='play']").onclick = () => { A().seekVideo(seg.start); A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/orig-audio`, `Original #${id}`); };
       row.querySelector("[data-ra='dub']")?.addEventListener("click", () => A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/voice-audio`, `Dub #${id}`));
+      row.querySelector("[data-ra='verify']")?.addEventListener("click", async () => {
+        try {
+          const res = await A().api(`/api/projects/${p.id}/segments/${id}/verify`, { method: "POST", body: {} });
+          A().state.project = res.project;
+          A().toast(`Segment #${id} ${res.segment.manually_verified ? "marked Verified ✓" : "unmarked"}`, "ok");
+          renderTranscription(el, A().state);
+        } catch (err) { A().toast(err.message, "err"); }
+      });
       row.querySelector("[data-ra='retrans']").onclick = async (e) => {
         e.target.disabled = true;
         try {
@@ -1844,9 +1869,14 @@ window.StudioViews = (function () {
 
     el.innerHTML = `
       <div class="toolbar">
-        <div class="toolbar-group">
+        <div class="toolbar-group" style="flex-wrap:wrap;gap:6px;">
           <select id="tl-tgt" class="compact-select">${langOptions(p.target_language, false)}</select>
-          <select id="tl-sty" class="compact-select">${styleOptions(p.translation_style)}</select>
+          <select id="tl-sty" class="compact-select" title="Khmer / Dubbing Translation Style">${styleOptions(p.translation_style)}</select>
+          <label class="small" title="Automatically pick the best Khmer translation style from video dialogue"><input type="checkbox" id="tl-autosty" ${p.auto_translation_style ? "checked" : ""} /> Auto Style</label>
+          <select id="tl-numsty" class="compact-select" title="Khmer Number Localization Format (consistent project-wide)">
+            <option value="khmer" ${(p.khmer_numeral_style || "khmer") === "khmer" ? "selected" : ""}>Numerals: ១ លាន (Khmer)</option>
+            <option value="western" ${p.khmer_numeral_style === "western" ? "selected" : ""}>Numerals: 1 លាន (Western)</option>
+          </select>
           <button class="btn btn-sm btn-primary" id="tl-all">🌐 Translate All</button>
           <button class="btn btn-sm" id="tl-sel" ${state.checkedSegIds.size ? "" : "disabled"}>✨ Selected (${state.checkedSegIds.size})</button>
           ${
@@ -1888,6 +1918,8 @@ window.StudioViews = (function () {
                       ${s.language_warning ? `<span class="tag tag-err" title="${esc(s.language_warning)}">⚠ Lang?</span>` : ""}
                       ${s.duplicate_transcript_warning ? `<span class="tag tag-warn" title="Duplicate transcript detected">⚠ Dup ASR</span>` : ""}
                       ${s.user_edited_trans ? `<span class="tag tag-ok">🔒 Edited</span>` : ""}
+                      ${s.translation_approved ? `<span class="tag tag-ok" title="Approved by reviewer">✓ Approved</span>` : ""}
+                      ${(s.translation_qa_warnings || []).length ? `<span class="tag tag-warn" title="${esc((s.translation_qa_warnings || []).join(" | "))}">⚠ QA ${s.translation_qa_score ?? 100}% (${s.translation_qa_warnings.length})</span>` : (s.translated_text ? `<span class="tag tag-ok" title="Passed 9-point Translation QA">QA ${s.translation_qa_score ?? 100}%</span>` : "")}
                       ${s.duplicate_suspect ? `<span class="tag tag-warn" title="Adjacent identical line — flagged for review (never auto-deleted)">⚠ Dup?</span>` : ""}
                       ${
                         s.autofit_status === "MATCHED"
@@ -1916,13 +1948,38 @@ window.StudioViews = (function () {
                     <div class="col-split-handle" title="Drag to resize column split"></div>
                     <textarea class="script-ta" data-tli="${s.id}" rows="2" placeholder="Translated text...">${esc(s.translated_text)}</textarea>
                   </div>
+                  ${
+                    s.translated_text
+                      ? `<details style="margin-top:5px;">
+                           <summary class="small muted" style="cursor:pointer;">🔎 Khmer Review, Alternative &amp; QA${(s.translation_qa_warnings || []).length ? ` (${s.translation_qa_warnings.length} warning)` : ""}${(s.translation_history || []).length ? ` · ${s.translation_history.length} prev` : ""}</summary>
+                           <div style="margin-top:6px;padding:7px 9px;background:var(--bg-subtle,rgba(255,255,255,0.03));border-radius:6px;border:1px solid var(--border);display:grid;gap:5px;">
+                             ${s.literal_translation ? `<div class="small"><span class="muted">Literal ref:</span> ${esc(s.literal_translation)}</div>` : ""}
+                             ${s.alternative_translation ? `<div class="small"><span class="muted">Alternative Khmer:</span> <strong>${esc(s.alternative_translation)}</strong> <button class="btn btn-xs" data-tlrev="use_alternative" data-id="${s.id}" style="margin-left:6px;">Use Alternative</button></div>` : ""}
+                             ${(s.translation_qa_warnings || []).length ? `<div class="small" style="color:var(--warn);">⚠ ${(s.translation_qa_warnings || []).map((w) => esc(w)).join(" · ")}</div>` : `<div class="small" style="color:var(--ok);">✓ Passed 9-point Khmer QA (meaning, numbers, grammar, pronouns, pacing)</div>`}
+                             <div class="toolbar-group" style="gap:5px;margin-top:2px;">
+                               <button class="btn btn-xs btn-primary" data-tlrev="approve" data-id="${s.id}">✓ Approve</button>
+                               <button class="btn btn-xs" data-tlrev="regenerate" data-id="${s.id}">🔄 Regenerate</button>
+                               ${(s.translation_history || []).length ? `<button class="btn btn-xs" data-tlrev="restore_previous" data-id="${s.id}">↩ Restore Previous</button>` : ""}
+                             </div>
+                           </div>
+                         </details>`
+                      : ""
+                  }
                 </div>`;
               }).join("")}
             </div>`
       }
     `;
 
+    const saveKhmerOpts = () => A().saveProjectConfig({
+      auto_translation_style: document.getElementById("tl-autosty")?.checked ?? false,
+      khmer_numeral_style: document.getElementById("tl-numsty")?.value || "khmer",
+    });
+    document.getElementById("tl-autosty")?.addEventListener("change", saveKhmerOpts);
+    document.getElementById("tl-numsty")?.addEventListener("change", saveKhmerOpts);
+
     const runTr = async (force, onlySel) => {
+      await saveKhmerOpts();
       const job = await A().api(`/api/projects/${p.id}/translate`, {
         method: "POST",
         body: {
@@ -2067,6 +2124,23 @@ window.StudioViews = (function () {
           seg.manual_speaker_override = true;
           await A().saveSegmentsImmediate();
           A().toast(`Segment #${id} reassigned to ${sel.value}`, "ok");
+        };
+      });
+      el.querySelectorAll("[data-tlrev]").forEach((b) => {
+        b.onclick = async () => {
+          const id = parseInt(b.dataset.id, 10);
+          const action = b.dataset.tlrev;
+          b.disabled = true;
+          try {
+            const res = await A().api(`/api/projects/${p.id}/segments/${id}/translation-review`, {
+              method: "POST",
+              body: { action },
+            });
+            A().state.project = res.project;
+            A().toast(`Segment #${id}: ${action.replace("_", " ")} applied (QA ${res.qa?.score ?? 100}%).`, "ok");
+            renderTranslation(el, A().state);
+          } catch (err) { A().toast(err.message, "err"); }
+          finally { b.disabled = false; }
         };
       });
       el.querySelectorAll("[data-tla='reproc']").forEach((b) => {
@@ -2237,6 +2311,24 @@ window.StudioViews = (function () {
             </div>
           </div>
         </div>
+
+        <!-- Track 5: Ambient / Environmental Audio (Part 6) -->
+        <div class="studio-card" style="margin-bottom:0;grid-column:1 / -1;">
+          <div class="section-heading">
+            <label><input type="checkbox" id="ae-amb" ${m.ambient_enabled !== false ? "checked" : ""} /> 5. Ambient / Environmental Audio</label>
+            <div class="toolbar-group" style="gap:4px;">
+              <button class="btn btn-xs ${m.ambient_muted ? "btn-danger" : ""}" data-mute="ambient" title="Mute">M</button>
+              <button class="btn btn-xs ${m.solo_track === "ambient" ? "btn-warn" : ""}" data-solo="ambient" title="Solo">S</button>
+              <span class="tag">${esc(tracksRep.ambient?.status || "Room Tone")}</span>
+              <button class="btn btn-xs" data-sprev="ambient">▶ Preview</button>
+              <a class="btn btn-xs" href="/api/projects/${esc(p.id)}/audio/stems/ambient/download" download>⬇ WAV</a>
+            </div>
+          </div>
+          <div class="input-row" style="margin-bottom:0;">
+            <input type="range" id="ae-amb-v" min="0" max="1.5" step="0.05" value="${m.ambient_volume ?? 0.45}" />
+            <span class="small mono" style="width:42px;">${Math.round((m.ambient_volume ?? 0.45) * 100)}%</span>
+          </div>
+        </div>
       </div>
 
       <div id="ae-slot"></div>
@@ -2336,6 +2428,8 @@ window.StudioViews = (function () {
       bgm_fade_out_sec: parseFloat(document.getElementById("ae-bgm-fo").value) || 0,
       sfx_enabled: document.getElementById("ae-sfx").checked,
       sfx_volume: parseFloat(document.getElementById("ae-sfx-v").value),
+      ambient_enabled: document.getElementById("ae-amb")?.checked ?? true,
+      ambient_volume: parseFloat(document.getElementById("ae-amb-v")?.value ?? 0.45),
       dub_voice_enabled: document.getElementById("ae-dub").checked,
       dub_voice_volume: parseFloat(document.getElementById("ae-dub-v").value),
       auto_duck_background: document.getElementById("ae-duck").checked,
@@ -2357,7 +2451,7 @@ window.StudioViews = (function () {
       };
       inp.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
     };
-    ["ae-voc-v", "ae-dub-v", "ae-bgm-v", "ae-sfx-v"].forEach(bindRangeLabel);
+    ["ae-voc-v", "ae-dub-v", "ae-bgm-v", "ae-sfx-v", "ae-amb-v"].forEach(bindRangeLabel);
 
     const masterInp = document.getElementById("ae-master");
     masterInp.oninput = (e) => {
@@ -2366,7 +2460,7 @@ window.StudioViews = (function () {
     masterInp.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
 
     // Auto-save track checkboxes & mode selects immediately so changes stay synced with Export & Preview!
-    ["ae-mmode", "ae-voc", "ae-voc-dn", "ae-dub", "ae-duck", "ae-norm", "ae-bgm", "ae-bgm-loop", "ae-sfx", "ae-orig", "ae-sep-model", "ae-sync"].forEach((id) => {
+    ["ae-mmode", "ae-voc", "ae-voc-dn", "ae-dub", "ae-duck", "ae-norm", "ae-bgm", "ae-bgm-loop", "ae-sfx", "ae-amb", "ae-orig", "ae-sep-model", "ae-sync"].forEach((id) => {
       const node = document.getElementById(id);
       if (node) node.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
     });
@@ -3813,11 +3907,41 @@ window.StudioViews = (function () {
             <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">2. Sample Rate</div><strong>${rep.audio_sample_rate_hz || 0} Hz</strong></div>
             <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">3. VAD Speech</div><strong>${rep.vad_speech_duration_sec || 0}s (${rep.speech_coverage_pct || 0}% cov)</strong></div>
             <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">4. VAD Regions</div><strong>${rep.total_detected_speech_segments || 0}</strong></div>
-            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">5. ASR Segments</div><strong>${rep.total_asr_segments || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">5. ASR Segments</div><strong>${rep.total_asr_segments || 0} (${rep.manually_verified_count || 0} verified)</strong></div>
             <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">6. Suspicious Gaps</div><strong style="color:${gaps.length > 0 ? "var(--warn)" : "var(--ok)"}">${rep.suspicious_speech_gaps_count || 0}</strong></div>
-            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">7. Low-Conf Segs</div><strong style="color:${(rep.low_confidence_segments_count || 0) > 0 ? "var(--warn)" : "var(--ok)"}">${rep.low_confidence_segments_count || 0}</strong></div>
-            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">9. Unknown Speakers</div><strong style="color:${(rep.unknown_speakers_count || 0) > 0 ? "var(--warn)" : "var(--ok)"}">${rep.unknown_speakers_count || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">7. Low-Conf / Overlap</div><strong style="color:${(rep.low_confidence_segments_count || 0) > 0 ? "var(--warn)" : "var(--ok)"}">${rep.low_confidence_segments_count || 0} / ${rep.overlapping_segments_count || 0} ov</strong></div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;"><div class="small muted">9. Status / Unknown</div><strong style="color:${rep.verification_status === "verified" ? "var(--ok)" : "var(--warn)"}">${esc((rep.verification_status || "review").toUpperCase())} · ${rep.unknown_speakers_count || 0} unk</strong></div>
           </div>
+
+          ${
+            (rep.completeness_timeline || []).length && (rep.original_audio_duration_sec || 0) > 0
+              ? `<div class="studio-card" style="padding:8px 10px;margin-bottom:10px;">
+                   <div class="section-heading" style="margin-bottom:6px;"><span>Transcription Completeness Timeline</span><span class="small muted">${A().formatDuration(rep.transcribed_speech_duration_sec || 0, true)} transcribed / ${A().formatDuration(rep.vad_speech_duration_sec || 0, true)} speech</span></div>
+                   <div style="display:flex;height:18px;border-radius:5px;overflow:hidden;border:1px solid var(--border);background:#0f172a;">
+                     ${(rep.completeness_timeline || []).map((blk) => {
+                       const pct = Math.max(0.4, ((blk.end - blk.start) / Math.max(0.1, rep.original_audio_duration_sec)) * 100);
+                       const colMap = {
+                         detected_speech: "#22c55e",
+                         manually_verified: "#06b6d4",
+                         overlapping_dialogue: "#a855f7",
+                         uncertain_speech: "#f59e0b",
+                         background_audio: "#3b82f6",
+                         silence: "#1e293b",
+                       };
+                       return `<div style="width:${pct.toFixed(2)}%;background:${colMap[blk.category] || "#334155"};" title="${esc(blk.category)}: ${blk.start}s–${blk.end}s"></div>`;
+                     }).join("")}
+                   </div>
+                   <div class="toolbar-group small muted" style="gap:10px;margin-top:6px;flex-wrap:wrap;font-size:11px;">
+                     <span><span style="color:#22c55e;">■</span> Detected Speech</span>
+                     <span><span style="color:#06b6d4;">■</span> Manually Verified</span>
+                     <span><span style="color:#a855f7;">■</span> Overlapping</span>
+                     <span><span style="color:#f59e0b;">■</span> Uncertain / Gap</span>
+                     <span><span style="color:#3b82f6;">■</span> Background Audio</span>
+                     <span><span style="color:#475569;">■</span> Silence</span>
+                   </div>
+                 </div>`
+              : ""
+          }
 
           <div class="section-heading"><span>8. Speaker Acoustic Classification Results (${spks.length})</span><button class="btn btn-xs" id="avr-refresh">🔄 Re-Run</button></div>
           <div style="overflow:auto;margin-bottom:10px;">

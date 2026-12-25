@@ -33,6 +33,13 @@ from studio.cache_manager import (
 )
 from studio.config import LANGUAGES, TM_FILE, TRANSLATION_STYLES
 from studio.emotion_engine import analyze_segments_emotions
+from studio.khmer_localizer import (
+    CONTEXTUAL_EN_IDIOM_REPLACEMENTS,
+    auto_detect_translation_style,
+    localize_khmer_numbers_and_units,
+    resolve_contextual_khmer_idiom,
+    run_translation_qa,
+)
 from studio.logging_utils import get_logger
 from studio.models import AppSettings, Segment, SpeakerProfile
 
@@ -41,9 +48,9 @@ log = get_logger("translation")
 # Circuit breaker timestamp: if GTX ever returns 429, pause GTX for 60s instead of wasting time per line
 _GTX_COOLDOWN_UNTIL = 0.0
 _HTTP_CLIENT: httpx.Client | None = None
-_TM_VERSION = "v3"
+_TM_VERSION = "v4"
 
-_CASUAL_STYLES = {"movie_dubbing", "natural", "casual"}
+_CASUAL_STYLES = {"movie_dubbing", "natural", "casual", "emotional"}
 _TERMINAL_PUNCT = re.compile(r"[.!?។៕。！？…\"'”’)\]]\s*$")
 
 
@@ -333,6 +340,8 @@ def _preprocess_source_for_natural_mt(text: str, style_key: str) -> str:
         for pat, rep in _ZH_IDIOM_SUBS:
             t = pat.sub(rep, t)
     else:
+        for pat, rep in CONTEXTUAL_EN_IDIOM_REPLACEMENTS:
+            t = pat.sub(rep, t)
         for pat, rep in _EN_IDIOM_SUBS:
             t = pat.sub(rep, t)
     return t
@@ -357,10 +366,11 @@ def _naturalize_khmer_dialogue(
     style_key: str,
     speaker_gender: str = "uncertain",
     duration_sec: float = 0.0,
+    numeral_style: str = "khmer",
 ) -> str:
     """
     Transform stiff, textbook Google-Translate Khmer into genuine natural spoken Khmer
-    appropriate for movie dubbing and everyday conversation.
+    appropriate for movie dubbing and everyday conversation, with semantic Khmer number & unit localization.
     """
     # 1. Strip invisible zero-width spaces (\u200b) & BOM that Google Translate inserts in Khmer!
     t = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", text or "")
@@ -368,20 +378,9 @@ def _naturalize_khmer_dialogue(
     if not t:
         return t
 
-    # 1B. Fix broken mixed Khmer/Arabic numbers & spaced commas (e.g. "200, 000" -> "200000", "២៥, 000កន្លះគីឡូ" -> "25000 ជីន")
-    _kh_digit_map = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
-    t = re.sub(
-        r"([០-៩0-9]+)\s*,\s*([០-៩0-9]{3})",
-        lambda m: (m.group(1) + m.group(2)).translate(_kh_digit_map),
-        t,
-    )
-    # Catch 2nd comma group for millions (e.g. 1,000,000)
-    t = re.sub(
-        r"([0-9]+)\s*,\s*([0-9]{3})",
-        lambda m: m.group(1) + m.group(2),
-        t,
-    )
-    t = re.sub(r"([0-9])(?=[\u1780-\u17FF])", r"\1 ", t)
+    # 1B. Semantic Khmer Number & Unit Localization (1,000->១ ពាន់, 10,000->១ ម៉ឺន, 100,000->១ សែន, 1M->១ លាន, 1B->១ ពាន់លាន)
+    #     Strictly protects phone numbers, account numbers, IDs, serial numbers, model numbers & years!
+    t = localize_khmer_numbers_and_units(t, orig_text=orig_text, numeral_style=numeral_style)
     t = t.replace("កន្លះគីឡូ", "ជីន")
 
     # 2. Fix leaked English titles/names inside Khmer (e.g. "Boss Li", "Boss Liu", "Brother Qiang", "Mama")
@@ -553,13 +552,14 @@ def _naturalize_translation(
     style_key: str,
     speaker_gender: str = "uncertain",
     duration_sec: float = 0.0,
+    numeral_style: str = "khmer",
 ) -> str:
     t = _restore_special_expressions(translated, tgt_code)
     t = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", t)
     t = re.sub(r"\s+", " ", t).strip()
 
     if tgt_code == "km":
-        return _naturalize_khmer_dialogue(t, orig_text, style_key, speaker_gender, duration_sec)
+        return _naturalize_khmer_dialogue(t, orig_text, style_key, speaker_gender, duration_sec, numeral_style=numeral_style)
 
     # Light conversational polish for English dubbing
     if tgt_code == "en" and style_key in _CASUAL_STYLES:
@@ -755,14 +755,14 @@ def _translate_batch_via_llm(
         })
 
     khmer_extra = ""
-    if tgt_code == "km" and style_key in _CASUAL_STYLES:
+    if tgt_code == "km":
         khmer_extra = (
-            "\nKhmer Spoken Dubbing Rules:\n"
-            "- Write 100% natural, everyday spoken Cambodian Khmer as heard in real movies & family conversations — NEVER stiff news/textbook Khmer!\n"
-            "- Avoid formal textbook words like តើ...ឬទេ, ប្រសិនបើ, ដោយសារតែ, សុភវិនិច្ឆ័យ, អាហារដ៏ល្អបំផុត. Use natural spoken equivalents (អត់?, បើ, ព្រោះ, ម្ហូបឆ្ងាញ់ជាងគេ, ម៉េចទៅ, អាឡូ, ឱព្រះអើយ).\n"
-            "- Use natural family/social pronouns: ម៉ាក់, ប៉ា, បង, អូន, ឯង, ថៅកែ. Never call Mom/Dad 'អ្នក'.\n"
-            "- Match speaker gender particles accurately: female uses ចាស, male uses បាទ.\n"
-            "- Transliterate foreign names/titles into natural Khmer (e.g. Boss Li -> ថៅកែលី); never leave raw English titles mixed in.\n"
+            "\nKhmer Native Dubbing & Number Localization Rules:\n"
+            "- Write 100% natural, idiomatic Cambodian Khmer matching the requested style — NEVER stiff literal word-for-word translation!\n"
+            "- Convert spoken quantities semantically: 1,000->១ ពាន់, 10,000->១ ម៉ឺន, 100,000->១ សែន, 1,000,000->១ លាន, 1,000,000,000->១ ពាន់លាន, 1.5 million->១.៥ លាន, $50->៥០ ដុល្លារ, 25%->២៥ ភាគរយ, 100km->១០០ គីឡូម៉ែត្រ, 30 min->៣០ នាទី, 2 hr->២ ម៉ោង, year 2026->២០២៦.\n"
+            "- NEVER convert phone numbers, account numbers, IDs, serial numbers, or model numbers into spoken quantities!\n"
+            "- Match speaker gender particles accurately: female uses ចាស, male uses បាទ; use natural family pronouns (ម៉ាក់, ប៉ា, បង, អូន, ថៅកែ).\n"
+            "- Resolve idioms contextually ('What's up?', 'I got you', 'No way!') based on scene emotion and surrounding lines.\n"
             "- Do NOT insert zero-width spaces (\\u200b)."
         )
 
@@ -900,19 +900,42 @@ def _translate_batch_smart_free(
     tgt_code: str,
     style_key: str,
     glossary: dict[str, str],
+    numeral_style: str = "khmer",
+    all_segments: list[Segment] | None = None,
 ) -> tuple[dict[int, str], set[int]]:
     """
     Context-aware fast translator:
-      1. Pre-normalizes spoken idioms & protects glossary terms
-      2. Groups split mid-sentence utterances so MT sees complete clauses
-      3. Translates entire batch in ONE HTTP call via Google GTX JSON (with MyMemory fallback)
-      4. Applies natural spoken dubbing post-processing (Khmer/multilingual style & gender polish)
+      1. Resolves standalone ambiguous idioms contextually (using prev/next lines & emotion!)
+      2. Pre-normalizes in-sentence spoken idioms & protects glossary terms
+      3. Groups split mid-sentence utterances so MT sees complete clauses
+      4. Translates entire batch in ONE HTTP call via Google GTX JSON (with MyMemory fallback)
+      5. Captures `literal_translation` reference & applies natural Khmer/multilingual dubbing
+         + semantic number/unit localization
     """
     results: dict[int, str] = {}
     succeeded: set[int] = set()
 
+    ordered_all = sorted(all_segments or batch, key=lambda s: (s.start, s.id))
+    pos_map = {s.id: i for i, s in enumerate(ordered_all)}
+
     protected_items: list[tuple[Segment, str, dict[str, str]]] = []
     for seg in batch:
+        idx_a = pos_map.get(seg.id, -1)
+        prev_txt = ordered_all[idx_a - 1].original_text if idx_a > 0 else ""
+        next_txt = ordered_all[idx_a + 1].original_text if (0 <= idx_a < len(ordered_all) - 1) else ""
+        if tgt_code == "km":
+            idiom_kh = resolve_contextual_khmer_idiom(
+                seg.original_text,
+                prev_text=prev_txt,
+                next_text=next_txt,
+                emotion=getattr(seg, "emotion", "neutral") or "neutral",
+                style_key=style_key,
+            )
+            if idiom_kh:
+                seg.literal_translation = seg.original_text
+                results[seg.id] = idiom_kh
+                succeeded.add(seg.id)
+                continue
         norm_src = _preprocess_source_for_natural_mt(seg.original_text, style_key)
         p_txt, tok = _protect_glossary(norm_src, glossary)
         protected_items.append((seg, p_txt, tok))
@@ -921,6 +944,7 @@ def _translate_batch_smart_free(
         spk = speakers_map.get(seg.speaker_id)
         gender = spk.gender if spk else "uncertain"
         restored = _restore_glossary(raw_tr, tok)
+        seg.literal_translation = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", restored).strip()
         return _naturalize_translation(
             restored,
             orig_text=seg.original_text,
@@ -928,6 +952,7 @@ def _translate_batch_smart_free(
             style_key=style_key,
             speaker_gender=gender,
             duration_sec=max(0.2, seg.end - seg.start),
+            numeral_style=numeral_style,
         )
 
     # Check if any segment is already a pure special expression token (instant, zero MT errors!)
@@ -1068,21 +1093,24 @@ def translate_segments(
     project_dir: str | Path | None = None,
     video_fingerprint: str = "",
     audio_fingerprint: str = "",
+    numeral_style: str | None = None,
+    auto_select_style: bool = False,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[Segment], dict[str, Any]]:
     """
     High-speed context-aware natural dialogue translation with:
+      - Automatic style detection (7 Khmer styles) when `auto_select_style=True`
+      - Semantic Khmer number & unit localization (`numeral_style='khmer'|'western'`)
+      - Contextual idiom resolution + 9-point Translation QA + Alternatives + Version History
       - STRICT project-scoped cache isolation (NEVER reads another project's translations!)
-      - 9-field cache keys (project_id, video_fp, audio_fp, segment_id, source_text_hash,
-        target_language, speaker/voice_profile_id, model/provider version)
-      - Bilingual/mixed-language handling & Khmer/multilingual spoken dubbing naturalizer
-      - Optional full-story LLM provider (Gemini / Groq / DeepSeek / OpenAI / Ollama)
     """
     if not segments:
         return segments, {"provider": settings.translation_provider, "translated": 0, "skipped_edited": 0, "tm_hits": 0}
 
     t0 = time.time()
+    eff_style = auto_detect_translation_style(segments) if auto_select_style else (style_key or "movie_dubbing")
+    eff_numeral_style = (numeral_style or getattr(settings, "khmer_numeral_style", "khmer") or "khmer").lower()
     src_info = LANGUAGES.get(source_language, LANGUAGES["auto"])
     tgt_info = LANGUAGES.get(target_language, LANGUAGES["km"])
     src_code = str(src_info["translator"])
@@ -1098,7 +1126,7 @@ def translate_segments(
 
     speakers_map = {s.speaker_id: s for s in speakers}
     provider_used = settings.translation_provider
-    model_ver = f"{CACHE_SCHEMA_VERSION}|{_TM_VERSION}|{provider_used}|{settings.llm_model if provider_used != 'smart_free' else 'gtx'}|{style_key}"
+    model_ver = f"{CACHE_SCHEMA_VERSION}|{_TM_VERSION}|{provider_used}|{settings.llm_model if provider_used != 'smart_free' else 'gtx'}|{eff_style}|{eff_numeral_style}"
     proj_cache = ProjectCacheStore(project_dir, project_id) if (use_tm and project_id and project_dir) else None
 
     to_translate: list[Segment] = []
@@ -1172,28 +1200,40 @@ def translate_segments(
                     src_label,
                     tgt_label,
                     tgt_code,
-                    style_key,
+                    eff_style,
                     glossary,
                     settings,
                     prev_ctx,
                     next_context=next_ctx,
                     story_context=story_context,
                 )
+                # Ensure semantic Khmer number localization stays 100% consistent even on LLM output!
+                if tgt_code == "km":
+                    seg_by_id = {s.id: s for s in batch}
+                    for sid, val in list(mapped.items()):
+                        orig_t = seg_by_id[sid].original_text if sid in seg_by_id else ""
+                        mapped[sid] = localize_khmer_numbers_and_units(val, orig_text=orig_t, numeral_style=eff_numeral_style)
                 succeeded_ids = set(mapped.keys())
             except Exception as exc:
                 log.warning("LLM translation provider (%s) failed (%s); falling back to Natural v2 Free Translator", provider_used, exc)
                 provider_used = "smart_free (LLM fallback)"
                 mapped, succeeded_ids = _translate_batch_smart_free(
-                    batch, speakers_map, effective_mt_src, tgt_code, style_key, glossary
+                    batch, speakers_map, effective_mt_src, tgt_code, eff_style, glossary, numeral_style=eff_numeral_style, all_segments=segments
                 )
         else:
             mapped, succeeded_ids = _translate_batch_smart_free(
-                batch, speakers_map, effective_mt_src, tgt_code, style_key, glossary
+                batch, speakers_map, effective_mt_src, tgt_code, eff_style, glossary, numeral_style=eff_numeral_style, all_segments=segments
             )
 
         for seg in batch:
             tr = mapped.get(seg.id)
             if tr:
+                prev_val = (seg.translated_text or "").strip()
+                if prev_val and prev_val != tr.strip():
+                    hist = list(getattr(seg, "translation_history", []) or [])
+                    if not hist or hist[-1] != prev_val:
+                        hist.append(prev_val)
+                        seg.translation_history = hist[-8:]
                 seg.translated_text = tr
                 seg.status = "translated" if seg.id in succeeded_ids else "transcribed"
                 if proj_cache is not None and seg.id in succeeded_ids and tr.strip() != seg.original_text.strip():
@@ -1218,36 +1258,65 @@ def translate_segments(
     refine_stats = refine_translated_dialogue(
         segments,
         target_language=target_language,
-        style_key=style_key,
+        style_key=eff_style,
         respect_user_edits=respect_user_edits,
     )
 
     # Final emotion pass combining original + translated cues
     emo_counts = analyze_segments_emotions(segments)
 
+    # 9-Point Translation QA & Alternative Generation for EVERY segment (Part 1 Sec 5)
+    qa_warn_total = 0
+    qa_scores: list[int] = []
+    for seg in segments:
+        spk = speakers_map.get(seg.speaker_id)
+        g = spk.gender if spk else "uncertain"
+        qa = run_translation_qa(
+            seg,
+            target_language=tgt_code,
+            style_key=eff_style,
+            speaker_gender=g,
+            numeral_style=eff_numeral_style,
+            glossary=glossary,
+        )
+        seg.translation_qa_score = qa["score"]
+        seg.translation_qa_warnings = qa["warnings"]
+        if not seg.alternative_translation or not (respect_user_edits and seg.user_edited_trans):
+            seg.alternative_translation = qa["alternative"]
+        qa_scores.append(qa["score"])
+        qa_warn_total += len(qa["warnings"])
+
     if proj_cache is not None:
         proj_cache.save()
     elapsed = round(time.time() - t0, 2)
+    avg_qa_score = round(sum(qa_scores) / max(1, len(qa_scores)), 1)
     log.info(
-        "Translated %d segments (%d TM hits, %d refined, %d dup suspects) in %.2fs via %s",
+        "Translated %d segments (%d TM hits, %d refined, avg_qa=%.1f, %d qa_warns, style=%s, num=%s) in %.2fs via %s",
         done_count,
         tm_hits,
         refine_stats["refined_count"],
-        len(refine_stats["duplicate_suspects"]),
+        avg_qa_score,
+        qa_warn_total,
+        eff_style,
+        eff_numeral_style,
         elapsed,
         provider_used,
     )
 
     if progress_cb:
-        progress_cb(100.0, f"Translation complete in {elapsed}s ({done_count} new, {tm_hits} TM hits).")
+        progress_cb(100.0, f"Translation complete in {elapsed}s ({done_count} new, QA {avg_qa_score}/100).")
 
     return segments, {
         "provider": provider_used,
+        "style_used": eff_style,
+        "numeral_style": eff_numeral_style,
         "translated": done_count,
         "skipped_edited": skipped_edited,
         "tm_hits": tm_hits,
         "refined": refine_stats["refined_count"],
         "duplicate_suspects": refine_stats["duplicate_suspects"],
+        "avg_qa_score": avg_qa_score,
+        "qa_warnings_count": qa_warn_total,
         "emotions": emo_counts,
         "elapsed_sec": elapsed,
     }

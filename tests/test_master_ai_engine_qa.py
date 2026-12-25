@@ -91,7 +91,7 @@ def test_scenarios_1_to_15() -> None:
     assert "投进" in _preprocess_source_for_natural_mt("整整七个月风吹日晒，贴心去二十万家底", "movie_dubbing")
     assert "河塘" in _preprocess_source_for_natural_mt("核档青壳蟹养到顶肥", "movie_dubbing")
     cleaned_km = _naturalize_khmer_dialogue("ទើបតែចិញ្ចឹមក្តាម ២៥, 000កន្លះគីឡូរហូតដល់វាធាត់ពេញខ្លួន។", "核档青壳蟹", "movie_dubbing", "female", 2.5)
-    assert "25000 ជីន" in cleaned_km and "២៥, 000" not in cleaned_km
+    assert "២ ម៉ឺន ៥ ពាន់ ជីន" in cleaned_km and "២៥, 000" not in cleaned_km
 
     dup_segs = [
         Segment(id=1, start=0.0, end=1.6, original_text="整整七个月风吹日晒贴心去二十万家底才把这两万五千斤河荡青壳蟹养到顶肥"),

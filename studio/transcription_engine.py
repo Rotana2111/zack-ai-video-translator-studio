@@ -165,6 +165,7 @@ def preprocess_audio_for_transcription(
     audio_wav_path: str | Path,
     apply_denoise: bool = True,
     speech_enhance: bool = False,
+    low_volume_boost: bool = True,
 ) -> tuple[np.ndarray, int, dict[str, Any]]:
     """
     Artifact-free adaptive audio preprocessing for maximum Whisper accuracy:
@@ -250,11 +251,33 @@ def preprocess_audio_for_transcription(
         except Exception:
             pass
 
-    # 4. Gentle RMS normalization (-18 dBFS) with transparent peak limiting
-    active_mask = np.abs(y_16k) > 0.005
+    # 4. Gentle dynamic upward boost ONLY when the recording itself is genuinely quiet (speech_peak_db < -26 dB)
+    #    (Quiet pockets inside normal-volume movies are normalized locally in Pass 2 gap recovery so Pass 1
+    #    language detection on bilingual TV/movie audio is NEVER perturbed!)
+    if low_volume_boost and speech_peak_db < -26.0 and len(y_16k) >= 3200:
+        try:
+            b_hop = 800  # 50ms
+            nb = len(y_16k) // b_hop
+            if nb >= 4:
+                blk = y_16k[: nb * b_hop].reshape(nb, b_hop)
+                b_rms = np.sqrt(np.mean(blk * blk, axis=1) + 1e-12)
+                floor_lin = float(np.percentile(b_rms[b_rms > 1e-5], 15)) if np.any(b_rms > 1e-5) else 0.001
+                quiet_gate = max(0.004, floor_lin * 2.0)
+                gains = np.ones(nb, dtype=np.float32)
+                q_mask = (b_rms >= quiet_gate) & (b_rms < 0.045)
+                if np.any(q_mask):
+                    gains[q_mask] = np.clip(0.085 / np.maximum(b_rms[q_mask], 1e-4), 1.0, 2.8)
+                kern = np.ones(5, dtype=np.float32) / 5.0
+                gains = np.convolve(gains, kern, mode="same")
+                y_16k[: nb * b_hop] *= np.repeat(gains, b_hop)
+        except Exception:
+            pass
+
+    # 5. Gentle RMS normalization (-18 dBFS) with transparent peak limiting
+    active_mask = np.abs(y_16k) > 0.004
     active_rms = float(np.sqrt(np.mean(y_16k[active_mask] ** 2))) if np.any(active_mask) else float(np.sqrt(np.mean(y_16k**2)))
     if active_rms > 1e-4:
-        gain = min(4.0, max(0.35, 0.125 / active_rms))
+        gain = min(4.5, max(0.35, 0.125 / active_rms))
         y_16k = y_16k * gain
     over = np.abs(y_16k) > 0.92
     if np.any(over):
@@ -410,8 +433,8 @@ def _is_hallucination_or_garbage(text: str, duration_sec: float = 1.0) -> bool:
     if not norm:
         return True
 
-    # 1. Single-character or 2-character runaway loop (e.g., 嘟嘟嘟嘟嘟嘟, 啊啊啊啊啊啊, 哈哈哈哈哈哈)
-    if re.search(r"(.)\1{4,}", norm) or re.search(r"(.{2})\1{3,}", norm):
+    # 1. Single-character, 2-char, or multi-char Khmer/CJK syllable runaway loop (e.g., 嘟嘟嘟嘟嘟, ប្រាប់ប្រាប់ប្រាប់ប្រាប់)
+    if re.search(r"(.)\1{4,}", norm) or re.search(r"(.{2})\1{3,}", norm) or re.search(r"(.{3,12})\1{3,}", norm):
         return True
 
     # 2. Repeated word/phrase loop (e.g., "ha, ha, ha, ha, ha" or "we play, we play, we play")
@@ -567,8 +590,10 @@ def _decode_window(
     mode: str,
     use_vad: bool,
     initial_prompt: str = "",
+    vad_config: dict[str, Any] | None = None,
 ):
-    """Build tuned Faster-Whisper decoding parameters optimized for accuracy & zero loops."""
+    """Build tuned Faster-Whisper decoding parameters with user-configurable high-recall VAD."""
+    vc = vad_config or {}
     if mode == "fast":
         kwargs: dict[str, Any] = {
             "language": whisper_lang,
@@ -576,16 +601,16 @@ def _decode_window(
             "best_of": 2,
             "temperature": 0.0,
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.65,
+            "no_speech_threshold": 0.68,
             "compression_ratio_threshold": 2.4,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
         vad_params = {
-            "threshold": 0.28,
-            "min_speech_duration_ms": 120,
-            "min_silence_duration_ms": 240,
-            "speech_pad_ms": 300,
+            "threshold": float(vc.get("threshold", 0.24)),
+            "min_speech_duration_ms": int(vc.get("min_speech_duration_ms", 90)),
+            "min_silence_duration_ms": int(vc.get("min_silence_duration_ms", 200)),
+            "speech_pad_ms": int(vc.get("speech_pad_ms", 320)),
         }
     elif mode == "high_accuracy":
         kwargs = {
@@ -594,37 +619,43 @@ def _decode_window(
             "best_of": 5,
             "temperature": (0.0, 0.2, 0.4),
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.62,
-            "log_prob_threshold": -1.30,
+            "no_speech_threshold": 0.68,
+            "log_prob_threshold": -1.35,
             "compression_ratio_threshold": 2.4,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
         vad_params = {
-            "threshold": 0.18,
-            "min_speech_duration_ms": 100,
-            "min_silence_duration_ms": 180,
-            "speech_pad_ms": 350,
+            "threshold": min(0.22, float(vc.get("threshold", 0.16))),
+            "min_speech_duration_ms": min(90, int(vc.get("min_speech_duration_ms", 70))),
+            "min_silence_duration_ms": int(vc.get("min_silence_duration_ms", 160)),
+            "speech_pad_ms": max(320, int(vc.get("speech_pad_ms", 360))),
         }
     else:
-        # balanced (fast + studio accuracy on GPU/CPU, sensitive to quiet/short speech)
+        # balanced (high-recall for quiet, fast & single-word dialogue)
         kwargs = {
             "language": whisper_lang,
             "beam_size": 5,
             "best_of": 5,
             "temperature": (0.0, 0.2),
             "condition_on_previous_text": False,
-            "no_speech_threshold": 0.62,
+            "no_speech_threshold": 0.66,
             "compression_ratio_threshold": 2.4,
             "vad_filter": use_vad,
             "word_timestamps": True,
         }
         vad_params = {
-            "threshold": 0.24,
-            "min_speech_duration_ms": 110,
-            "min_silence_duration_ms": 200,
-            "speech_pad_ms": 320,
+            "threshold": float(vc.get("threshold", 0.24)),
+            "min_speech_duration_ms": int(vc.get("min_speech_duration_ms", 100)),
+            "min_silence_duration_ms": int(vc.get("min_silence_duration_ms", 200)),
+            "speech_pad_ms": int(vc.get("speech_pad_ms", 320)),
         }
+
+    # Clamp VAD bounds safely so user settings never discard quiet/short speech accidentally
+    vad_params["threshold"] = max(0.08, min(0.65, float(vad_params["threshold"])))
+    vad_params["min_speech_duration_ms"] = max(40, min(500, int(vad_params["min_speech_duration_ms"])))
+    vad_params["min_silence_duration_ms"] = max(80, min(1200, int(vad_params["min_silence_duration_ms"])))
+    vad_params["speech_pad_ms"] = max(120, min(800, int(vad_params["speech_pad_ms"])))
 
     if use_vad:
         kwargs["vad_parameters"] = vad_params
@@ -758,6 +789,25 @@ def _dedupe_overlapping_segments(segments: list[Segment]) -> list[Segment]:
                 if len(norm) > len(prev_norm) or (len(norm) == len(prev_norm) and seg.confidence > prev.confidence):
                     kept[-1] = seg
                 continue
+            # Partial boundary word overlap across chunk seam -> trim duplicated leading words without cutting new speech!
+            if ov > 0.12 and prev.original_text and seg.original_text:
+                p_words = prev.original_text.strip().split()
+                c_words = seg.original_text.strip().split()
+                if len(p_words) >= 2 and len(c_words) >= 2:
+                    max_k = min(4, len(p_words) - 1, len(c_words) - 1)
+                    overlap_k = 0
+                    for k in range(max_k, 0, -1):
+                        if [_normalize_for_dedupe(w) for w in p_words[-k:]] == [_normalize_for_dedupe(w) for w in c_words[:k]]:
+                            overlap_k = k
+                            break
+                    if overlap_k > 0:
+                        rem_txt = " ".join(c_words[overlap_k:]).strip()
+                        if rem_txt:
+                            seg.original_text = rem_txt
+                            seg.source_text_hash = compute_text_hash(rem_txt)
+                            seg.start = round(max(prev.end, seg.start), 2)
+                            if seg.end <= seg.start + 0.10:
+                                seg.end = round(seg.start + 0.16, 2)
         kept.append(seg)
 
     # Guard against Whisper dumping an entire multi-sentence opening paragraph into a tiny 1-2s segment
@@ -867,16 +917,38 @@ def _filter_music_and_sfx_segments(
     kept: list[Segment] = []
     rejected = 0
     for seg in segments:
-        s_i = max(0, int(seg.start * sr))
-        e_i = min(len(y_16k), int(seg.end * sr))
+        seg_dur = max(0.0, float(seg.end) - float(seg.start))
+        # Pad tiny single-word clips (+/- 0.25s) ONLY for AST analysis so 0.15s-0.65s words ("Yes!", "Stop!", "Wait!")
+        # are never unfairly rejected by AST's 10-second zero-padded mel spectrogram!
+        pad_s = 0.25 if seg_dur < 0.75 else 0.0
+        s_i = max(0, int((seg.start - pad_s) * sr))
+        e_i = min(len(y_16k), int((seg.end + pad_s) * sr))
         clip = y_16k[s_i:e_i]
-        if len(clip) < int(sr * 0.12):
+        if len(clip) < int(sr * 0.08):
             rejected += 1
             continue
         evt = classify_audio_window(clip, sr, allow_singing=allow_singing)
         seg.audio_event_class = evt["event_class"]
         if not evt["should_transcribe"]:
-            if seg.confidence >= 0.86 and (seg.end - seg.start) >= 2.2 and evt["vad_speech_ratio"] >= 0.50 and evt["speech_prob"] >= 0.18 and not evt["is_singing"]:
+            # Protect genuine speech (short single words OR fast/multi-word speech mixed with background hum/SFX)
+            # while STILL strictly rejecting music (mus >= 0.45), singing, and Whisper hallucinations!
+            is_short_valid_word = (
+                seg_dur <= 1.2
+                and seg.confidence >= 0.52
+                and evt["music_prob"] < 0.45
+                and not evt["is_singing"]
+                and (evt["vad_speech_ratio"] >= 0.12 or evt["speech_prob"] >= 0.08)
+            )
+            is_speech_over_sfx_or_tone = (
+                seg.confidence >= 0.72
+                and seg_dur >= 1.2
+                and evt["music_prob"] < 0.42
+                and not evt["is_singing"]
+                and evt["vad_speech_ratio"] >= 0.38
+                and evt["speech_prob"] >= 0.10
+                and len(_normalize_for_dedupe(seg.original_text)) >= 6
+            )
+            if is_short_valid_word or is_speech_over_sfx_or_tone:
                 seg.audio_event_class = EVT_HUMAN_SPEECH
                 kept.append(seg)
             else:
@@ -1063,15 +1135,15 @@ def _pass2_refine_segments(
         if progress_cb:
             progress_cb(76.0 + ((idx_pos + 1) / max(1, len(cand_indices))) * 10.0, f"Pass 2 refining segment {idx_pos+1}/{len(cand_indices)}...")
 
-    # B. Scan ALL suspicious gaps > 1.2s for active speech energy missed by VAD/Pass 1 (NEVER cap at 5!)
+    # B. Scan ALL suspicious gaps >= 0.85s (catches quiet speech, short single-word turns & scene edges!)
     total_dur = len(y_16k) / float(sr)
     gaps: list[tuple[float, float, int]] = []
     prev_t = 0.0
     for i, s in enumerate(segments):
-        if s.start - prev_t >= 1.20:
+        if s.start - prev_t >= 0.85:
             gaps.append((prev_t, s.start, i))
         prev_t = max(prev_t, s.end)
-    if total_dur - prev_t >= 1.20:
+    if total_dur - prev_t >= 0.85:
         gaps.append((prev_t, total_dur, len(segments)))
 
     # Robust non-zero noise floor (ignores digital zero padding at -120dB!)
@@ -1081,9 +1153,9 @@ def _pass2_refine_segments(
     g_db_all = 20.0 * np.log10(g_rms_all)
     nz_db = g_db_all[g_db_all > -90.0]
     eff_nf = float(np.percentile(nz_db, 10)) if len(nz_db) else max(noise_floor_db, -55.0)
-    speech_thresh_db = max(eff_nf + 7.5, -42.0)
+    speech_thresh_db = max(eff_nf + 6.0, -48.0)
 
-    # Filter to gaps that genuinely contain >= 0.45s of active speech energy, prioritized by active speech duration
+    # Filter to gaps that genuinely contain >= 0.25s of active/quiet speech energy
     active_gaps: list[tuple[float, float, int, float]] = []
     for g_start, g_end, neighbor_idx in gaps:
         i0 = max(0, int(g_start / 0.05))
@@ -1091,11 +1163,11 @@ def _pass2_refine_segments(
         if i1 <= i0:
             continue
         act_sec = float(np.sum(g_db_all[i0:i1] > speech_thresh_db) * 0.05)
-        if act_sec >= 0.45:
+        if act_sec >= 0.25:
             active_gaps.append((g_start, g_end, neighbor_idx, act_sec))
 
     active_gaps.sort(key=lambda x: x[3], reverse=True)
-    max_gaps = max(60, int(total_dur / 40.0))  # Scales cleanly with video length so 1-hour videos recover ALL dropped gaps!
+    max_gaps = max(75, int(total_dur / 35.0))
 
     recovered_segs: list[Segment] = []
     checked_gaps = 0
@@ -1104,13 +1176,15 @@ def _pass2_refine_segments(
         if cancel_check and cancel_check():
             break
         checked_gaps += 1
-        # Split very long gaps (> 35s) into overlapping 30s sub-windows and decode with vad_filter=False!
+        # Add +/-0.20s boundary context pad so short words right at scene/gap edges are never clipped!
+        pad_s = max(0.0, g_start - 0.20)
+        pad_e = min(total_dur, g_end + 0.20)
         sub_wins: list[tuple[float, float]] = []
-        pos_w = g_start
-        while pos_w < g_end:
-            end_w = min(g_end, pos_w + 30.0)
+        pos_w = pad_s
+        while pos_w < pad_e:
+            end_w = min(pad_e, pos_w + 30.0)
             sub_wins.append((pos_w, end_w))
-            if end_w >= g_end:
+            if end_w >= pad_e:
                 break
             pos_w = end_w - 2.0
 
@@ -1121,6 +1195,10 @@ def _pass2_refine_segments(
             clip = y_16k[int(sw_s * sr) : int(sw_e * sr)]
             if len(clip) < int(sr * 0.35):
                 continue
+            # Local quiet-speech lift ONLY on this isolated gap slice so whispered lines inside loud movies recover cleanly!
+            clip_rms = float(np.sqrt(np.mean(clip * clip) + 1e-12))
+            if 0.003 <= clip_rms < 0.075:
+                clip = np.clip(clip * min(4.0, 0.11 / clip_rms), -0.96, 0.96).astype(np.float32)
             # CRITICAL MUSIC/SFX GATE BEFORE PASS-2 GAP RECOVERY:
             # Never feed pure instrumental music, SFX, noise, or singing into use_vad=False!
             gap_evt = classify_audio_window(clip, sr, allow_singing=allow_singing)
@@ -1186,26 +1264,38 @@ def transcribe_audio(
     mode: str = "balanced",  # fast | balanced | high_accuracy
     story_context: str = "",
     allow_singing: bool = False,
+    vad_config: dict[str, Any] | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[Segment], str, str]:
     """
-    Smart Two-Pass Transcription Engine:
-      - Preprocesses a separate copy of the audio (normalize, noise suppress, speech enhance)
+    Smart Multi-Pass High-Recall Transcription Engine:
+      - Preprocesses a separate copy of the audio (normalize, quiet-speech boost, denoise)
+      - Uses configurable VAD sensitivity, min speech duration, silence & padding
       - Respects explicit source_language (or auto-detects when 'auto')
-      - Uses overlapping speech-boundary chunking on long recordings (>90s)
+      - Uses overlapping speech-boundary chunking with partial boundary word recovery
       - Runs Pass 1 + Pass 2 refinement & missed-speech gap recovery
     Returns: (segments, detected_language_code, device_used)
     """
     eff_mode = mode if mode in ("fast", "balanced", "high_accuracy") else (settings.processing_profile or "balanced")
+    eff_vad = {
+        "threshold": getattr(settings, "vad_threshold", 0.24),
+        "min_speech_duration_ms": getattr(settings, "vad_min_speech_ms", 100),
+        "min_silence_duration_ms": getattr(settings, "vad_min_silence_ms", 200),
+        "speech_pad_ms": getattr(settings, "vad_speech_pad_ms", 320),
+        "low_volume_boost": getattr(settings, "vad_low_volume_boost", True),
+    }
+    if vad_config:
+        eff_vad.update({k: v for k, v in vad_config.items() if v is not None})
 
     if progress_cb:
-        progress_cb(4.0, "Preprocessing audio (normalize, denoise, speech clarity)...")
+        progress_cb(4.0, "Preprocessing audio (normalize, quiet-speech boost, denoise)...")
 
     y_16k, sr, prep_report = preprocess_audio_for_transcription(
         audio_wav_path,
         apply_denoise=(eff_mode != "fast"),
         speech_enhance=False,
+        low_volume_boost=bool(eff_vad.get("low_volume_boost", True)),
     )
     total_dur = len(y_16k) / float(sr) if sr > 0 else 1.0
     noise_floor_db = float(prep_report.get("noise_floor_db", -50.0))
@@ -1266,7 +1356,7 @@ def transcribe_audio(
                 elif story_has_cjk or story_has_khmer:
                     eff_prompt = story_prompt
             try:
-                seg_gen, info = _decode_window(model, clip, chunk_lang_arg, eff_mode, use_vad=use_vad, initial_prompt=eff_prompt)
+                seg_gen, info = _decode_window(model, clip, chunk_lang_arg, eff_mode, use_vad=use_vad, initial_prompt=eff_prompt, vad_config=eff_vad)
                 raw_list = []
                 for raw in seg_gen:
                     if cancel_check and cancel_check():
@@ -1818,13 +1908,63 @@ def build_audio_validation_report(
         audio_quality_warning = f"{len(qc_verify['missing_speech_regions'])} suspicious active-speech gap(s) detected — inspect or re-transcribe flagged intervals."
 
     suspicious_gaps = qc_verify.get("missing_speech_regions", [])
+
+    # Build 6-category Completeness Timeline (Part 3):
+    # detected_speech | silence | background_audio | overlapping_dialogue | uncertain_speech | manually_verified
+    completeness_timeline: list[dict[str, Any]] = []
+    if orig_dur > 0.1:
+        n_bins = min(240, max(24, int(round(orig_dur * 2.0))))
+        bin_w = orig_dur / float(n_bins)
+        segs_ord = sorted(project.segments or [], key=lambda s: (s.start, s.id))
+        for b in range(n_bins):
+            t0 = round(b * bin_w, 2)
+            t1 = round((b + 1) * bin_w, 2)
+            mid = 0.5 * (t0 + t1)
+            hit = [s for s in segs_ord if s.start <= mid <= s.end]
+            if hit:
+                if len(hit) > 1 or any(s.overlap_detected for s in hit):
+                    cat = "overlapping_dialogue"
+                elif all(getattr(s, "manually_verified", False) or s.user_edited_orig for s in hit):
+                    cat = "manually_verified"
+                elif any(s.unclear_flag or s.confidence < 0.70 or s.needs_review for s in hit):
+                    cat = "uncertain_speech"
+                else:
+                    cat = "detected_speech"
+            else:
+                in_vad = any(vs <= mid <= ve for vs, ve in vad_regions)
+                in_gap = any(float(g["start"]) <= mid <= float(g["end"]) for g in suspicious_gaps)
+                if in_gap:
+                    cat = "uncertain_speech"
+                elif in_vad:
+                    cat = "background_audio"
+                else:
+                    cat = "silence"
+            if completeness_timeline and completeness_timeline[-1]["category"] == cat:
+                completeness_timeline[-1]["end"] = t1
+            else:
+                completeness_timeline.append({"start": t0, "end": t1, "category": cat})
+
+    overlapping_segments_count = sum(1 for s in (project.segments or []) if s.overlap_detected)
+    manually_verified_count = sum(1 for s in (project.segments or []) if getattr(s, "manually_verified", False) or s.user_edited_orig)
+    verification_status_overall = (
+        "verified"
+        if (len(suspicious_gaps) == 0 and len(low_conf_ids) == 0 and len(project.segments or []) > 0)
+        else "needs_review"
+    )
+
+    suspicious_gaps = qc_verify.get("missing_speech_regions", [])
     report: dict[str, Any] = {
-        # Exact 10 required debugging metrics (BUG 4)
+        # Exact 10 required debugging metrics (BUG 4) + Part 3 Completeness Dashboard
         "original_audio_duration_sec": orig_dur,
         "audio_sample_rate_hz": sample_rate,
         "vad_speech_duration_sec": vad_speech_dur,
         "total_detected_speech_segments": len(vad_regions),
         "total_asr_segments": len(project.segments),
+        "detected_speakers_count": len(project.speakers or []),
+        "overlapping_segments_count": overlapping_segments_count,
+        "manually_verified_count": manually_verified_count,
+        "verification_status": verification_status_overall,
+        "completeness_timeline": completeness_timeline,
         "suspicious_speech_gaps_count": len(suspicious_gaps),
         "suspicious_speech_gaps": suspicious_gaps,
         "low_confidence_segments_count": len(low_conf_ids),
