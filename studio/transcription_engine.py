@@ -769,6 +769,131 @@ def _consolidate_broken_fragments(
     return merged
 
 
+def _split_long_asr_segments(
+    segments: list[Segment],
+    y_16k: np.ndarray,
+    sr: int,
+    noise_floor_db: float,
+    max_dur_sec: float = 8.5,
+) -> list[Segment]:
+    """
+    Break giant >8.5s Whisper run-on blobs (e.g. 27-30s unpunctuated Pass-2 dumps) into
+    clean sentence-aligned segments using Whisper's REAL word-level timestamps & pauses!
+    Prevents:
+      - Silent MT truncation on huge multi-sentence walls of text
+      - Swallowed speaker turns inside one 30s segment
+      - Nested duplicate segments inside long spans
+    """
+    if not segments:
+        return []
+    out: list[Segment] = []
+
+    for seg in segments:
+        dur = max(0.0, float(seg.end) - float(seg.start))
+        txt = (seg.original_text or "").strip()
+        words = list(seg.words or [])
+        cjk_n = len(re.findall(r"[\u4e00-\u9fff]", txt))
+        too_long = dur > max_dur_sec or cjk_n > 58 or len(txt) > 165
+
+        if not too_long:
+            out.append(seg)
+            continue
+
+        # Strategy 1: Split using real Whisper word timestamps at punctuation OR >=0.28s speech pauses
+        if len(words) >= 6:
+            groups: list[list[dict[str, Any]]] = [[]]
+            for idx_w, w in enumerate(words):
+                groups[-1].append(w)
+                wt = str(w.get("word") or "").strip()
+                g_start = float(groups[-1][0]["start"])
+                g_end = float(w["end"])
+                g_dur = g_end - g_start
+                g_chars = sum(len(str(x.get("word") or "")) for x in groups[-1])
+                nxt_gap = (float(words[idx_w + 1]["start"]) - g_end) if idx_w + 1 < len(words) else 0.0
+
+                is_sent_end = bool(re.search(r"[。！？.!?។៕]$", wt))
+                is_clause_end = bool(re.search(r"[，,;；:：]$", wt))
+                should_cut = (
+                    (is_sent_end and g_dur >= 1.2)
+                    or (is_clause_end and (g_dur >= 3.2 or g_chars >= 24))
+                    or (nxt_gap >= 0.30 and (g_dur >= 1.6 or g_chars >= 12))
+                    or (g_dur >= max_dur_sec * 0.88 or g_chars >= 48)
+                )
+                if should_cut and idx_w + 1 < len(words):
+                    groups.append([])
+
+            valid_groups = [g for g in groups if g]
+            if len(valid_groups) >= 2:
+                for grp in valid_groups:
+                    sub_txt = "".join(
+                        (
+                            str(w.get("word") or "")
+                            if (i == 0 or bool(re.search(r"[\u4e00-\u9fff]", str(w.get("word") or ""))))
+                            else (" " + str(w.get("word") or "").lstrip())
+                        )
+                        for i, w in enumerate(grp)
+                    )
+                    sub_txt = re.sub(r"\s+", " ", sub_txt).strip()
+                    if not sub_txt:
+                        continue
+                    s_t = round(max(seg.start, float(grp[0]["start"])), 2)
+                    e_t = round(min(seg.end, max(s_t + 0.16, float(grp[-1]["end"]))), 2)
+                    wps, sp_lbl = _compute_speech_speed(sub_txt, e_t - s_t)
+                    sub_seg = seg.model_copy(
+                        update={
+                            "start": s_t,
+                            "end": e_t,
+                            "original_text": sub_txt,
+                            "source_text_hash": compute_text_hash(sub_txt),
+                            "words": grp,
+                            "incomplete_sentence": _is_incomplete_sentence(sub_txt),
+                            "speech_speed_wps": wps,
+                            "speed_label": sp_lbl,
+                            "audio_quality": _local_audio_quality(y_16k, sr, s_t, e_t, noise_floor_db),
+                        }
+                    )
+                    _assign_confidence_indicators(sub_seg)
+                    out.append(sub_seg)
+                continue
+
+        # Strategy 2: Sentence punctuation split with proportional timestamps when word list is absent
+        parts = [p.strip() for p in re.split(r"(?<=[。！？.!?។៕])\s*", txt) if p.strip()]
+        if len(parts) < 2:
+            parts = [p.strip() for p in re.split(r"(?<=[，,;；])\s*", txt) if p.strip()]
+        if len(parts) >= 2:
+            tot_ch = max(1, sum(len(p) for p in parts))
+            cur_t = seg.start
+            for p_idx, part in enumerate(parts):
+                p_dur = max(0.35, dur * (len(part) / float(tot_ch)))
+                e_t = seg.end if p_idx == len(parts) - 1 else round(min(seg.end, cur_t + p_dur), 2)
+                if e_t <= cur_t + 0.12:
+                    e_t = round(cur_t + 0.25, 2)
+                wps, sp_lbl = _compute_speech_speed(part, e_t - cur_t)
+                sub_seg = seg.model_copy(
+                    update={
+                        "start": round(cur_t, 2),
+                        "end": round(e_t, 2),
+                        "original_text": part,
+                        "source_text_hash": compute_text_hash(part),
+                        "words": [],
+                        "incomplete_sentence": _is_incomplete_sentence(part),
+                        "speech_speed_wps": wps,
+                        "speed_label": sp_lbl,
+                        "audio_quality": _local_audio_quality(y_16k, sr, cur_t, e_t, noise_floor_db),
+                    }
+                )
+                _assign_confidence_indicators(sub_seg)
+                out.append(sub_seg)
+                cur_t = e_t
+            continue
+
+        out.append(seg)
+
+    for i, s in enumerate(out, start=1):
+        s.id = i
+    return out
+
+
 def _dedupe_overlapping_segments(segments: list[Segment]) -> list[Segment]:
     """Reconcile overlapping chunk boundaries without duplicating or cutting words."""
     if not segments:
@@ -930,25 +1055,25 @@ def _filter_music_and_sfx_segments(
         evt = classify_audio_window(clip, sr, allow_singing=allow_singing)
         seg.audio_event_class = evt["event_class"]
         if not evt["should_transcribe"]:
-            # Protect genuine speech (short single words OR fast/multi-word speech mixed with background hum/SFX)
-            # while STILL strictly rejecting music (mus >= 0.45), singing, and Whisper hallucinations!
+            # Protect genuine speech (short single words OR speech mixed with background music/SFX/phone ring)
+            # while STILL strictly rejecting pure instrumental music hallucinations (sp < 0.08 & mus >= 0.55) & singing!
             is_short_valid_word = (
                 seg_dur <= 1.2
                 and seg.confidence >= 0.52
-                and evt["music_prob"] < 0.45
+                and evt["music_prob"] < 0.50
                 and not evt["is_singing"]
                 and (evt["vad_speech_ratio"] >= 0.12 or evt["speech_prob"] >= 0.08)
             )
-            is_speech_over_sfx_or_tone = (
+            is_speech_over_bgm_or_sfx = (
                 seg.confidence >= 0.72
                 and seg_dur >= 1.2
-                and evt["music_prob"] < 0.42
+                and evt["music_prob"] < 0.45
                 and not evt["is_singing"]
-                and evt["vad_speech_ratio"] >= 0.38
+                and evt["vad_speech_ratio"] >= 0.35
                 and evt["speech_prob"] >= 0.10
                 and len(_normalize_for_dedupe(seg.original_text)) >= 6
             )
-            if is_short_valid_word or is_speech_over_sfx_or_tone:
+            if is_short_valid_word or is_speech_over_bgm_or_sfx:
                 seg.audio_event_class = EVT_HUMAN_SPEECH
                 kept.append(seg)
             else:
@@ -1203,16 +1328,27 @@ def _pass2_refine_segments(
             # Never feed pure instrumental music, SFX, noise, or singing into use_vad=False!
             gap_evt = classify_audio_window(clip, sr, allow_singing=allow_singing)
             if not gap_evt["should_transcribe"]:
-                continue
+                # Allow Pass-2 gap decode when clear non-Khmer speech is mixed with BGM (sp >= 0.25, vad >= 0.25)
+                if lang_hint == "km" or not (gap_evt["speech_prob"] >= 0.25 and gap_evt["vad_speech_ratio"] >= 0.25 and not gap_evt["is_singing"]):
+                    continue
             try:
                 gen, _ = _decode_window(model, clip, lang_hint, mode="high_accuracy", use_vad=False, initial_prompt="")
                 raws = list(gen)
                 for r in raws:
                     seg_new = _extract_raw_to_segment(r, 0, detected_lang, sw_s, y_16k, sr, eff_nf, refined_pass2=True)
                     if seg_new and seg_new.confidence >= 0.45 and len(_normalize_for_dedupe(seg_new.original_text)) >= 1:
-                        recovered_segs.append(seg_new)
-                        recovered_count += 1
-                        found_valid = True
+                        # Immediately split any long recovered gap blob (>8.5s) at real word pauses!
+                        split_new = _split_long_asr_segments([seg_new], y_16k, sr, eff_nf, max_dur_sec=8.5)
+                        for sn in split_new:
+                            # Never duplicate a segment that overlaps an existing Pass 1 segment
+                            ov_exist = any(
+                                (min(ex.end, sn.end) - max(ex.start, sn.start)) > max(0.25, (sn.end - sn.start) * 0.45)
+                                for ex in segments
+                            )
+                            if not ov_exist:
+                                recovered_segs.append(sn)
+                                recovered_count += 1
+                                found_valid = True
             except Exception as exc:
                 log.debug("Pass 2 gap check %.1f-%.1fs skipped: %s", sw_s, sw_e, exc)
 
@@ -1423,7 +1559,8 @@ def transcribe_audio(
                 if seg_obj:
                     all_segments.append(seg_obj)
 
-        segments = _dedupe_overlapping_segments(all_segments)
+        segments = _split_long_asr_segments(all_segments, y_16k, sr, noise_floor_db, max_dur_sec=8.5)
+        segments = _dedupe_overlapping_segments(segments)
         segments = _consolidate_broken_fragments(segments, y_16k, sr, noise_floor_db)
 
         # PASS 2: Intelligent Refinement & Missed-Speech Gap Recovery (gated by AST Speech vs Music/SFX!)
@@ -1443,6 +1580,8 @@ def transcribe_audio(
                 progress_cb=progress_cb,
                 allow_singing=allow_singing,
             )
+            segments = _split_long_asr_segments(segments, y_16k, sr, noise_floor_db, max_dur_sec=8.5)
+            segments = _dedupe_overlapping_segments(segments)
             segments = _consolidate_broken_fragments(segments, y_16k, sr, noise_floor_db)
             log.info("Pass 2 refinement (%s): %s", eff_mode, p2_stats)
 

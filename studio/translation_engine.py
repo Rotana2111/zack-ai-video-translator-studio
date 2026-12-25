@@ -35,6 +35,7 @@ from studio.config import LANGUAGES, TM_FILE, TRANSLATION_STYLES
 from studio.emotion_engine import analyze_segments_emotions
 from studio.khmer_localizer import (
     CONTEXTUAL_EN_IDIOM_REPLACEMENTS,
+    CONTEXTUAL_ZH_IDIOM_REPLACEMENTS,
     auto_detect_translation_style,
     localize_khmer_numbers_and_units,
     resolve_contextual_khmer_idiom,
@@ -337,6 +338,8 @@ def _preprocess_source_for_natural_mt(text: str, style_key: str) -> str:
 
     has_cjk = bool(re.search(r"[\u4e00-\u9fff]", t))
     if has_cjk:
+        for pat, rep in CONTEXTUAL_ZH_IDIOM_REPLACEMENTS:
+            t = pat.sub(rep, t)
         for pat, rep in _ZH_IDIOM_SUBS:
             t = pat.sub(rep, t)
     else:
@@ -399,6 +402,13 @@ def _naturalize_khmer_dialogue(
     t = re.sub(r"\bDu\b", "ឌូ", t)
     t = re.sub(r"\bWang\b", "វ៉ាង", t, flags=re.IGNORECASE)
     t = re.sub(r"\bQiang\b", "ឈាង", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bGuo\s+Shoucheng\b", "ហ្គួ ស៊ូឆឹង", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bShoucheng\b", "ស៊ូឆឹង", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bGuo\b", "ហ្គួ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bXiaoman\b", "សៀវម៉ាន់", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bFan\s+Guodong\b", "ហ្វាន ហ្គួដុង", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bZou\s+Dawei\b", "ជូ តាវៃ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bLila\b", "លីឡា", t, flags=re.IGNORECASE)
     t = re.sub(r"\bLi\b", "លី", t)
     t = re.sub(r"\bLiu\b", "លីវ", t)
     t = re.sub(r"ថៅកែ\s*([A-Za-z]+)", lambda m: f"ថៅកែ{_KHMER_SURNAMES.get(m.group(1).lower(), m.group(1))}", t)
@@ -411,6 +421,10 @@ def _naturalize_khmer_dialogue(
 
     # Fix known literal mistranslations regardless of style
     t = t.replace("វីសវា", "ឈប់ខ្វល់ហើយ")
+    t = t.replace("ភ្លេចវា! ខ្ញុំឈប់", "ឈប់ខ្វល់ហើយ! ខ្ញុំលែងលេងហើយ")
+    t = t.replace("ឆ្លងនំប៉ាវ", "ហុចនំប៉ាវ")
+    t = t.replace("ធ្វើដូចម្តេចឱ្យខ្ញុំហុច", "និយាយយ៉ាងម៉េចថាហុច")
+    t = t.replace("នេះជាអ្វីដែលអ្នកធ្វើ", "នេះជាអ្វីដែលម៉ាក់ធ្វើ" if "ម៉ាក់" in t else "នេះជា")
     t = t.replace("ព្រះរបស់ខ្ញុំ", "ឱព្រះអើយ")
     t = t.replace("កុំផ្លាស់ទី", "កុំកម្រើក")
     t = t.replace("សុភវិនិច្ឆ័យ", "ហេតុផល")
@@ -502,11 +516,13 @@ def _naturalize_khmer_dialogue(
     if "ម៉ាក់" in t and "អ្នក" in t:
         t = t.replace("ដែលអ្នកមិនធ្លាប់ធ្វើ", "ដែលម៉ាក់ធ្លាប់ធ្វើ")
         t = t.replace("ដែលអ្នកបានធ្វើ", "ដែលម៉ាក់ធ្លាប់ធ្វើ")
+        t = t.replace("ដែលអ្នកធ្វើ", "ដែលម៉ាក់ធ្វើ")
         t = t.replace("អ្នកបានធ្វើ", "ម៉ាក់ធ្វើ")
         t = t.replace("របស់អ្នក", "របស់ម៉ាក់")
         t = t.replace("ឃើញអ្នក", "ឃើញម៉ាក់")
     if "ប៉ា" in t and "អ្នក" in t:
         t = t.replace("ដែលអ្នកមិនធ្លាប់ធ្វើ", "ដែលប៉ាធ្លាប់ធ្វើ")
+        t = t.replace("ដែលអ្នកធ្វើ", "ដែលប៉ាធ្វើ")
         t = t.replace("របស់អ្នក", "របស់ប៉ា")
         t = t.replace("អ្នកបានធ្វើ", "ប៉ាធ្វើ")
     if "ការចាប់ឆ្នោត" in t and ("平手" in orig_text or "tie" in orig_text.lower() or "draw" in orig_text.lower()):
@@ -680,7 +696,7 @@ def refine_translated_dialogue(
 # ---------------------------------------------------------------------------
 # Fast Google GTX JSON Endpoint (Handles 20-25 lines in ~0.35s in 1 HTTP call!)
 # ---------------------------------------------------------------------------
-def _gtx_translate_text(text: str, src_code: str, tgt_code: str) -> str:
+def _gtx_translate_single_raw(text: str, src_code: str, tgt_code: str) -> str:
     global _GTX_COOLDOWN_UNTIL
     if time.time() < _GTX_COOLDOWN_UNTIL:
         raise RuntimeError("GTX cooldown active")
@@ -712,6 +728,33 @@ def _gtx_translate_text(text: str, src_code: str, tgt_code: str) -> str:
     if last_err and "429" in str(last_err):
         _GTX_COOLDOWN_UNTIL = time.time() + 60.0
     raise RuntimeError(f"Google batch endpoints unavailable: {last_err}")
+
+
+def _gtx_translate_text(text: str, src_code: str, tgt_code: str) -> str:
+    """
+    Anti-truncation GTX wrapper:
+    For long single-line paragraphs (>85 CJK chars or >240 chars without newlines),
+    splits cleanly on sentence boundaries so Google's free endpoint NEVER silently drops
+    the second half of a long segment!
+    """
+    if "\n" not in text:
+        cjk_n = len(re.findall(r"[\u4e00-\u9fff]", text))
+        if cjk_n > 85 or len(text) > 240:
+            clauses = [c.strip() for c in re.split(r"(?<=[。！？.!?，,])\s*", text) if c.strip()]
+            if len(clauses) >= 2:
+                chunks: list[str] = []
+                buf = ""
+                for cl in clauses:
+                    if buf and (len(buf) + len(cl) > 75):
+                        chunks.append(buf)
+                        buf = cl
+                    else:
+                        buf = f"{buf}{cl}" if cjk_n > 20 else f"{buf} {cl}".strip()
+                if buf:
+                    chunks.append(buf)
+                if len(chunks) >= 2:
+                    return " ".join(_gtx_translate_single_raw(ch, src_code, tgt_code).strip() for ch in chunks)
+    return _gtx_translate_single_raw(text, src_code, tgt_code)
 
 
 # ---------------------------------------------------------------------------

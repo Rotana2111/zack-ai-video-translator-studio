@@ -590,6 +590,8 @@ def api_update_project(project_id: str, payload: dict[str, Any]):
         "vad_low_volume_boost",
         "workflow_mode",
         "review_approved",
+        "transcript_completeness_approved",
+        "translation_review_approved",
         "voice_mode",
         "default_tts_engine",
         "single_voice_character_id",
@@ -1383,6 +1385,122 @@ def api_audio_validation_report(project_id: str, recompute: bool = Query(True)):
 def api_transcription_completeness(project_id: str):
     """Part 3 Speech Recognition Completeness Dashboard + 6-category audio coverage timeline."""
     return api_audio_validation_report(project_id, recompute=True)
+
+
+@app.get("/api/projects/{project_id}/quality-dashboard")
+def api_quality_dashboard(project_id: str):
+    """
+    Unified 8-Indicator Quality Assurance Panel:
+      1. Speech detection status
+      2. Transcription completeness warnings
+      3. Low-confidence segments
+      4. Possible missing dialogue
+      5. Translation accuracy warnings
+      6. Unnatural Khmer expression warnings
+      7. Number conversion warnings
+      8. Speaker identification warnings
+    """
+    from studio.khmer_localizer import run_translation_qa
+
+    proj = _require_project(project_id)
+    folders = ensure_project_folders(Path(proj.project_dir))
+    wav_16k = folders["audio"] / "original_16k.wav"
+    asr_rep = build_audio_validation_report(proj, str(wav_16k) if wav_16k.exists() else None)
+
+    spk_map = {s.speaker_id: s for s in (proj.speakers or [])}
+    acc_warns: list[dict[str, Any]] = []
+    kh_warns: list[dict[str, Any]] = []
+    num_warns: list[dict[str, Any]] = []
+
+    for seg in proj.segments or []:
+        if not (seg.translated_text or "").strip():
+            continue
+        spk = spk_map.get(seg.speaker_id)
+        qa = run_translation_qa(
+            seg,
+            target_language=proj.target_language,
+            style_key=proj.translation_style,
+            speaker_gender=spk.gender if spk else "uncertain",
+            numeral_style=proj.khmer_numeral_style,
+            glossary=proj.glossary,
+        )
+        seg.translation_qa_score = qa["score"]
+        seg.translation_qa_warnings = qa["warnings"]
+        for w in qa.get("accuracy_warnings", []):
+            acc_warns.append({"segment_id": seg.id, "warning": w})
+        for w in qa.get("khmer_warnings", []):
+            kh_warns.append({"segment_id": seg.id, "warning": w})
+        for w in qa.get("number_warnings", []):
+            num_warns.append({"segment_id": seg.id, "warning": w})
+
+    spk_warns: list[dict[str, Any]] = []
+    for spk in proj.speakers or []:
+        if spk.gender in ("uncertain", "unknown"):
+            spk_warns.append({"speaker_id": spk.speaker_id, "warning": f"{spk.display_name}: uncertain voice presentation ({int(spk.gender_confidence*100)}%)"})
+        if spk.assignment_status in ("unassigned", "incompatible"):
+            spk_warns.append({"speaker_id": spk.speaker_id, "warning": f"{spk.display_name}: {spk.assignment_status}"})
+
+    susp_gaps = asr_rep.get("suspicious_speech_gaps", [])
+    low_conf = asr_rep.get("low_confidence_segment_ids", [])
+    comp_warns: list[str] = []
+    if len(susp_gaps) > 0:
+        comp_warns.append(f"{len(susp_gaps)} possible missing active-speech interval(s) detected.")
+    if len(low_conf) > 0:
+        comp_warns.append(f"{len(low_conf)} low-confidence segment(s) need review.")
+    if asr_rep.get("audio_quality_warning"):
+        comp_warns.append(str(asr_rep["audio_quality_warning"]))
+
+    evt = proj.audio_event_report or {}
+    speech_status = "ready" if len(proj.segments or []) > 0 else "not_run"
+    completeness_passed = bool(
+        proj.transcript_completeness_approved
+        or (len(proj.segments or []) > 0 and len(susp_gaps) == 0 and len(low_conf) == 0)
+    )
+    save_project(proj)
+
+    return {
+        "project_id": proj.id,
+        "transcript_completeness_approved": bool(proj.transcript_completeness_approved),
+        "translation_review_approved": bool(proj.translation_review_approved),
+        "completeness_gate_passed": completeness_passed,
+        "speech_detection": {
+            "status": speech_status,
+            "vad_speech_sec": asr_rep.get("vad_speech_duration_sec", 0.0),
+            "transcribed_sec": asr_rep.get("transcribed_speech_duration_sec", 0.0),
+            "coverage_pct": asr_rep.get("speech_coverage_pct", 0.0),
+            "event_speech_sec": evt.get("speech_total_sec", 0.0),
+        },
+        "transcription_completeness_warnings": comp_warns,
+        "low_confidence_segments": {"count": len(low_conf), "segment_ids": low_conf[:50]},
+        "possible_missing_dialogue": {"count": len(susp_gaps), "gaps": susp_gaps[:30]},
+        "translation_accuracy_warnings": {"count": len(acc_warns), "items": acc_warns[:50]},
+        "unnatural_khmer_warnings": {"count": len(kh_warns), "items": kh_warns[:50]},
+        "number_conversion_warnings": {"count": len(num_warns), "items": num_warns[:50]},
+        "speaker_identification_warnings": {"count": len(spk_warns), "items": spk_warns},
+    }
+
+
+class ApproveReviewReq(BaseModel):
+    transcript_completeness_approved: Optional[bool] = None
+    translation_review_approved: Optional[bool] = None
+
+
+@app.post("/api/projects/{project_id}/approve-review")
+def api_approve_review(project_id: str, req: ApproveReviewReq):
+    """Independently approve Original Transcript Completeness and/or Translated Script."""
+    proj = _require_project(project_id)
+    if req.transcript_completeness_approved is not None:
+        proj.transcript_completeness_approved = bool(req.transcript_completeness_approved)
+    if req.translation_review_approved is not None:
+        proj.translation_review_approved = bool(req.translation_review_approved)
+    if proj.transcript_completeness_approved and proj.translation_review_approved:
+        proj.review_approved = True
+    save_project(proj)
+    return {
+        "transcript_completeness_approved": proj.transcript_completeness_approved,
+        "translation_review_approved": proj.translation_review_approved,
+        "project": proj.model_dump(),
+    }
 
 
 class VerifySegReq(BaseModel):

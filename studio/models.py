@@ -319,6 +319,8 @@ class Project(BaseModel):
     workflow_mode: str = "auto_review"  # auto | auto_review | manual
     diarization_done: bool = False
     review_approved: bool = False
+    transcript_completeness_approved: bool = False
+    translation_review_approved: bool = False
     separation_report: dict[str, Any] = Field(default_factory=dict)
     audio_event_report: dict[str, Any] = Field(default_factory=dict)
     transcription_qc: dict[str, Any] = Field(default_factory=dict)

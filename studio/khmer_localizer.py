@@ -363,16 +363,24 @@ def resolve_contextual_khmer_idiom(
             return "គ្មានផ្លូវទេ!"
         return "ពិតមែនហ្អី?! មិនអាចទេ!"
 
-    # 4. Crisp standalone spoken idioms
+    # 4. Crisp standalone spoken idioms (exact natural Cambodian Khmer, never literal!)
     standalone_map = {
+        "are you kidding me": "និយាយលេងមែនទេ?",
+        "are you serious": "និយាយមែនហ្អី?",
+        "whats going on": "មានរឿងអីកើតឡើង?",
+        "what is going on": "មានរឿងអីកើតឡើង?",
+        "i dont believe it": "ខ្ញុំមិនជឿទេ!",
+        "i do not believe it": "ខ្ញុំមិនជឿទេ!",
+        "leave me alone": "ទុកខ្ញុំឱ្យនៅម្នាក់ឯងទៅ!",
+        "screw it im out": "ឈប់ខ្វល់ហើយ! ខ្ញុំលែងលេងហើយ!",
+        "wait who was on the phone": "ឈប់សិន អ្នកណាគេខលមក?",
+        "who was on the phone": "អ្នកណាគេខលមក?",
         "piece of cake": "ងាយស្រួលដូចបកចេក!",
         "its a piece of cake": "ងាយស្រួលដូចបកចេក!",
         "break a leg": "សូមឱ្យជោគជ័យណា!",
         "hang in there": "ស៊ូឡើងណា កុំបោះបង់!",
         "give me a break": "សូមមេត្តាចុះ! ឈប់និយាយចឹងទៅ!",
         "for real": "និយាយមែនហ្អី?",
-        "are you serious": "និយាយមែនហ្អី?",
-        "are you kidding me": "លេងសើចមែនទេ?!",
         "fair enough": "អូខេ សមហេតុផលដែរ។",
         "makes sense": "ស្តាប់ទៅសមហេតុផលណាស់។",
         "that makes sense": "ស្តាប់ទៅសមហេតុផលណាស់។",
@@ -388,6 +396,9 @@ def resolve_contextual_khmer_idiom(
         "hit the road": "តោះ ចេញដំណើរទៅ!",
         "its on the house": "ហាងខ្ញុំជូនដោយឥតគិតថ្លៃ។",
         "lets call it a day": "ថ្ងៃនេះប៉ុណ្ណឹងសិនចុះ។",
+        "thank you i know": "អរគុណ ខ្ញុំដឹងហើយ!",
+        "thats true": "ពិតមែនហើយ!",
+        "that is true": "ពិតមែនហើយ!",
     }
     if low in standalone_map:
         return standalone_map[low]
@@ -396,6 +407,11 @@ def resolve_contextual_khmer_idiom(
 
 # Context-aware in-sentence idiom normalization (before MT)
 CONTEXTUAL_EN_IDIOM_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bare you kidding me\b", re.I), "are you joking with me"),
+    (re.compile(r"\bwhat'?s going on\b", re.I), "what is happening"),
+    (re.compile(r"\bleave me alone\b", re.I), "let me stay by myself"),
+    (re.compile(r"\bpass me (?:those|them) (?:dumplings|dumps)\b|\bgive me (?:those|them) (?:dumplings|dumps)\b", re.I), "hand me those dumplings"),
+    (re.compile(r"\bwho was on the phone\b", re.I), "who called on the phone"),
     (re.compile(r"\bunder the weather\b", re.I), "feeling sick"),
     (re.compile(r"\bspill the beans\b", re.I), "tell the secret"),
     (re.compile(r"\bbreak a leg\b", re.I), "good luck"),
@@ -416,6 +432,40 @@ CONTEXTUAL_EN_IDIOM_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bi(?:'ve)?\s+got\s+you\b", re.I), "I understand you"),
     (re.compile(r"\bfor real\b", re.I), "seriously"),
     (re.compile(r"\byou nailed it\b", re.I), "you did an amazing job"),
+]
+
+
+# High-frequency spoken Chinese drama/conversational idiom pre-normalizers
+# (Prevents catastrophic zh -> en -> km double-pivot mistranslations like 'I will bite you' or 'Six billion people'!)
+CONTEXTUAL_ZH_IDIOM_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"一人十亿|一人十億"), "每个人分十亿元"),
+    (re.compile(r"一分不少"), "一分钱也不会少给"),
+    (re.compile(r"有一口吃的[，,\s]*就有你一口"), "只要我有饭吃，绝对少不了你那份"),
+    (re.compile(r"亲闺女|親閨女"), "亲生女儿"),
+    (re.compile(r"亲嫂子|親嫂子"), "亲大嫂"),
+    (re.compile(r"就你扫兴|就你掃興"), "就你最破坏气氛"),
+    (re.compile(r"来[，,\s]*干杯|來[，,\s]*乾杯"), "来，大家一起干杯祝酒！"),
+    (re.compile(r"这十亿[，,\s]*一个都不会少|這十億[，,\s]*一個都不會少"), "这十亿元一分钱都不会少"),
+    (re.compile(r"一个都不会少|一個都不會少"), "一分钱都不会少"),
+    (re.compile(r"你输了|你輸了"), "你输掉游戏了"),
+    (re.compile(r"今晚我请|今晚我請"), "今晚我请客"),
+    (re.compile(r"第一个上|第一個上"), "第一个站出来帮忙"),
+    (re.compile(r"上铺的兄弟|上鋪的兄弟"), "宿舍上铺的好兄弟"),
+    (re.compile(r"送了十年外卖|送了十年外賣"), "当了十年外卖骑手"),
+    (re.compile(r"跑单挣的|跑單掙的"), "跑外卖辛苦赚的"),
+    (re.compile(r"说给就给|說給就給"), "说送就送"),
+    (re.compile(r"以后你要是落难|以後你要是落難"), "以后你要是遇到困难"),
+    (re.compile(r"敢不敢赌一把|敢不敢賭一把"), "敢不敢打个赌"),
+    (re.compile(r"赌什么|賭什麼"), "赌什么呢"),
+    (re.compile(r"你先死一次"), "你假装去世一次"),
+    (re.compile(r"怎么个死法|怎麼個死法"), "怎么假装去世呢"),
+    (re.compile(r"谁有事|誰有事"), "不管是谁遇到困难"),
+    (re.compile(r"虎年来了|虎年來了"), "虎年马上到了"),
+    (re.compile(r"这张纸做数|這張紙做數"), "这张字据算数有效"),
+    (re.compile(r"资金两周后到账|資金兩週後到賬"), "这笔钱两周后到账"),
+    (re.compile(r"当年的玩笑兑现了|當年的玩笑兌現了"), "当年的承诺真的兑现了"),
+    (re.compile(r"全城都看看"), "让全城的人都看到"),
+    (re.compile(r"祝我们一辈子的兄弟情|祝我們一輩子的兄弟情"), "敬我们一辈子的兄弟情谊！"),
 ]
 
 
@@ -529,58 +579,80 @@ def run_translation_qa(
     trans = (getattr(seg, "translated_text", "") or "").strip()
     dur = max(0.3, float(getattr(seg, "end", 1.0)) - float(getattr(seg, "start", 0.0)))
     warnings: list[str] = []
+    accuracy_warnings: list[str] = []
+    khmer_warnings: list[str] = []
+    number_warnings: list[str] = []
 
     if not orig:
-        return {"score": 100, "warnings": [], "alternative": ""}
+        return {"score": 100, "warnings": [], "accuracy_warnings": [], "khmer_warnings": [], "number_warnings": [], "alternative": ""}
 
     # 1. Meaning / untranslated check
     if not trans:
-        warnings.append("Missing translation.")
+        accuracy_warnings.append("Missing translation.")
     elif target_language == "km" and trans.lower() == orig.lower() and bool(re.search(r"[A-Za-z]{4,}|[\u4e00-\u9fff]{2,}", orig)):
-        warnings.append("Untranslated source text remained unchanged.")
+        accuracy_warnings.append("Untranslated source text remained unchanged.")
 
     if target_language == "km" and trans:
-        # 2. Zero-width / raw English title leakage check
+        # 2. Zero-width / raw English title or leaked Pinyin check
         if re.search(r"[\u200b\u200c\u200d\ufeff]", trans):
-            warnings.append("Contains invisible zero-width characters.")
+            khmer_warnings.append("Contains invisible zero-width characters.")
         if re.search(r"\b(?:Boss|Mr\.|Mrs\.|Mama|Papa)\s+[A-Za-z]+", trans):
-            warnings.append("Contains untranslated English honorific/title.")
+            khmer_warnings.append("Contains untranslated English honorific/title.")
 
-        # 3. Spoken naturalness check for casual/cinematic styles
+        # 3. Literal / unnatural Khmer expression checks
         if style_key in ("natural", "casual", "movie_dubbing", "emotional") and trans.startswith("តើ") and len(trans) <= 45:
-            warnings.append("Formal question prefix 'តើ' may sound textbook in spoken dialogue.")
+            khmer_warnings.append("Formal question prefix 'តើ' sounds textbook in spoken dialogue.")
+        if "នេះជាអ្វីដែល" in trans or "ធ្វើដូចម្តេចឱ្យ" in trans or "ឆ្លងនំប៉ាវ" in trans:
+            khmer_warnings.append("Overly literal foreign sentence structure detected in Khmer.")
+        if ("ម៉ាក់" in trans or "ប៉ា" in trans) and "អ្នក" in trans and len(trans) <= 55:
+            khmer_warnings.append("Informal family line addresses Mom/Dad using formal 'អ្នក'.")
 
         # 4. Gender particle check
         if speaker_gender == "female" and re.search(r"(?:^|\s)បាទ(?=[,\s!?.។]|$)", trans):
-            warnings.append("Male polite particle 'បាទ' used for female speaker (should be 'ចាស').")
+            khmer_warnings.append("Male polite particle 'បាទ' used for female speaker (should be 'ចាស').")
         elif speaker_gender == "male" and re.search(r"(?:^|\s)ចាស(?=[,\s!?.។]|$)", trans):
-            warnings.append("Female polite particle 'ចាស' used for male speaker (should be 'បាទ').")
+            khmer_warnings.append("Female polite particle 'ចាស' used for male speaker (should be 'បាទ').")
 
-        # 5. Number & unit consistency check
+        # 5. Semantic meaning-inversion alerts (known MT pivot traps)
+        if "ខាំអ្នក" in trans and not any(k in orig.lower() for k in ("bite", "咬")):
+            accuracy_warnings.append("Possible literal meaning inversion ('bite you' not in source).")
+        if "កូនប្រសា" in trans and ("亲闺女" in orig or "親閨女" in orig or "my own daughter" in orig.lower()):
+            accuracy_warnings.append("Family relation mismatch ('own daughter' mistranslated as 'daughter-in-law').")
+        if ("一人十亿" in orig or "一人十億" in orig) and "ប្រាំមួយពាន់លាន" in trans:
+            number_warnings.append("Number/meaning distortion: '1 billion each' merged into '6 billion'.")
+
+        # 6. Number & unit consistency check
         orig_nums = re.findall(r"\d+(?:[,\.]\d+)?", to_western_digits(orig))
         if orig_nums and not re.search(r"[\d០-៩]|ពាន់|ម៉ឺន|សែន|លាន|មួយ|ពីរ|បី|បួន|ប្រាំ", trans):
-            warnings.append("Source contains a number that may be missing in the Khmer translation.")
+            number_warnings.append("Source contains a number that may be missing in the Khmer translation.")
         if numeral_style == "khmer" and re.search(r"(?<![A-Za-z0-9#\-:])\b\d{1,3}(?:,\d{3})+\b", trans):
-            warnings.append("Unlocalized Western comma-formatted quantity remains in Khmer mode.")
+            number_warnings.append("Unlocalized Western comma-formatted quantity remains in Khmer mode.")
 
-        # 6. Voice-over speaking length check (~16-19 Khmer chars/sec comfortable spoken ceiling)
+        # 7. Voice-over speaking length check
         if len(trans) > max(68, int(dur * 22.0)):
-            warnings.append(f"Translation ({len(trans)} chars) may run long for {dur:.1f}s dialogue slot.")
+            khmer_warnings.append(f"Translation ({len(trans)} chars) may run long for {dur:.1f}s dialogue slot.")
 
-        # 7. Glossary consistency
+        # 8. Glossary consistency
         if glossary:
             for src_term, tgt_term in glossary.items():
                 if src_term.strip() and tgt_term.strip() and src_term.lower() in orig.lower() and tgt_term not in trans:
-                    warnings.append(f"Glossary term '{src_term}' -> '{tgt_term}' not found.")
+                    accuracy_warnings.append(f"Glossary term '{src_term}' -> '{tgt_term}' not found.")
 
-        # 8. Emotion / punctuation alignment
+        # 9. Emotion / punctuation & completeness check (detects silent GTX truncation!)
         if orig.endswith("?") and not (trans.endswith("?") or "ទេ" in trans or "អត់" in trans or "ណា" in trans or "អី" in trans):
-            warnings.append("Source is a question — verify interrogative tone in Khmer.")
+            accuracy_warnings.append("Source is a question — verify interrogative meaning in Khmer.")
+        cjk_orig_len = len(re.findall(r"[\u4e00-\u9fff]", orig))
+        if (cjk_orig_len >= 25 and len(trans) < int(cjk_orig_len * 1.3)) or (len(orig) >= 40 and cjk_orig_len == 0 and len(trans) < max(10, int(len(orig) * 0.30))):
+            accuracy_warnings.append("Translation looks truncated or missing clauses compared to source.")
 
-        # 9. Completeness (extreme ratio drop)
-        if len(orig) >= 35 and len(trans) < max(8, int(len(orig) * 0.22)):
-            warnings.append("Translation looks unusually short compared to source — check for missing clause.")
-
-    score = max(0, min(100, 100 - len(warnings) * 14))
+    warnings = accuracy_warnings + number_warnings + khmer_warnings
+    score = max(0, min(100, 100 - len(accuracy_warnings) * 18 - len(number_warnings) * 15 - len(khmer_warnings) * 10))
     alt = generate_khmer_alternative(trans, style_key=style_key, speaker_gender=speaker_gender) if (target_language == "km" and trans) else ""
-    return {"score": score, "warnings": warnings, "alternative": alt}
+    return {
+        "score": score,
+        "warnings": warnings,
+        "accuracy_warnings": accuracy_warnings,
+        "khmer_warnings": khmer_warnings,
+        "number_warnings": number_warnings,
+        "alternative": alt,
+    }

@@ -1587,6 +1587,7 @@ window.StudioViews = (function () {
           <button class="btn btn-sm btn-primary" id="tr-go">${p.segments.length ? "🔄 Re-Transcribe" : "🎙 Transcribe"}</button>
           <button class="btn btn-sm" id="tr-reanalyze-audio" title="Classify Speech vs Background Music, Sound Effects, Noise &amp; Silence (Silero VAD + MIT AST)">🎵 Re-analyze Audio</button>
           ${p.segments.length ? `<button class="btn btn-sm" id="tr-recheck" title="Recheck unclear &amp; low-confidence segments in High Accuracy mode (preserves manual edits)">🔍 Recheck Unclear</button>` : ""}
+          ${p.segments.length ? `<button class="btn btn-sm" id="tr-quality" title="Open 8-Indicator Transcription, Translation &amp; Khmer Quality Panel">🛡 Quality Panel</button>` : ""}
           ${p.segments.length ? `<button class="btn btn-sm btn-danger" id="tr-clear" title="Clear transcription &amp; speech detection cache (keeps video &amp; settings)">🗑 Clear Transcription</button>` : ""}
           <button class="btn btn-sm" id="tr-add">＋ Add</button>
           <input type="text" id="tr-find" placeholder="Search script..." value="${esc(state.searchQuery)}" style="width:145px;height:32px;" />
@@ -1740,6 +1741,7 @@ window.StudioViews = (function () {
       } catch (err) { A().toast(err.message, "err"); }
       finally { e.target.disabled = false; }
     });
+    document.getElementById("tr-quality")?.addEventListener("click", () => openQualityPanelModal());
     document.getElementById("tr-clear")?.addEventListener("click", async () => {
       if (!confirm("Clear current transcription segments & speech-detection cache? Your original video, Voice Library, and settings will NOT be deleted.")) return;
       const res = await A().api(`/api/projects/${p.id}/clear-transcription`, { method: "POST" });
@@ -1878,6 +1880,7 @@ window.StudioViews = (function () {
             <option value="western" ${p.khmer_numeral_style === "western" ? "selected" : ""}>Numerals: 1 លាន (Western)</option>
           </select>
           <button class="btn btn-sm btn-primary" id="tl-all">🌐 Translate All</button>
+          <button class="btn btn-sm" id="tl-quality" title="Open 8-Indicator Quality Assurance Panel (Accuracy, Khmer Naturalness, Numbers, Completeness)">🛡 Quality Panel</button>
           <button class="btn btn-sm" id="tl-sel" ${state.checkedSegIds.size ? "" : "disabled"}>✨ Selected (${state.checkedSegIds.size})</button>
           ${
             overflowSegIds.length > 0
@@ -1992,6 +1995,7 @@ window.StudioViews = (function () {
       A().trackJob(job);
     };
     document.getElementById("tl-all").onclick = () => runTr(false, false);
+    document.getElementById("tl-quality")?.addEventListener("click", () => openQualityPanelModal());
     document.getElementById("tl-sel").onclick = () => runTr(true, true);
     document.getElementById("tl-fit-ov")?.addEventListener("click", async () => {
       try {
@@ -4220,11 +4224,97 @@ window.StudioViews = (function () {
     });
   }
 
+  async function openQualityPanelModal() {
+    const p = A().state.project;
+    if (!p) return;
+    A().openModal("🛡 Studio Quality Assurance Panel (Speech, Meaning, Natural Khmer & Numbers)", async (body) => {
+      body.innerHTML = `<div class="muted">Running full 8-indicator speech, accuracy, Khmer naturalness &amp; number audit...</div>`;
+      try {
+        const q = await A().api(`/api/projects/${p.id}/quality-dashboard`);
+        const sp = q.speech_detection || {};
+        const renderWarnList = (items, emptyMsg) =>
+          items && items.length
+            ? `<div style="max-height:110px;overflow:auto;display:grid;gap:3px;">${items.slice(0, 15).map((x) => `<div class="small" style="color:var(--warn);">• ${x.segment_id ? `<strong>#${x.segment_id}</strong> ` : ""}${esc(x.warning || x)}</div>`).join("")}</div>`
+            : `<div class="small" style="color:var(--ok);">✓ ${esc(emptyMsg)}</div>`;
+
+        body.innerHTML = `
+          <div class="toolbar" style="justify-content:space-between;margin:0 0 10px;flex-wrap:wrap;gap:6px;">
+            <div class="toolbar-group" style="gap:6px;">
+              <span class="tag ${q.completeness_gate_passed ? "tag-ok" : "tag-warn"}">${q.completeness_gate_passed ? "✓ Completeness Review Passed" : "⚠ Completeness Review Pending"}</span>
+              <span class="tag ${q.translation_review_approved ? "tag-ok" : ""}">${q.translation_review_approved ? "✓ Translation Approved" : "Translation Unapproved"}</span>
+            </div>
+            <div class="toolbar-group" style="gap:6px;">
+              <button class="btn btn-xs ${q.transcript_completeness_approved ? "btn-primary" : ""}" id="qa-app-orig">${q.transcript_completeness_approved ? "✓ Original Approved" : "✓ Approve Original Transcript"}</button>
+              <button class="btn btn-xs ${q.translation_review_approved ? "btn-primary" : ""}" id="qa-app-tr">${q.translation_review_approved ? "✓ Translation Approved" : "✓ Approve Translation"}</button>
+            </div>
+          </div>
+
+          <div class="grid-2" style="gap:8px;">
+            <div class="studio-card" style="margin:0;padding:8px 10px;">
+              <div class="section-heading"><span>1. Speech Detection Status</span><span class="tag tag-ok">${esc((sp.status || "ready").toUpperCase())}</span></div>
+              <div class="small">VAD Speech: <strong>${sp.vad_speech_sec || 0}s</strong> · Transcribed: <strong>${sp.transcribed_sec || 0}s</strong> (${sp.coverage_pct || 0}%)</div>
+            </div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;">
+              <div class="section-heading"><span>2. Completeness Warnings</span><span class="tag ${(q.transcription_completeness_warnings || []).length ? "tag-warn" : "tag-ok"}">${(q.transcription_completeness_warnings || []).length}</span></div>
+              ${renderWarnList((q.transcription_completeness_warnings || []).map((w) => ({ warning: w })), "No completeness warnings.")}
+            </div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;">
+              <div class="section-heading"><span>3. Low-Confidence Segments</span><span class="tag ${(q.low_confidence_segments?.count || 0) ? "tag-warn" : "tag-ok"}">${q.low_confidence_segments?.count || 0}</span></div>
+              <div class="small muted">${(q.low_confidence_segments?.segment_ids || []).length ? `Flagged IDs: #${q.low_confidence_segments.segment_ids.slice(0, 14).join(", #")}` : "All segments have healthy confidence."}</div>
+            </div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;">
+              <div class="section-heading"><span>4. Possible Missing Dialogue</span><span class="tag ${(q.possible_missing_dialogue?.count || 0) ? "tag-warn" : "tag-ok"}">${q.possible_missing_dialogue?.count || 0}</span></div>
+              <div class="small muted">${(q.possible_missing_dialogue?.gaps || []).length ? q.possible_missing_dialogue.gaps.slice(0, 5).map((g) => `${A().formatDuration(g.start, true)}–${A().formatDuration(g.end, true)}`).join(" · ") : "No suspicious missing-speech intervals."}</div>
+            </div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;">
+              <div class="section-heading"><span>5. Translation Accuracy Warnings</span><span class="tag ${(q.translation_accuracy_warnings?.count || 0) ? "tag-err" : "tag-ok"}">${q.translation_accuracy_warnings?.count || 0}</span></div>
+              ${renderWarnList(q.translation_accuracy_warnings?.items, "Original meaning & clauses preserved.")}
+            </div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;">
+              <div class="section-heading"><span>6. Unnatural Khmer Warnings</span><span class="tag ${(q.unnatural_khmer_warnings?.count || 0) ? "tag-warn" : "tag-ok"}">${q.unnatural_khmer_warnings?.count || 0}</span></div>
+              ${renderWarnList(q.unnatural_khmer_warnings?.items, "Natural Cambodian Khmer expressions.")}
+            </div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;">
+              <div class="section-heading"><span>7. Number Conversion Warnings</span><span class="tag ${(q.number_conversion_warnings?.count || 0) ? "tag-warn" : "tag-ok"}">${q.number_conversion_warnings?.count || 0}</span></div>
+              ${renderWarnList(q.number_conversion_warnings?.items, "All numbers, units & IDs verified.")}
+            </div>
+            <div class="studio-card" style="margin:0;padding:8px 10px;">
+              <div class="section-heading"><span>8. Speaker Identification Warnings</span><span class="tag ${(q.speaker_identification_warnings?.count || 0) ? "tag-warn" : "tag-ok"}">${q.speaker_identification_warnings?.count || 0}</span></div>
+              ${renderWarnList(q.speaker_identification_warnings?.items, "All speakers identified & assigned cleanly.")}
+            </div>
+          </div>
+        `;
+
+        document.getElementById("qa-app-orig")?.addEventListener("click", async () => {
+          const res = await A().api(`/api/projects/${p.id}/approve-review`, {
+            method: "POST",
+            body: { transcript_completeness_approved: !q.transcript_completeness_approved },
+          });
+          A().state.project = res.project;
+          A().toast(res.transcript_completeness_approved ? "Original transcript completeness approved ✓" : "Original approval cleared", "ok");
+          openQualityPanelModal();
+        });
+        document.getElementById("qa-app-tr")?.addEventListener("click", async () => {
+          const res = await A().api(`/api/projects/${p.id}/approve-review`, {
+            method: "POST",
+            body: { translation_review_approved: !q.translation_review_approved },
+          });
+          A().state.project = res.project;
+          A().toast(res.translation_review_approved ? "Translated script approved ✓" : "Translation approval cleared", "ok");
+          openQualityPanelModal();
+        });
+      } catch (err) {
+        body.innerHTML = `<div class="compat-warning">Failed to load Quality Panel: ${esc(err.message)}</div>`;
+      }
+    });
+  }
+
   return {
     registerAllPanels,
     runCurrentStepAction,
     updateTimelineClipBar,
     openSyncValidationModal,
+    openQualityPanelModal,
     openNewProjectModal,
     openProjectsModal,
     openSettingsModal,
