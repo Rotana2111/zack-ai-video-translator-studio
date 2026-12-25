@@ -142,11 +142,21 @@ class Segment(BaseModel):
     audio_event_class: str = "HUMAN_SPEECH"  # HUMAN_SPEECH | OVERLAPPING_SPEECH | UNCERTAIN
     detected_segment_lang: str = ""  # km | en | zh-CN | km-en | zh-en
     literal_translation: str = ""
+    full_translation: str = ""
+    shortened_dubbing_translation: str = ""
+    use_shortened_for_dub: bool = False
+    est_full_speech_sec: float = 0.0
+    est_short_speech_sec: float = 0.0
     alternative_translation: str = ""
     translation_qa_warnings: list[str] = Field(default_factory=list)
     translation_qa_score: int = 100
     translation_approved: bool = False
     translation_history: list[str] = Field(default_factory=list)
+    repair_history: list[dict[str, Any]] = Field(default_factory=list)
+    previous_voice_audio_path: Optional[str] = None
+    candidate_voice_audio_path: Optional[str] = None
+    voice_cache_key: str = ""
+    voice_approved: bool = False
     manually_verified: bool = False
     error_message: Optional[str] = None
 
@@ -219,6 +229,11 @@ class AudioMixSettings(BaseModel):
     dub_voice_volume: float = 1.15
     auto_duck_background: bool = True
     duck_strength: float = 0.45
+    duck_sfx_strength: float = 0.25
+    duck_attack_ms: int = 120
+    duck_release_ms: int = 340
+    duck_fade_ms: int = 180
+    duck_manual_override: bool = False
     normalize_dub_loudness: bool = True
     fade_in_sec: float = 0.0
     fade_out_sec: float = 0.0
@@ -282,6 +297,20 @@ class RenderSettings(BaseModel):
     output_dir: str = ""
 
 
+class EpisodeItem(BaseModel):
+    episode_id: str
+    title: str
+    video_path: str
+    child_project_id: str = ""
+    status: str = "queued"  # queued | processing | paused | completed | failed | stopped
+    current_stage: str = "queued"  # queued | audio | transcribe | verify | translate | repair | voice | autofit | mix | export | completed
+    last_completed_stage: str = "queued"
+    progress: float = 0.0
+    export_path: str = ""
+    error_message: str = ""
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
 class ExportRecord(BaseModel):
     id: str
     filename: str
@@ -342,6 +371,8 @@ class Project(BaseModel):
     subtitles: SubtitleSettings = Field(default_factory=SubtitleSettings)
     render: RenderSettings = Field(default_factory=RenderSettings)
     exports: list[ExportRecord] = Field(default_factory=list)
+    episodes: list[EpisodeItem] = Field(default_factory=list)
+    series_voice_map: dict[str, dict[str, Any]] = Field(default_factory=dict)
     stems_ready: bool = False
     waveform_ready: bool = False
     notes: str = ""

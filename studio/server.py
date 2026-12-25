@@ -90,17 +90,24 @@ from studio.project_manager import (
     create_project,
     delete_project,
     delete_voice_template,
+    detect_interrupted_projects,
     ensure_project_folders,
+    export_project_backup_zip,
     get_dashboard_summary,
     get_voice_template,
+    list_project_checkpoints,
     list_projects,
     list_voice_templates,
     load_project,
     load_settings,
+    restore_project_checkpoint,
     save_project,
+    save_project_checkpoint,
     save_settings,
     save_voice_template,
 )
+from studio.episode_manager import episode_queue_manager
+from studio.khmer_localizer import compress_khmer_for_dubbing
 from studio.speaker_engine import (
     add_manual_speaker,
     analyze_single_speaker_voice,
@@ -117,10 +124,25 @@ from studio.speaker_engine import (
 from studio.voice_classifier import diagnose_audio_file, invalidate_voice_classification_cache
 from studio.subtitle_engine import generate_ass, generate_srt, generate_vtt, write_project_subtitles
 from studio.sync_engine import build_synchronized_mix
-from studio.transcription_engine import build_audio_validation_report, recheck_unclear_segments, transcribe_audio_range
-from studio.translation_engine import get_tm_stats, record_user_translation_edit, suggest_concise_rewrite
+from studio.transcription_engine import (
+    apply_targeted_repair,
+    build_audio_validation_report,
+    recheck_unclear_segments,
+    targeted_scan_transcription,
+    transcribe_audio_range,
+)
+from studio.translation_engine import (
+    get_tm_stats,
+    record_user_translation_edit,
+    suggest_concise_rewrite,
+    verify_and_repair_translations,
+)
 from studio.voice_engine import (
+    apply_candidate_segment_voice,
     build_speaker_from_character,
+    clear_selected_voice_cache,
+    preview_candidate_segment_voice,
+    regenerate_failed_segments,
     synthesize_character_preview,
     synthesize_segment_voice,
     synthesize_speaker_preview,
@@ -560,6 +582,11 @@ def api_create_project(req: CreateProjectReq):
         except MediaError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
     return proj.model_dump()
+
+
+@app.get("/api/projects/interrupted")
+def api_detect_interrupted_projects():
+    return {"interrupted": detect_interrupted_projects()}
 
 
 @app.get("/api/projects/{project_id}")
@@ -1456,13 +1483,79 @@ def api_quality_dashboard(project_id: str):
         proj.transcript_completeness_approved
         or (len(proj.segments or []) > 0 and len(susp_gaps) == 0 and len(low_conf) == 0)
     )
+
+    # Full 12-Metric Quality Control Dashboard (Section 9 of Master Prompt)
+    total_segs = len(proj.segments or [])
+    translated_segs = sum(1 for s in (proj.segments or []) if (s.translated_text or "").strip())
+    voiced_segs = sum(1 for s in (proj.segments or []) if s.voice_audio_path and os.path.exists(s.voice_audio_path))
+    failed_voice_ids = [s.id for s in (proj.segments or []) if s.status == "error"]
+    fit_info = analyze_project_autofit_status(proj)
+    fit_rows = fit_info.get("segments", [])
+    overflow_items = [
+        {"segment_id": r["segment_id"], "overflow_sec": r["overflow_sec"], "warning": f"Segment #{r['segment_id']} overflows by +{r['overflow_sec']}s"}
+        for r in fit_rows
+        if r.get("status") == "OVERFLOW"
+    ]
+    overlap_items = [
+        {"segment_id": r["segment_id"], "warning": f"Segment #{r['segment_id']} high overlap risk ({r.get('overlap_risk')})"}
+        for r in fit_rows
+        if r.get("overlap_risk") == "high"
+    ]
+    export_exists = any(os.path.exists(e.path) for e in (proj.exports or []))
+    export_status_label = "Completed" if export_exists else ("Processing" if proj.status == "rendering" else "Pending")
+    trans_err_total = len(acc_warns) + len(num_warns)
+    review_status_label = (
+        "Completed"
+        if (proj.transcript_completeness_approved and proj.translation_review_approved)
+        else ("Needs Review" if (len(low_conf) > 0 or len(susp_gaps) > 0 or trans_err_total > 0 or len(spk_warns) > 0) else "Ready")
+    )
+    overall_status_label = (
+        "Failed"
+        if (len(failed_voice_ids) > 0 or proj.status == "failed")
+        else (
+            "Processing"
+            if proj.status in ("processing", "transcribing", "translating", "synthesizing", "rendering")
+            else (
+                "Warning"
+                if (len(overflow_items) > 0 or len(overlap_items) > 0)
+                else (
+                    "Needs Review"
+                    if (len(low_conf) > 0 or len(susp_gaps) > 0 or trans_err_total > 0 or len(spk_warns) > 0)
+                    else ("Completed" if (total_segs > 0 and voiced_segs == total_segs) else "Ready")
+                )
+            )
+        )
+    )
     save_project(proj)
 
     return {
         "project_id": proj.id,
+        "overall_status": overall_status_label,
         "transcript_completeness_approved": bool(proj.transcript_completeness_approved),
         "translation_review_approved": bool(proj.translation_review_approved),
         "completeness_gate_passed": completeness_passed,
+        # 12 Quality Control Dashboard Metrics (Section 9)
+        "qc_metrics": {
+            "video_duration_sec": round(float(proj.video.duration or asr_rep.get("original_audio_duration_sec", 0.0) or 0.0), 2),
+            "detected_speech_segments": total_segs,
+            "detected_speakers": len(proj.speakers or []),
+            "transcription_completion_pct": asr_rep.get("speech_coverage_pct", 0.0),
+            "unclear_segments_count": len(low_conf),
+            "missing_dialogue_warnings_count": len(susp_gaps),
+            "translation_errors_count": trans_err_total,
+            "translation_translated_count": translated_segs,
+            "translation_review_status": review_status_label,
+            "voice_generation_progress_pct": round((voiced_segs / max(1, total_segs)) * 100.0, 1) if total_segs else 0.0,
+            "voice_generated_count": voiced_segs,
+            "voice_failed_count": len(failed_voice_ids),
+            "voice_failed_segment_ids": failed_voice_ids[:50],
+            "timeline_fitting_errors_count": len(overflow_items),
+            "timeline_fitting_errors": overflow_items[:50],
+            "audio_overlap_warnings_count": len(overlap_items),
+            "audio_overlap_warnings": overlap_items[:50],
+            "export_status": export_status_label,
+            "export_count": len(proj.exports or []),
+        },
         "speech_detection": {
             "status": speech_status,
             "vad_speech_sec": asr_rep.get("vad_speech_duration_sec", 0.0),
@@ -2715,6 +2808,312 @@ def api_subtitle_download(project_id: str, fmt: str):
     if f not in paths:
         raise HTTPException(status_code=400, detail="Format must be srt, ass, or vtt.")
     return FileResponse(paths[f], filename=f"{proj.name}_{proj.target_language}.{f}")
+
+
+@app.get("/api/projects/{project_id}/subtitles/download")
+def api_subtitle_download_query(project_id: str, fmt: str = Query("srt")):
+    """Independent standalone SRT / ASS / VTT download via query parameter."""
+    return api_subtitle_download(project_id, fmt)
+
+
+# ---------------------------------------------------------------------------
+# Targeted Transcription Scan & Repair (Section 3)
+# ---------------------------------------------------------------------------
+class TargetedScanReq(BaseModel):
+    scan_mode: str = "selected_segment"  # selected_segment | all_unclear | missing_speech | custom_range
+    segment_id: Optional[int] = None
+    start_sec: Optional[float] = None
+    end_sec: Optional[float] = None
+    context_margin_sec: float = 0.45
+    respect_verified: bool = True
+
+
+class TargetedApplyReq(BaseModel):
+    decision: str = "accept"  # accept | reject | restore
+    repairs: list[dict[str, Any]] = []
+    force_overwrite_verified: bool = False
+
+
+@app.post("/api/projects/{project_id}/transcription/targeted-scan")
+def api_targeted_transcription_scan(project_id: str, req: TargetedScanReq):
+    proj = _require_project(project_id)
+    settings = load_settings()
+    folders = ensure_project_folders(Path(proj.project_dir))
+    wav_16k = folders["audio"] / "original_16k.wav"
+    wav_24k = folders["audio"] / "original_24k.wav"
+    audio_path = str(wav_16k if wav_16k.exists() else (wav_24k if wav_24k.exists() else ""))
+    if not audio_path or not os.path.exists(audio_path):
+        raise HTTPException(status_code=400, detail="Project audio track not extracted yet.")
+    try:
+        res = targeted_scan_transcription(
+            audio_wav_path=audio_path,
+            segments=proj.segments,
+            scan_mode=req.scan_mode,
+            source_language=proj.detected_language or proj.source_language,
+            model_id=proj.whisper_model or settings.whisper_model,
+            settings=settings,
+            segment_id=req.segment_id,
+            start_sec=req.start_sec,
+            end_sec=req.end_sec,
+            context_margin_sec=req.context_margin_sec,
+            story_context=proj.name,
+            allow_singing=bool(proj.transcribe_singing),
+            respect_verified=req.respect_verified,
+        )
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/transcription/targeted-apply")
+def api_targeted_transcription_apply(project_id: str, req: TargetedApplyReq):
+    proj = _require_project(project_id)
+    save_project_checkpoint(proj, label="pre_asr_repair")
+    res = apply_targeted_repair(
+        proj,
+        repairs=req.repairs,
+        decision=req.decision,
+        force_overwrite_verified=req.force_overwrite_verified,
+    )
+    save_project(proj)
+    return {**res, "project": proj.model_dump()}
+
+
+# ---------------------------------------------------------------------------
+# Translation Verify -> Repair -> Fallback & Dual Khmer Dubbing Compression (Sec 4 & 5)
+# ---------------------------------------------------------------------------
+class VerifyRepairTransReq(BaseModel):
+    segment_ids: Optional[list[int]] = None
+    auto_compress_khmer: bool = True
+    respect_user_edits: bool = True
+
+
+class ToggleShortenedReq(BaseModel):
+    use_shortened_for_dub: bool
+    shortened_dubbing_translation: Optional[str] = None
+
+
+@app.post("/api/projects/{project_id}/translation/verify-repair")
+def api_verify_repair_translations(project_id: str, req: VerifyRepairTransReq):
+    proj = _require_project(project_id)
+    settings = load_settings()
+    save_project_checkpoint(proj, label="pre_trans_repair")
+    rep = verify_and_repair_translations(
+        segments=proj.segments,
+        speakers=proj.speakers,
+        source_language=proj.detected_language or proj.source_language,
+        target_language=proj.target_language,
+        style_key=proj.translation_style,
+        glossary=proj.glossary,
+        settings=settings,
+        numeral_style=proj.khmer_numeral_style,
+        story_context=proj.name,
+        project_id=proj.id,
+        project_dir=proj.project_dir,
+        segment_ids=req.segment_ids,
+        auto_compress_khmer=req.auto_compress_khmer,
+        respect_user_edits=req.respect_user_edits,
+    )
+    save_project(proj)
+    return {"report": rep, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/compress-khmer")
+def api_compress_khmer_segment(project_id: str, seg_id: int):
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    windows = compute_segment_timing_windows(proj.segments, proj.video.duration)
+    avail = float(windows.get(seg.id, {}).get("available_duration", max(0.5, seg.end - seg.start)))
+    full_txt = (seg.full_translation or seg.translated_text or "").strip()
+    comp = compress_khmer_for_dubbing(
+        full_txt,
+        orig_text=seg.original_text,
+        available_sec=avail,
+        numeral_style=proj.khmer_numeral_style,
+        settings=load_settings(),
+    )
+    seg.full_translation = comp["full_translation"]
+    seg.shortened_dubbing_translation = comp["shortened_dubbing_translation"]
+    seg.est_full_speech_sec = comp["est_full_sec"]
+    seg.est_short_speech_sec = comp["est_short_sec"]
+    save_project(proj)
+    return {"compression": comp, "segment": seg.model_dump(), "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/toggle-shortened")
+def api_toggle_shortened_dub(project_id: str, seg_id: int, req: ToggleShortenedReq):
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    if req.shortened_dubbing_translation is not None:
+        seg.shortened_dubbing_translation = req.shortened_dubbing_translation.strip()
+    seg.use_shortened_for_dub = bool(req.use_shortened_for_dub)
+    if not seg.full_translation and seg.translated_text:
+        seg.full_translation = seg.translated_text
+    save_project(proj)
+    return {"segment": seg.model_dump(), "project": proj.model_dump()}
+
+
+# ---------------------------------------------------------------------------
+# Packaged Voice Candidate Preview / Apply / Restore & Selected Cache (Section 7)
+# ---------------------------------------------------------------------------
+class CandidatePreviewReq(BaseModel):
+    text_override: Optional[str] = None
+
+
+class CandidateApplyReq(BaseModel):
+    action: str = "replace"  # replace | keep_current | restore_previous
+
+
+class ClearSelectedVoiceCacheReq(BaseModel):
+    segment_ids: Optional[list[int]] = None
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/voice/preview-candidate")
+def api_preview_candidate_voice(project_id: str, seg_id: int, req: CandidatePreviewReq):
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    settings = load_settings()
+    tpl_map = {t.id: t for t in list_voice_templates()}
+    try:
+        res = preview_candidate_segment_voice(proj, seg, settings, tpl_map, text_override=req.text_override)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    save_project(proj)
+    res["audio_url"] = f"/api/media/stream?path={res['candidate_audio_path']}"
+    res["current_audio_url"] = f"/api/media/stream?path={seg.voice_audio_path}" if seg.voice_audio_path else ""
+    return {**res, "segment": seg.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/segments/{seg_id}/voice/apply-candidate")
+def api_apply_candidate_voice(project_id: str, seg_id: int, req: CandidateApplyReq):
+    proj = _require_project(project_id)
+    seg = next((s for s in proj.segments if s.id == seg_id), None)
+    if not seg:
+        raise HTTPException(status_code=404, detail="Segment not found.")
+    try:
+        res = apply_candidate_segment_voice(proj, seg, action=req.action)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    save_project(proj)
+    return {**res, "segment": seg.model_dump(), "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/voices/regenerate-failed")
+def api_regenerate_failed_voices(project_id: str):
+    proj = _require_project(project_id)
+    settings = load_settings()
+    tpl_map = {t.id: t for t in list_voice_templates()}
+    res = regenerate_failed_segments(proj, settings, tpl_map)
+    save_project(proj)
+    return {**res, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/voices/clear-selected-cache")
+def api_clear_selected_voice_cache(project_id: str, req: ClearSelectedVoiceCacheReq):
+    proj = _require_project(project_id)
+    res = clear_selected_voice_cache(proj, segment_ids=req.segment_ids)
+    save_project(proj)
+    return {**res, "project": proj.model_dump()}
+
+
+# ---------------------------------------------------------------------------
+# Multi-Episode Sequential Processing Queue (Section 8)
+# ---------------------------------------------------------------------------
+class AddEpisodesReq(BaseModel):
+    episodes: list[dict[str, Any]]  # [{title, video_path}]
+
+
+@app.get("/api/projects/{project_id}/episodes")
+def api_get_episodes_queue(project_id: str):
+    proj = _require_project(project_id)
+    return episode_queue_manager.get_queue_status(proj)
+
+
+@app.post("/api/projects/{project_id}/episodes")
+def api_add_episodes(project_id: str, req: AddEpisodesReq):
+    proj = _require_project(project_id)
+    added = episode_queue_manager.add_episodes(proj, req.episodes)
+    return {
+        "added_count": len(added),
+        "queue": episode_queue_manager.get_queue_status(proj),
+        "project": proj.model_dump(),
+    }
+
+
+@app.delete("/api/projects/{project_id}/episodes/{episode_id}")
+def api_remove_episode(project_id: str, episode_id: str):
+    proj = _require_project(project_id)
+    removed = episode_queue_manager.remove_episode(proj, episode_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Episode not found.")
+    return {"removed": True, "queue": episode_queue_manager.get_queue_status(proj)}
+
+
+@app.post("/api/projects/{project_id}/episodes/control/{action}")
+def api_control_episode_queue(project_id: str, action: str):
+    _require_project(project_id)
+    act = (action or "").strip().lower()
+    settings = load_settings()
+    if act in ("start", "resume"):
+        return episode_queue_manager.start_queue(project_id, settings)
+    if act == "pause":
+        return episode_queue_manager.pause_queue(project_id)
+    if act == "stop":
+        return episode_queue_manager.stop_queue(project_id)
+    raise HTTPException(status_code=400, detail="Action must be start, pause, resume, or stop.")
+
+
+@app.post("/api/projects/{project_id}/episodes/{episode_id}/retry")
+def api_retry_episode(project_id: str, episode_id: str):
+    _require_project(project_id)
+    try:
+        return episode_queue_manager.retry_episode(project_id, episode_id, load_settings())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Project Safety: Checkpoints, Crash Recovery & Backup ZIP (Section 10)
+# ---------------------------------------------------------------------------
+class CreateCheckpointReq(BaseModel):
+    label: str = "manual"
+
+
+@app.get("/api/projects/{project_id}/checkpoints")
+def api_list_checkpoints(project_id: str):
+    proj = _require_project(project_id)
+    return {"checkpoints": list_project_checkpoints(proj)}
+
+
+@app.post("/api/projects/{project_id}/checkpoints")
+def api_create_checkpoint(project_id: str, req: CreateCheckpointReq):
+    proj = _require_project(project_id)
+    cp = save_project_checkpoint(proj, label=req.label or "manual")
+    return {"checkpoint": cp, "checkpoints": list_project_checkpoints(proj)}
+
+
+@app.post("/api/projects/{project_id}/checkpoints/{checkpoint_id}/restore")
+def api_restore_checkpoint(project_id: str, checkpoint_id: str):
+    try:
+        restored = restore_project_checkpoint(project_id, checkpoint_id)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"restored": True, "project": restored.model_dump(), "checkpoints": list_project_checkpoints(restored)}
+
+
+@app.get("/api/projects/{project_id}/backup-zip")
+def api_download_project_backup_zip(project_id: str):
+    proj = _require_project(project_id)
+    zip_path = export_project_backup_zip(proj)
+    return FileResponse(str(zip_path), filename=zip_path.name, media_type="application/zip")
 
 
 # ---------------------------------------------------------------------------

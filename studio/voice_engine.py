@@ -719,6 +719,15 @@ def _synthesize_with_edge_tts(
 # ---------------------------------------------------------------------------
 # Unified Multi-Engine Voice Synthesis Entry Points (No Silent Engine Swapping!)
 # ---------------------------------------------------------------------------
+def _effective_dubbing_text(seg: Segment) -> str:
+    """Return Shortened Dubbing Translation when enabled for this segment, else Full/Translated/Original text."""
+    if getattr(seg, "use_shortened_for_dub", False):
+        short_t = (getattr(seg, "shortened_dubbing_translation", "") or "").strip()
+        if short_t:
+            return short_t
+    return (seg.translated_text or seg.original_text or "").strip()
+
+
 def synthesize_segment_voice(
     seg: Segment,
     speaker: SpeakerProfile,
@@ -735,7 +744,7 @@ def synthesize_segment_voice(
     SECONDARY: VoxCPM2 (voxcpm2)
     Never silently swaps engines or genders if validation or the selected engine fails!
     """
-    text = (seg.translated_text or seg.original_text or "").strip()
+    text = _effective_dubbing_text(seg)
     if not text:
         raise ValueError(f"Segment {seg.id} has no text to synthesize.")
 
@@ -790,6 +799,7 @@ def synthesize_segment_voice(
     )
     seg.source_text_hash = compute_text_hash(text)
     seg.cache_key = ck_hash
+    seg.voice_cache_key = ck_hash
     try:
         if resolution.selected_engine == "voxcpm2":
             _, engine_used = _synthesize_with_voxcpm2(text, speaker, out_wav, settings, template, resolution=resolution)
@@ -1020,14 +1030,16 @@ def synthesize_all_segments(
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     project: Project | None = None,
+    force_rebuild: bool = False,
 ) -> tuple[list[Segment], dict[str, Any]]:
     """
     Authoritative Multi-Engine Batch Voice Generation:
       1. Validates EVERY segment via Central Speaker Assignment Manager before generation.
-      2. Invalid/unassigned/incompatible segments are STOPPED with clear error (never silently guessed!).
-      3. Routes PRIMARY Standard TTS (edge_tts) tasks into fast 8x parallel batch (zero GPU VRAM needed).
-      4. Routes SECONDARY VoxCPM2 tasks sequentially with GPU VRAM protection & reference caching.
-      5. Never silently switches engines on failure; logs complete per-segment audit trace.
+      2. Smart Voice Cache: skips regenerating unchanged segments when cache key matches & WAV exists (unless force_rebuild=True).
+      3. Invalid/unassigned/incompatible segments are STOPPED with clear error (never silently guessed!).
+      4. Routes PRIMARY Standard TTS (edge_tts) tasks into fast parallel batch (zero GPU VRAM needed).
+      5. Routes SECONDARY VoxCPM2 tasks sequentially with GPU VRAM protection & reference caching.
+      6. Never silently switches engines on failure; logs complete per-segment audit trace.
     """
     eff_proj = project or Project(
         id="batch",
@@ -1043,6 +1055,7 @@ def synthesize_all_segments(
 
     primary_count = 0
     vox_count = 0
+    cached_reused = 0
     err_count = 0
     blocked_count = 0
 
@@ -1058,11 +1071,13 @@ def synthesize_all_segments(
         seen_seg_ids.add(seg.id)
         if (
             only_missing
+            and not force_rebuild
             and seg.voice_audio_path
             and os.path.exists(seg.voice_audio_path)
             and os.path.getsize(seg.voice_audio_path) > 128
             and seg.status == "voiced"
         ):
+            cached_reused += 1
             continue
         res = resolve_and_validate_segment(
             eff_proj,
@@ -1088,26 +1103,39 @@ def synthesize_all_segments(
             )
             continue
 
+        raw_txt = _effective_dubbing_text(seg)
+        clean_txt = _prepare_tts_text(raw_txt, target_language)
+        adaptive_rate = 0 if res.selected_engine == "voxcpm2" else _compute_adaptive_edge_rate(clean_txt, seg, res.rate_percent, target_language)
+        out_wav, ck_hash = _build_segment_wav_path(
+            voices_dir,
+            seg,
+            res,
+            clean_txt,
+            adaptive_rate,
+            target_language=target_language,
+            video_fingerprint=eff_proj.video_fingerprint,
+            audio_fingerprint=eff_proj.audio_fingerprint,
+        )
+        # Smart Voice Cache hit: skip regenerating unchanged segment audio!
+        if (
+            not force_rebuild
+            and seg.voice_audio_path
+            and os.path.exists(seg.voice_audio_path)
+            and os.path.getsize(seg.voice_audio_path) > 256
+            and (seg.voice_cache_key == ck_hash or seg.cache_key == ck_hash)
+            and seg.status == "voiced"
+        ):
+            cached_reused += 1
+            continue
+
         if res.selected_engine == "voxcpm2":
             spk = single_voice_speaker if (voice_mode == "single" and single_voice_speaker) else spk_map[res.speaker_id]
             tpl = templates_map.get(spk.voice_template_id) if spk.voice_template_id else None
             pending_vox.append((seg, spk, tpl, res))
         else:
-            raw_txt = (seg.translated_text or seg.original_text or "").strip()
-            clean_txt = _prepare_tts_text(raw_txt, target_language)
-            adaptive_rate = _compute_adaptive_edge_rate(clean_txt, seg, res.rate_percent, target_language)
-            out_wav, ck_hash = _build_segment_wav_path(
-                voices_dir,
-                seg,
-                res,
-                clean_txt,
-                adaptive_rate,
-                target_language=target_language,
-                video_fingerprint=eff_proj.video_fingerprint,
-                audio_fingerprint=eff_proj.audio_fingerprint,
-            )
             seg.source_text_hash = compute_text_hash(raw_txt)
             seg.cache_key = ck_hash
+            seg.voice_cache_key = ck_hash
             pending_edge.append((seg, res, out_wav, adaptive_rate, clean_txt))
 
     total = max(1, len(pending_edge) + len(pending_vox))
@@ -1250,6 +1278,257 @@ def synthesize_all_segments(
         "primary_segments": primary_count,
         "fallback_segments": primary_count,  # legacy key preserved for existing callers
         "voxcpm2_segments": vox_count,
+        "cached_reused": cached_reused,
         "errors": err_count,
         "blocked": blocked_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Packaged Voice Preview Before Replacement, Restore Previous & Smart Cache (Sec 7)
+# ---------------------------------------------------------------------------
+def preview_candidate_segment_voice(
+    project: Project,
+    seg: Segment,
+    settings: AppSettings,
+    templates_map: dict[str, VoiceTemplate],
+    text_override: str | None = None,
+) -> dict[str, Any]:
+    """
+    Generate a NEW candidate voice clip for `seg` into `voices/cand_seg_{id}.wav`
+    WITHOUT replacing the currently active `seg.voice_audio_path`, so the user can
+    listen and compare BEFORE choosing Replace Current or Keep Previous!
+    """
+    voices_dir = Path(project.project_dir) / "voices"
+    voices_dir.mkdir(parents=True, exist_ok=True)
+
+    single_spk = (
+        build_speaker_from_character(
+            project.single_voice_character_id,
+            voice_engine=project.default_tts_engine or settings.default_tts_engine or "edge_tts",
+            fallback_lang=project.target_language,
+        )
+        if project.voice_mode == "single"
+        else None
+    )
+    res = resolve_and_validate_segment(project, seg, settings, templates_map, single_voice_speaker=single_spk)
+    if not res.valid:
+        raise RuntimeError(res.error_message)
+
+    spk_map = {s.speaker_id: s for s in project.speakers}
+    spk = single_spk if (project.voice_mode == "single" and single_spk) else spk_map[res.speaker_id]
+    tpl = templates_map.get(spk.voice_template_id) if spk.voice_template_id else None
+
+    cand_text = (text_override or "").strip() or _effective_dubbing_text(seg)
+    if not cand_text:
+        raise ValueError(f"Segment #{seg.id} has no text to synthesize.")
+
+    cand_wav = voices_dir / f"cand_seg_{seg.id}_{int(time.time() * 1000) % 100000}.wav"
+    if res.selected_engine == "voxcpm2":
+        _, engine_used = _synthesize_with_voxcpm2(cand_text, spk, cand_wav, settings, tpl, resolution=res)
+    else:
+        _, engine_used = _synthesize_with_edge_tts(cand_text, spk, project.target_language, cand_wav, settings, tpl, seg=seg, resolution=res)
+
+    cand_dur = round(float(probe_audio_duration_exact(cand_wav)), 4)
+    # Remove any older unused candidate file for this segment
+    if seg.candidate_voice_audio_path and seg.candidate_voice_audio_path != str(cand_wav):
+        try:
+            old_c = Path(seg.candidate_voice_audio_path)
+            if old_c.exists() and old_c.parent.resolve() == voices_dir.resolve():
+                old_c.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    seg.candidate_voice_audio_path = str(cand_wav)
+    return {
+        "segment_id": seg.id,
+        "candidate_audio_path": str(cand_wav),
+        "candidate_filename": cand_wav.name,
+        "candidate_duration": cand_dur,
+        "current_duration": round(float(seg.voice_duration or 0.0), 4),
+        "has_current_audio": bool(seg.voice_audio_path and os.path.exists(seg.voice_audio_path)),
+        "has_previous_audio": bool(seg.previous_voice_audio_path and os.path.exists(seg.previous_voice_audio_path)),
+        "engine_used": engine_used,
+        "text_used": cand_text,
+    }
+
+
+def apply_candidate_segment_voice(
+    project: Project,
+    seg: Segment,
+    action: str = "replace",
+) -> dict[str, Any]:
+    """
+    Finalize a candidate voice preview:
+      - 'replace': backs up current voice_audio_path -> previous_voice_audio_path and promotes candidate!
+      - 'keep_current': discards candidate WAV and preserves current audio untouched!
+      - 'restore_previous': restores previous_voice_audio_path back as active voice!
+    """
+    import shutil
+
+    act = (action or "replace").strip().lower()
+    voices_dir = Path(project.project_dir) / "voices"
+    voices_dir.mkdir(parents=True, exist_ok=True)
+
+    if act == "keep_current":
+        if seg.candidate_voice_audio_path:
+            try:
+                Path(seg.candidate_voice_audio_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            seg.candidate_voice_audio_path = None
+        return {
+            "action": "keep_current",
+            "segment_id": seg.id,
+            "voice_audio_path": seg.voice_audio_path,
+            "voice_duration": seg.voice_duration,
+        }
+
+    if act == "restore_previous":
+        prev_p = Path(seg.previous_voice_audio_path) if seg.previous_voice_audio_path else None
+        if not prev_p or not prev_p.exists():
+            raise ValueError(f"Segment #{seg.id} has no previous voice audio to restore.")
+        restored_wav = voices_dir / f"seg_{seg.id}_restored_{int(time.time()) % 100000}.wav"
+        shutil.copyfile(prev_p, restored_wav)
+        dur = round(float(probe_audio_duration_exact(restored_wav)), 4)
+        seg.voice_audio_path = str(restored_wav)
+        seg.voice_duration = dur
+        seg.autofit_audio_path = None
+        seg.autofit_adjusted_duration = dur
+        seg.autofit_applied_speed = 1.0
+        seg.actual_playback_speed = 1.0
+        seg.status = "voiced"
+        return {
+            "action": "restore_previous",
+            "segment_id": seg.id,
+            "voice_audio_path": str(restored_wav),
+            "voice_duration": dur,
+        }
+
+    # act == "replace"
+    cand_p = Path(seg.candidate_voice_audio_path) if seg.candidate_voice_audio_path else None
+    if not cand_p or not cand_p.exists():
+        raise ValueError(f"Segment #{seg.id} has no preview candidate audio to apply.")
+
+    # Save backup of current voice before replacing
+    if seg.voice_audio_path and os.path.exists(seg.voice_audio_path):
+        prev_bak = voices_dir / f"prev_seg_{seg.id}.wav"
+        try:
+            shutil.copyfile(seg.voice_audio_path, prev_bak)
+            seg.previous_voice_audio_path = str(prev_bak)
+        except Exception:
+            pass
+
+    promoted_wav = voices_dir / f"seg_{seg.id}_approved_{int(time.time()) % 100000}.wav"
+    shutil.move(str(cand_p), str(promoted_wav))
+    dur = round(float(probe_audio_duration_exact(promoted_wav)), 4)
+    seg.voice_audio_path = str(promoted_wav)
+    seg.voice_duration = dur
+    seg.candidate_voice_audio_path = None
+    seg.autofit_audio_path = None
+    seg.autofit_adjusted_duration = dur
+    seg.autofit_applied_speed = 1.0
+    seg.actual_playback_speed = 1.0
+    seg.voice_approved = True
+    seg.status = "voiced"
+    seg.error_message = None
+    return {
+        "action": "replace",
+        "segment_id": seg.id,
+        "voice_audio_path": str(promoted_wav),
+        "previous_voice_audio_path": seg.previous_voice_audio_path,
+        "voice_duration": dur,
+    }
+
+
+def clear_selected_voice_cache(
+    project: Project,
+    segment_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """
+    Clear generated voice & autofit WAV cache ONLY for selected segments (or all when segment_ids is None).
+    Never deletes original video, transcript, translation, or unselected segments!
+    """
+    id_set = set(int(x) for x in segment_ids) if segment_ids else None
+    cleared_ids: list[int] = []
+    removed_files = 0
+    freed_bytes = 0
+
+    for seg in project.segments:
+        if id_set is not None and seg.id not in id_set:
+            continue
+        for attr in ("voice_audio_path", "autofit_audio_path", "candidate_voice_audio_path"):
+            p_str = getattr(seg, attr, None)
+            if p_str and os.path.exists(p_str):
+                try:
+                    freed_bytes += os.path.getsize(p_str)
+                    os.remove(p_str)
+                    removed_files += 1
+                except OSError:
+                    pass
+            setattr(seg, attr, None)
+        seg.voice_duration = 0.0
+        seg.autofit_adjusted_duration = 0.0
+        seg.autofit_applied_speed = 1.0
+        seg.actual_playback_speed = 1.0
+        seg.cache_key = ""
+        seg.voice_cache_key = ""
+        seg.autofit_text_hash = ""
+        seg.voice_approved = False
+        if seg.status in ("voiced", "error"):
+            seg.status = "translated" if (seg.translated_text or "").strip() else "transcribed"
+        cleared_ids.append(seg.id)
+
+    return {
+        "cleared_segment_ids": cleared_ids,
+        "cleared_count": len(cleared_ids),
+        "removed_files": removed_files,
+        "freed_bytes": freed_bytes,
+    }
+
+
+def regenerate_failed_segments(
+    project: Project,
+    settings: AppSettings,
+    templates_map: dict[str, VoiceTemplate],
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> dict[str, Any]:
+    """Regenerate ONLY failed or missing-audio segments, preserving all valid voices."""
+    failed = [
+        s for s in project.segments
+        if s.status == "error" or not (s.voice_audio_path and os.path.exists(s.voice_audio_path) and os.path.getsize(s.voice_audio_path) > 128)
+    ]
+    if not failed:
+        return {"targeted": 0, "recovered": 0, "still_failed": 0}
+
+    voices_dir = Path(project.project_dir) / "voices"
+    single_spk = (
+        build_speaker_from_character(
+            project.single_voice_character_id,
+            voice_engine=project.default_tts_engine or settings.default_tts_engine or "edge_tts",
+            fallback_lang=project.target_language,
+        )
+        if project.voice_mode == "single"
+        else None
+    )
+    _, summary = synthesize_all_segments(
+        failed,
+        project.speakers,
+        project.target_language,
+        voices_dir,
+        settings,
+        templates_map,
+        only_missing=False,
+        voice_mode=project.voice_mode,
+        single_voice_speaker=single_spk,
+        progress_cb=progress_cb,
+        project=project,
+        force_rebuild=True,
+    )
+    recovered = sum(1 for s in failed if s.status == "voiced" and s.voice_audio_path and os.path.exists(s.voice_audio_path))
+    return {
+        "targeted": len(failed),
+        "recovered": recovered,
+        "still_failed": len(failed) - recovered,
+        "summary": summary,
     }

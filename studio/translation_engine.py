@@ -37,6 +37,8 @@ from studio.khmer_localizer import (
     CONTEXTUAL_EN_IDIOM_REPLACEMENTS,
     CONTEXTUAL_ZH_IDIOM_REPLACEMENTS,
     auto_detect_translation_style,
+    compress_khmer_for_dubbing,
+    estimate_spoken_duration_sec,
     localize_khmer_numbers_and_units,
     resolve_contextual_khmer_idiom,
     run_translation_qa,
@@ -1308,9 +1310,15 @@ def translate_segments(
     # Final emotion pass combining original + translated cues
     emo_counts = analyze_segments_emotions(segments)
 
-    # 9-Point Translation QA & Alternative Generation for EVERY segment (Part 1 Sec 5)
+    # 9-Point Translation QA, Alternative Generation & Dual Full/Shortened Khmer Dubbing (Part 1 + Sec 5)
     qa_warn_total = 0
     qa_scores: list[int] = []
+    ordered_segs = sorted(segments, key=lambda s: (s.start, s.id))
+    next_start_map: dict[int, float] = {}
+    for idx_o, s_o in enumerate(ordered_segs):
+        nxt_s = ordered_segs[idx_o + 1].start if idx_o + 1 < len(ordered_segs) else (s_o.end + 1.5)
+        next_start_map[s_o.id] = max(s_o.end - s_o.start, nxt_s - s_o.start - 0.08)
+
     for seg in segments:
         spk = speakers_map.get(seg.speaker_id)
         g = spk.gender if spk else "uncertain"
@@ -1326,6 +1334,30 @@ def translate_segments(
         seg.translation_qa_warnings = qa["warnings"]
         if not seg.alternative_translation or not (respect_user_edits and seg.user_edited_trans):
             seg.alternative_translation = qa["alternative"]
+
+        # Dual Full vs Shortened Dubbing Translation (NEVER modifies original_text!)
+        if seg.translated_text.strip():
+            seg.full_translation = seg.translated_text
+            avail_w = next_start_map.get(seg.id, max(0.4, seg.end - seg.start))
+            if tgt_code == "km":
+                comp = compress_khmer_for_dubbing(
+                    seg.full_translation,
+                    orig_text=seg.original_text,
+                    available_sec=avail_w,
+                    numeral_style=eff_numeral_style,
+                    settings=settings,
+                )
+                seg.shortened_dubbing_translation = comp["shortened_dubbing_translation"]
+                seg.est_full_speech_sec = comp["est_full_sec"]
+                seg.est_short_speech_sec = comp["est_short_sec"]
+                if not seg.user_edited_trans and comp["safe_to_shorten"] and comp["est_full_sec"] > avail_w * 1.12:
+                    seg.use_shortened_for_dub = True
+            else:
+                seg.est_full_speech_sec = estimate_spoken_duration_sec(seg.full_translation, tgt_code)
+                if not seg.shortened_dubbing_translation:
+                    seg.shortened_dubbing_translation = seg.full_translation
+                    seg.est_short_speech_sec = seg.est_full_speech_sec
+
         qa_scores.append(qa["score"])
         qa_warn_total += len(qa["warnings"])
 
@@ -1482,4 +1514,363 @@ def suggest_concise_rewrite(
         "suggestion": cand,
         "method": "spoken_condensation (configure LLM in Settings for AI rewrite)",
         "changed": cand != current,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Translation Verify -> Repair -> 5-Level Fallback (Section 4 of Master Prompt)
+# ---------------------------------------------------------------------------
+def _apply_deterministic_khmer_fixes(
+    text: str,
+    orig_text: str,
+    speaker_gender: str,
+    style_key: str,
+    numeral_style: str,
+) -> str:
+    """Fix deterministic Khmer QA defects (gender particles, zero-width chars, number localization, formal prefix)."""
+    t = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", (text or "")).strip()
+    if not t:
+        return t
+    if speaker_gender == "female":
+        t = re.sub(r"(^|\s)បាទ(?=[,\s!?.។]|$)", r"\1ចាស", t)
+    elif speaker_gender == "male":
+        t = re.sub(r"(^|\s)ចាស(?=[,\s!?.។]|$)", r"\1បាទ", t)
+    if style_key in ("natural", "casual", "movie_dubbing", "emotional") and t.startswith("តើ") and len(t) <= 45:
+        t = re.sub(r"^តើ\s*", "", t).strip()
+    t = localize_khmer_numbers_and_units(t, orig_text=orig_text, numeral_style=numeral_style)
+    return t
+
+
+def _split_source_into_clauses(text: str) -> list[str]:
+    """Split a long/complex source sentence cleanly into natural clauses for Level-3 fallback translation."""
+    t = (text or "").strip()
+    if not t:
+        return []
+    parts = re.split(r"(?<=[,，;；.!?。！？])\s*", t)
+    cleaned = [p.strip() for p in parts if p and p.strip()]
+    if len(cleaned) <= 1 and len(t) > 65:
+        words = t.split()
+        mid = len(words) // 2
+        if mid > 2:
+            return [" ".join(words[:mid]).strip(), " ".join(words[mid:]).strip()]
+    return cleaned
+
+
+def verify_and_repair_translations(
+    segments: list[Segment],
+    speakers: list[SpeakerProfile],
+    source_language: str,
+    target_language: str,
+    style_key: str,
+    glossary: dict[str, str],
+    settings: AppSettings,
+    numeral_style: str = "khmer",
+    story_context: str = "",
+    project_id: str = "",
+    project_dir: str | Path | None = None,
+    segment_ids: list[int] | None = None,
+    auto_compress_khmer: bool = True,
+    respect_user_edits: bool = True,
+) -> dict[str, Any]:
+    """
+    Automated Translation Verify -> Repair -> 5-Level Fallback Engine:
+      Workflow: Original Transcript -> Verify (9-pt QA) -> Detect Errors -> Repair -> Retry with Fallback -> Score Guard -> Approve/Flag
+      5-Level Fallback Chain:
+        L1. Deterministic QA repair (gender particles, numbers, idiom check) + Expanded surrounding context retry (±3 lines)
+        L2. Alternative configured engine (LLM <-> GTX <-> MyMemory)
+        L3. Simplified clause-by-clause translation & reassembly
+        L4. Quality-Score Guard — NEVER replaces a valid translation with a lower-scoring candidate!
+        L5. Mark unresolved segments `needs_review = True` for manual review
+      Also updates dual Full vs Shortened Dubbing Translation for every checked Khmer segment!
+    """
+    if not segments:
+        return {
+            "checked": 0,
+            "repaired": 0,
+            "unchanged": 0,
+            "skipped_edited": 0,
+            "unresolved_ids": [],
+            "avg_score_before": 100.0,
+            "avg_score_after": 100.0,
+            "compressed_count": 0,
+            "details": [],
+        }
+
+    src_info = LANGUAGES.get(source_language, LANGUAGES["auto"])
+    tgt_info = LANGUAGES.get(target_language, LANGUAGES["km"])
+    src_code = str(src_info["translator"])
+    tgt_code = str(tgt_info["translator"])
+    src_label = str(src_info["label"])
+    tgt_label = str(tgt_info["label"])
+    eff_num = (numeral_style or getattr(settings, "khmer_numeral_style", "khmer") or "khmer").lower()
+
+    speakers_map = {s.speaker_id: s for s in (speakers or [])}
+    ordered = sorted(segments, key=lambda s: (s.start, s.id))
+    pos_map = {s.id: i for i, s in enumerate(ordered)}
+    id_filter = set(int(x) for x in segment_ids) if segment_ids else None
+
+    next_start_map: dict[int, float] = {}
+    for idx_o, s_o in enumerate(ordered):
+        nxt_s = ordered[idx_o + 1].start if idx_o + 1 < len(ordered) else (s_o.end + 1.5)
+        next_start_map[s_o.id] = max(s_o.end - s_o.start, nxt_s - s_o.start - 0.08)
+
+    checked = 0
+    repaired = 0
+    unchanged = 0
+    skipped_edited = 0
+    compressed_count = 0
+    unresolved_ids: list[int] = []
+    scores_before: list[int] = []
+    scores_after: list[int] = []
+    details: list[dict[str, Any]] = []
+
+    mm_map = {
+        "auto": "autodetect",
+        "km": "km-KH",
+        "en": "en-US",
+        "zh-CN": "zh-CN",
+        "zh-TW": "zh-TW",
+        "th": "th-TH",
+        "vi": "vi-VN",
+        "ja": "ja-JP",
+        "ko": "ko-KR",
+    }
+
+    def _eval_candidate(seg: Segment, cand_text: str, gender: str) -> tuple[str, dict[str, Any]]:
+        clean_c = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", (cand_text or "")).strip()
+        if not clean_c:
+            return "", {"score": 0, "warnings": ["Empty candidate"], "accuracy_warnings": ["Empty"], "khmer_warnings": [], "number_warnings": [], "alternative": ""}
+        old_val = seg.translated_text
+        seg.translated_text = clean_c
+        qa_res = run_translation_qa(
+            seg,
+            target_language=tgt_code,
+            style_key=style_key,
+            speaker_gender=gender,
+            numeral_style=eff_num,
+            glossary=glossary,
+        )
+        seg.translated_text = old_val
+        return clean_c, qa_res
+
+    for seg in ordered:
+        if id_filter is not None and seg.id not in id_filter:
+            continue
+        checked += 1
+        spk = speakers_map.get(seg.speaker_id)
+        gender = spk.gender if spk else "uncertain"
+
+        orig_qa = run_translation_qa(
+            seg,
+            target_language=tgt_code,
+            style_key=style_key,
+            speaker_gender=gender,
+            numeral_style=eff_num,
+            glossary=glossary,
+        )
+        best_text = (seg.translated_text or "").strip()
+        best_qa = orig_qa
+        scores_before.append(orig_qa["score"])
+
+        # Detect duplicate with immediately preceding segment (only when original texts differ!)
+        idx_p = pos_map.get(seg.id, 0)
+        is_dup_error = False
+        if idx_p > 0 and best_text:
+            prev_s = ordered[idx_p - 1]
+            if (prev_s.translated_text or "").strip() == best_text and (prev_s.original_text or "").strip().lower() != (seg.original_text or "").strip().lower():
+                is_dup_error = True
+                if "Duplicated adjacent translation." not in best_qa["warnings"]:
+                    best_qa["warnings"].append("Duplicated adjacent translation.")
+                    best_qa["score"] = max(0, best_qa["score"] - 20)
+
+        needs_repair = bool(best_qa["score"] < 92 or best_qa["warnings"] or is_dup_error or not best_text)
+        applied_level = "none"
+
+        if needs_repair and respect_user_edits and seg.user_edited_trans and best_text:
+            skipped_edited += 1
+        elif needs_repair:
+            # --- LEVEL 1A: Deterministic Khmer QA & Contextual Idiom Repair ---
+            if tgt_code == "km":
+                prev_txt = ordered[idx_p - 1].original_text if idx_p > 0 else ""
+                next_txt = ordered[idx_p + 1].original_text if idx_p + 1 < len(ordered) else ""
+                idiom_hit = resolve_contextual_khmer_idiom(
+                    seg.original_text,
+                    prev_text=prev_txt,
+                    next_text=next_txt,
+                    emotion=getattr(seg, "emotion", "neutral") or "neutral",
+                    style_key=style_key,
+                )
+                if idiom_hit:
+                    c_txt, c_qa = _eval_candidate(seg, idiom_hit, gender)
+                    if c_qa["score"] > best_qa["score"] or (not best_text and c_txt):
+                        best_text, best_qa, applied_level = c_txt, c_qa, "L1_contextual_idiom"
+
+                if best_text and best_qa["score"] < 95:
+                    fixed = _apply_deterministic_khmer_fixes(best_text, seg.original_text, gender, style_key, eff_num)
+                    if fixed != best_text:
+                        c_txt, c_qa = _eval_candidate(seg, fixed, gender)
+                        if c_qa["score"] > best_qa["score"]:
+                            best_text, best_qa, applied_level = c_txt, c_qa, "L1_deterministic_qa_fix"
+
+            # --- LEVEL 1B: Expanded Surrounding Context Retry (±3 lines) ---
+            if best_qa["score"] < 90:
+                prev_ctx = ordered[max(0, idx_p - 3) : idx_p]
+                next_ctx = ordered[idx_p + 1 : min(len(ordered), idx_p + 4)]
+                try:
+                    if settings.translation_provider in ("openai_compatible", "ollama"):
+                        mapped = _translate_batch_via_llm(
+                            [seg], speakers_map, src_label, tgt_label, tgt_code, style_key, glossary, settings, prev_ctx, next_context=next_ctx, story_context=story_context
+                        )
+                        cand = mapped.get(seg.id, "")
+                    else:
+                        mapped, _ = _translate_batch_smart_free(
+                            [seg], speakers_map, "auto" if src_code == "auto" else src_code, tgt_code, style_key, glossary, numeral_style=eff_num, all_segments=ordered
+                        )
+                        cand = mapped.get(seg.id, "")
+                    if cand:
+                        if tgt_code == "km":
+                            cand = _apply_deterministic_khmer_fixes(cand, seg.original_text, gender, style_key, eff_num)
+                        c_txt, c_qa = _eval_candidate(seg, cand, gender)
+                        if c_qa["score"] > best_qa["score"] or (not best_text and c_txt):
+                            best_text, best_qa, applied_level = c_txt, c_qa, "L1_expanded_context"
+                except Exception as exc:
+                    log.debug("Verify-repair L1 context retry seg #%d skipped: %s", seg.id, exc)
+
+            # --- LEVEL 2: Alternative Engine Fallback (LLM <-> GTX <-> MyMemory) ---
+            if best_qa["score"] < 85:
+                try:
+                    alt_cand = ""
+                    if settings.translation_provider in ("openai_compatible", "ollama"):
+                        mapped, _ = _translate_batch_smart_free(
+                            [seg], speakers_map, "auto", tgt_code, style_key, glossary, numeral_style=eff_num, all_segments=ordered
+                        )
+                        alt_cand = mapped.get(seg.id, "")
+                    else:
+                        mm_src = mm_map.get(src_code, "en-US" if re.search(r"[A-Za-z]", seg.original_text) else "zh-CN")
+                        mm_tgt = mm_map.get(tgt_code, tgt_code)
+                        if mm_src != "autodetect":
+                            mm = MyMemoryTranslator(source=mm_src, target=mm_tgt)
+                            raw_mm = mm.translate(seg.original_text)
+                            if raw_mm and raw_mm.strip():
+                                alt_cand = _naturalize_translation(
+                                    raw_mm,
+                                    orig_text=seg.original_text,
+                                    tgt_code=tgt_code,
+                                    style_key=style_key,
+                                    speaker_gender=gender,
+                                    duration_sec=max(0.3, seg.end - seg.start),
+                                    numeral_style=eff_num,
+                                )
+                    if alt_cand:
+                        if tgt_code == "km":
+                            alt_cand = _apply_deterministic_khmer_fixes(alt_cand, seg.original_text, gender, style_key, eff_num)
+                        c_txt, c_qa = _eval_candidate(seg, alt_cand, gender)
+                        if c_qa["score"] > best_qa["score"] or (not best_text and c_txt):
+                            best_text, best_qa, applied_level = c_txt, c_qa, "L2_alt_engine"
+                except Exception as exc:
+                    log.debug("Verify-repair L2 alt engine seg #%d skipped: %s", seg.id, exc)
+
+            # --- LEVEL 3: Simplified Clause-by-Clause Translation ---
+            if best_qa["score"] < 82:
+                clauses = _split_source_into_clauses(seg.original_text)
+                if len(clauses) >= 2:
+                    try:
+                        tr_clauses: list[str] = []
+                        for cl in clauses:
+                            norm_cl = _preprocess_source_for_natural_mt(cl, style_key)
+                            p_cl, tok_cl = _protect_glossary(norm_cl, glossary)
+                            raw_cl = _gtx_translate_text(p_cl, "auto", tgt_code)
+                            if raw_cl and raw_cl.strip():
+                                tr_clauses.append(_restore_glossary(raw_cl.strip(), tok_cl))
+                        if tr_clauses:
+                            joined_cl = " ".join(tr_clauses)
+                            nat_cl = _naturalize_translation(
+                                joined_cl,
+                                orig_text=seg.original_text,
+                                tgt_code=tgt_code,
+                                style_key=style_key,
+                                speaker_gender=gender,
+                                duration_sec=max(0.3, seg.end - seg.start),
+                                numeral_style=eff_num,
+                            )
+                            if tgt_code == "km":
+                                nat_cl = _apply_deterministic_khmer_fixes(nat_cl, seg.original_text, gender, style_key, eff_num)
+                            c_txt, c_qa = _eval_candidate(seg, nat_cl, gender)
+                            if c_qa["score"] > best_qa["score"] or (not best_text and c_txt):
+                                best_text, best_qa, applied_level = c_txt, c_qa, "L3_clause_split"
+                    except Exception as exc:
+                        log.debug("Verify-repair L3 clause split seg #%d skipped: %s", seg.id, exc)
+
+            # --- LEVEL 4: Quality-Score Guard (ONLY apply if strictly improved or filled missing!) ---
+            if best_text and (best_text != (seg.translated_text or "").strip()) and (best_qa["score"] > orig_qa["score"] or not (seg.translated_text or "").strip()):
+                prev_t = (seg.translated_text or "").strip()
+                if prev_t:
+                    hist = list(getattr(seg, "translation_history", []) or [])
+                    if not hist or hist[-1] != prev_t:
+                        hist.append(prev_t)
+                        seg.translation_history = hist[-8:]
+                seg.translated_text = best_text
+                seg.status = "translated"
+                repaired += 1
+            else:
+                unchanged += 1
+
+            # --- LEVEL 5: Mark Unresolved for Manual Review ---
+            if best_qa["score"] < 82 or bool(best_qa.get("accuracy_warnings")):
+                seg.needs_review = True
+                unresolved_ids.append(seg.id)
+        else:
+            unchanged += 1
+
+        seg.translation_qa_score = best_qa["score"]
+        seg.translation_qa_warnings = best_qa["warnings"]
+        if best_qa.get("alternative"):
+            seg.alternative_translation = best_qa["alternative"]
+        scores_after.append(best_qa["score"])
+
+        # Always keep dual Full vs Shortened Dubbing Translation synchronized (NEVER touches original_text!)
+        if seg.translated_text.strip():
+            seg.full_translation = seg.translated_text
+            avail_w = next_start_map.get(seg.id, max(0.4, seg.end - seg.start))
+            if tgt_code == "km":
+                comp = compress_khmer_for_dubbing(
+                    seg.full_translation,
+                    orig_text=seg.original_text,
+                    available_sec=avail_w,
+                    numeral_style=eff_num,
+                    settings=settings,
+                )
+                seg.shortened_dubbing_translation = comp["shortened_dubbing_translation"]
+                seg.est_full_speech_sec = comp["est_full_sec"]
+                seg.est_short_speech_sec = comp["est_short_sec"]
+                if comp["changed"]:
+                    compressed_count += 1
+                if auto_compress_khmer and not seg.user_edited_trans and comp["safe_to_shorten"] and comp["est_full_sec"] > avail_w * 1.12:
+                    seg.use_shortened_for_dub = True
+            else:
+                seg.est_full_speech_sec = estimate_spoken_duration_sec(seg.full_translation, tgt_code)
+                if not seg.shortened_dubbing_translation:
+                    seg.shortened_dubbing_translation = seg.full_translation
+                    seg.est_short_speech_sec = seg.est_full_speech_sec
+
+        if applied_level != "none" or seg.id in unresolved_ids:
+            details.append({
+                "segment_id": seg.id,
+                "score_before": orig_qa["score"],
+                "score_after": best_qa["score"],
+                "fallback_level": applied_level,
+                "unresolved": seg.id in unresolved_ids,
+                "warnings": best_qa["warnings"],
+            })
+
+    return {
+        "checked": checked,
+        "repaired": repaired,
+        "unchanged": unchanged,
+        "skipped_edited": skipped_edited,
+        "unresolved_ids": unresolved_ids,
+        "avg_score_before": round(sum(scores_before) / max(1, len(scores_before)), 1),
+        "avg_score_after": round(sum(scores_after) / max(1, len(scores_after)), 1),
+        "compressed_count": compressed_count,
+        "details": details[:100],
     }

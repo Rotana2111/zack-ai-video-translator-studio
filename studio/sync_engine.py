@@ -194,33 +194,82 @@ def _probe_audio_duration(path: str | Path) -> float:
         return 0.0
 
 
-def _build_ducking_envelope(dub_track: np.ndarray, sr: int, duck_strength: float = 0.45) -> np.ndarray:
+def _build_ducking_envelope(
+    dub_track: np.ndarray,
+    sr: int,
+    duck_strength: float = 0.45,
+    attack_ms: int = 120,
+    release_ms: int = 340,
+    fade_ms: int = 180,
+    speech_intervals: list[tuple[float, float]] | None = None,
+) -> np.ndarray:
     """
-    Build a smooth gain envelope (1.0 when silent, down to 1 - duck_strength during dubbed speech)
-    using 180ms attack/release smoothing so BGM/Original vocals breathe naturally around dialogue.
+    Studio-grade asymmetric attack/release automatic audio ducking envelope:
+      - Combines BOTH actual dubbed-voice RMS energy (VAD) AND speech segment timestamps
+      - Fast smooth attack (duck_attack_ms) before speech starts so dialogue cuts through cleanly
+      - Smooth release + hold (duck_release_ms + fade_ms) after speech ends to prevent pumping!
+      - Returns gain curve in [1 - duck_strength .. 1.0] (1.0 when silent, ducked smoothly during speech).
     """
-    strength = max(0.0, min(0.80, float(duck_strength)))
-    if strength <= 0.01 or len(dub_track) == 0:
-        return np.ones(len(dub_track), dtype=np.float32)
+    strength = max(0.0, min(0.88, float(duck_strength)))
+    n_tot = len(dub_track)
+    if strength <= 0.01 or n_tot == 0:
+        return np.ones(n_tot, dtype=np.float32)
 
-    # Frame-level RMS activity at 20ms hop for fast smooth envelope computation
-    hop = max(1, int(sr * 0.02))
-    n_frames = max(1, (len(dub_track) + hop - 1) // hop)
-    padded = np.pad(dub_track, (0, n_frames * hop - len(dub_track)))
+    hop_sec = 0.01  # 10ms envelope resolution (smooth & ultra-low memory)
+    hop = max(1, int(sr * hop_sec))
+    n_frames = max(1, (n_tot + hop - 1) // hop)
+    padded = np.pad(dub_track, (0, n_frames * hop - n_tot))
     frames = padded.reshape(n_frames, hop)
-    frame_rms = np.sqrt(np.mean(frames**2, axis=1))
-    active = (frame_rms > 0.012).astype(np.float32)
+    frame_rms = np.sqrt(np.mean(frames**2, axis=1) + 1e-12)
+    active = (frame_rms > 0.011).astype(np.float32)
 
-    # Smooth over ~240ms window (12 frames) with raised-cosine kernel
-    win = 13
-    kernel = np.hanning(win + 2)[1:-1].astype(np.float32)
-    kernel /= float(np.sum(kernel))
-    smooth_active = np.convolve(active, kernel, mode="same")
-    smooth_active = np.clip(smooth_active * 1.25, 0.0, 1.0)
+    # Combine with explicit speech intervals (with short lookahead so attack begins slightly before first consonant!)
+    lookahead_fr = max(1, int(round(max(20, min(300, attack_ms)) * 0.45 / 10.0)))
+    if speech_intervals:
+        for s_t, e_t in speech_intervals:
+            f0 = max(0, int(round(s_t / hop_sec)) - lookahead_fr)
+            f1 = min(n_frames, int(round(e_t / hop_sec)) + 2)
+            if f1 > f0:
+                active[f0:f1] = np.maximum(active[f0:f1], 0.92)
 
-    gain_frames = (1.0 - (smooth_active * strength)).astype(np.float32)
-    # O(N) low-memory float32 upsample (avoids 650MB+ float64 np.interp arrays on 1-hour videos!)
-    return np.repeat(gain_frames, hop)[: len(dub_track)].astype(np.float32)
+    # Bridge tiny micro-pauses (<160ms) between consecutive words so BGM never pumps rapidly!
+    hold_fr = max(4, int(round(max(60, min(400, fade_ms)) / 10.0)))
+    i = 0
+    while i < n_frames:
+        if active[i] < 0.25:
+            j = i
+            while j < n_frames and active[j] < 0.25:
+                j += 1
+            if i > 0 and j < n_frames and (j - i) <= hold_fr:
+                active[i:j] = 0.90
+            i = j
+        else:
+            i += 1
+
+    # True asymmetric 1-pole attack / release smoother (zero sudden jumps, zero audio pumping!)
+    att_tau = max(0.02, min(1.0, float(attack_ms) / 1000.0))
+    rel_tau = max(0.04, min(2.0, float(release_ms) / 1000.0))
+    alpha_att = 1.0 - float(np.exp(-hop_sec / att_tau))
+    alpha_rel = 1.0 - float(np.exp(-hop_sec / rel_tau))
+
+    env = np.zeros(n_frames, dtype=np.float32)
+    cur = 0.0
+    for k in range(n_frames):
+        tgt = float(active[k])
+        if tgt > cur:
+            cur += alpha_att * (tgt - cur)
+        else:
+            cur += alpha_rel * (tgt - cur)
+        env[k] = cur
+
+    # Final raised-cosine polish over fade_ms (capped cleanly)
+    f_win = max(3, min(31, int(round(max(30, min(300, fade_ms)) / 15.0)) | 1))
+    kern = np.hanning(f_win + 2)[1:-1].astype(np.float32)
+    kern /= float(np.sum(kern))
+    env = np.clip(np.convolve(env, kern, mode="same"), 0.0, 1.0)
+
+    gain_frames = (1.0 - (env * strength)).astype(np.float32)
+    return np.repeat(gain_frames, hop)[:n_tot].astype(np.float32)
 
 
 def build_synchronized_mix(
@@ -735,12 +784,46 @@ def build_synchronized_mix(
                 else:
                     voc_gain = min(max(0.0, voc_gain), 0.45)
 
-    # Smooth background ducking while translated voice speaks (always active in Auto Smart Mixing!)
+    # Smooth asymmetric attack/release background ducking while translated voice speaks
+    # (honors duck_manual_override=True so manual volume override disables auto-ducking cleanly!)
     auto_mix = (mix_settings.mixing_mode or "auto") == "auto"
-    if (mix_settings.auto_duck_background or auto_mix) and use_dub and placed_count > 0:
-        duck_env = _build_ducking_envelope(dub_track, sample_rate, mix_settings.duck_strength)
+    manual_duck_override = bool(getattr(mix_settings, "duck_manual_override", False))
+    duck_active = (not manual_duck_override) and (mix_settings.auto_duck_background or auto_mix) and use_dub and placed_count > 0
+    if duck_active:
+        rel_intervals = [
+            (max(0.0, float(r["audio_start"]) - win_start), max(0.0, float(r["audio_end"]) - win_start))
+            for r in timeline_schedule
+            if float(r["audio_end"]) > win_start and float(r["audio_start"]) < win_end
+        ]
+        att_ms = int(getattr(mix_settings, "duck_attack_ms", 120) or 120)
+        rel_ms = int(getattr(mix_settings, "duck_release_ms", 340) or 340)
+        fade_ms = int(getattr(mix_settings, "duck_fade_ms", 180) or 180)
+        duck_env = _build_ducking_envelope(
+            dub_track,
+            sample_rate,
+            duck_strength=mix_settings.duck_strength,
+            attack_ms=att_ms,
+            release_ms=rel_ms,
+            fade_ms=fade_ms,
+            speech_intervals=rel_intervals,
+        )
+        sfx_duck_str = max(0.0, min(0.75, float(getattr(mix_settings, "duck_sfx_strength", 0.25) or 0.25)))
+        sfx_duck_env = (
+            _build_ducking_envelope(
+                dub_track,
+                sample_rate,
+                duck_strength=sfx_duck_str,
+                attack_ms=att_ms,
+                release_ms=rel_ms,
+                fade_ms=fade_ms,
+                speech_intervals=rel_intervals,
+            )
+            if sfx_duck_str > 0.01
+            else np.ones(total_samples, dtype=np.float32)
+        )
     else:
         duck_env = np.ones(total_samples, dtype=np.float32)
+        sfx_duck_env = np.ones(total_samples, dtype=np.float32)
 
     # Lazy fallback load if a track turned out needed after placed_count == 0
     if use_orig and len(orig_arr) == 0:
@@ -783,7 +866,8 @@ def build_synchronized_mix(
             pk_bgm = max(pk_bgm, float(np.max(np.abs(seg_c))))
             acc += seg_c
         if use_sfx and len(sfx_arr) >= c1:
-            seg_c = sfx_arr[c0:c1] * (sfx_gain * (1.0 - (1.0 - d_env) * 0.35))
+            # Gentle SFX ducking protects important transient sound effects while reducing unnecessary overlap!
+            seg_c = sfx_arr[c0:c1] * (sfx_gain * sfx_duck_env[c0:c1])
             pk_sfx = max(pk_sfx, float(np.max(np.abs(seg_c))))
             acc += seg_c
         if use_amb and len(amb_arr) >= c1:

@@ -421,3 +421,168 @@ def delete_voice_template(template_id: str) -> bool:
             pass
     _atomic_write_json(_templates_index_path(), [t.model_dump() for t in kept])
     return True
+
+
+# ---------------------------------------------------------------------------
+# Project Safety, Versioned Checkpoints, Crash Recovery & Backup/Restore (Sec 10)
+# ---------------------------------------------------------------------------
+def _checkpoints_dir(project_dir: str | Path) -> Path:
+    d = Path(project_dir) / "project_data" / "checkpoints"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def save_project_checkpoint(project: Project, label: str = "auto", max_keep: int = 25) -> dict[str, Any]:
+    """
+    Save an atomic versioned project checkpoint under `project_data/checkpoints/`.
+    Preserves full segments, speakers, mix settings, episode queue state & sync metadata.
+    """
+    import time as _time
+
+    cp_dir = _checkpoints_dir(project.project_dir)
+    safe_lbl = re.sub(r"[^A-Za-z0-9_\-]+", "_", (label or "auto").strip())[:24] or "auto"
+    stamp = _time.strftime("%Y%m%d_%H%M%S")
+    cp_id = f"cp_{stamp}_{safe_lbl}_{uuid.uuid4().hex[:6]}"
+    cp_path = cp_dir / f"{cp_id}.json"
+
+    payload = {
+        "checkpoint_id": cp_id,
+        "label": safe_lbl,
+        "created_at": utc_now_iso(),
+        "project": project.model_dump(),
+    }
+    _atomic_write_json(cp_path, payload)
+
+    # Trim oldest checkpoints beyond max_keep
+    all_cps = sorted(cp_dir.glob("cp_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old_cp in all_cps[max_keep:]:
+        try:
+            old_cp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    voiced_n = sum(1 for s in project.segments if s.voice_audio_path and os.path.exists(s.voice_audio_path))
+    return {
+        "checkpoint_id": cp_id,
+        "label": safe_lbl,
+        "created_at": payload["created_at"],
+        "status": project.status,
+        "last_completed_stage": project.last_completed_stage,
+        "segment_count": len(project.segments),
+        "speaker_count": len(project.speakers),
+        "voiced_count": voiced_n,
+        "size_bytes": cp_path.stat().st_size if cp_path.exists() else 0,
+    }
+
+
+def list_project_checkpoints(project: Project) -> list[dict[str, Any]]:
+    cp_dir = _checkpoints_dir(project.project_dir)
+    out: list[dict[str, Any]] = []
+    for p in sorted(cp_dir.glob("cp_*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            proj_raw = raw.get("project") or {}
+            segs = proj_raw.get("segments") or []
+            voiced_n = sum(1 for s in segs if s.get("voice_audio_path"))
+            out.append({
+                "checkpoint_id": raw.get("checkpoint_id", p.stem),
+                "label": raw.get("label", "auto"),
+                "created_at": raw.get("created_at", ""),
+                "status": proj_raw.get("status", ""),
+                "last_completed_stage": proj_raw.get("last_completed_stage", ""),
+                "segment_count": len(segs),
+                "speaker_count": len(proj_raw.get("speakers") or []),
+                "voiced_count": voiced_n,
+                "size_bytes": p.stat().st_size,
+            })
+        except Exception as exc:
+            log.debug("Skipping unreadable checkpoint %s: %s", p.name, exc)
+    return out
+
+
+def restore_project_checkpoint(project_id: str, checkpoint_id: str) -> Project:
+    """
+    Restore a project cleanly from a saved checkpoint.
+    Saves a `pre_restore` safety checkpoint first and NEVER deletes the original source video!
+    """
+    cur_proj = load_project(project_id)
+    if not cur_proj:
+        raise ValueError(f"Project '{project_id}' not found.")
+    safe_cp = re.sub(r"[^A-Za-z0-9_\-]+", "", checkpoint_id or "")
+    cp_path = _checkpoints_dir(cur_proj.project_dir) / f"{safe_cp}.json"
+    if not cp_path.exists():
+        raise FileNotFoundError(f"Checkpoint '{checkpoint_id}' not found.")
+
+    # Safety backup of current state before rolling back
+    save_project_checkpoint(cur_proj, label="pre_restore")
+
+    with open(cp_path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    restored = Project.model_validate(raw.get("project") or raw)
+    restored.project_dir = cur_proj.project_dir
+    save_project(restored)
+    log.info("Restored project '%s' (%s) to checkpoint %s", restored.name, project_id, safe_cp)
+    return restored
+
+
+def detect_interrupted_projects() -> list[dict[str, Any]]:
+    """
+    Scan projects for incomplete or interrupted processing stages (crash recovery).
+    """
+    interrupted: list[dict[str, Any]] = []
+    if not PROJECTS_DIR.exists():
+        return interrupted
+    in_flight_statuses = {"processing", "extracting", "transcribing", "translating", "synthesizing", "rendering", "interrupted", "paused", "failed"}
+    for meta in list_projects():
+        proj = load_project(meta["id"])
+        if not proj:
+            continue
+        ep_interrupted = any(ep.status in ("processing", "paused", "failed") for ep in (proj.episodes or []))
+        if proj.status in in_flight_statuses or ep_interrupted:
+            cps = list_project_checkpoints(proj)
+            interrupted.append({
+                "project_id": proj.id,
+                "project_name": proj.name,
+                "status": proj.status,
+                "last_completed_stage": proj.last_completed_stage,
+                "updated_at": proj.updated_at,
+                "segment_count": len(proj.segments),
+                "has_checkpoints": len(cps) > 0,
+                "latest_checkpoint": cps[0] if cps else None,
+                "interrupted_episodes": sum(1 for ep in (proj.episodes or []) if ep.status in ("processing", "paused", "failed")),
+            })
+    return interrupted
+
+
+def export_project_backup_zip(project: Project) -> Path:
+    """
+    Create a compact portable ZIP backup of project metadata, transcription, translation,
+    subtitles, and checkpoints (excluding multi-GB source videos and replaceable temp files).
+    """
+    import time as _time
+    import zipfile
+
+    proj_dir = Path(project.project_dir)
+    backup_dir = proj_dir / "project_data" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = sanitize_folder_name(project.name)
+    stamp = _time.strftime("%Y%m%d_%H%M%S")
+    zip_path = backup_dir / f"{safe_name}_backup_{stamp}.zip"
+
+    include_dirs = ("project_data", "transcription", "translation", "subtitles", "source")
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for sub in include_dirs:
+            sub_dir = proj_dir / sub
+            if not sub_dir.exists():
+                continue
+            for p in sub_dir.rglob("*"):
+                if not p.is_file():
+                    continue
+                # Never recurse into backups folder or bundle large video files (> 25 MB)
+                if "backups" in p.parts:
+                    continue
+                if p.stat().st_size > 25 * 1024 * 1024:
+                    continue
+                zf.write(p, arcname=str(p.relative_to(proj_dir)))
+    return zip_path

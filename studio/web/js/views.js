@@ -770,7 +770,11 @@ window.StudioViews = (function () {
             ? `<button class="btn btn-sm btn-warn" id="sm-fill-missing" title="Generate only the ${totalMissingCnt} missing/failed voice line(s) without regenerating voiced clips">🔧 Fill Missing (${totalMissingCnt})</button>`
             : ""
         }
+        <button class="btn btn-sm" id="sm-regen-failed" title="Regenerate ONLY failed/missing voice lines">♻ Retry Failed</button>
+        <button class="btn btn-sm" id="sm-clear-vcache" title="Clear voice audio cache for selected or all segments">🧹 Clear Voice Cache</button>
         <button class="btn btn-sm" id="sm-open-lib">🎭 Voice Library</button>
+        <button class="btn btn-sm" id="sm-episodes-btn" title="Sequential Multi-Episode Queue (1 episode at a time with consistent character voices)">📺 Episodes${(p.episodes || []).length ? ` (${p.episodes.length})` : ""}</button>
+        <button class="btn btn-sm" id="sm-checkpoints-btn" title="Versioned Project Checkpoints, Crash Recovery &amp; Backup ZIP">💾 Checkpoints</button>
       </div>
 
       <div class="mode-pair">
@@ -1119,6 +1123,30 @@ window.StudioViews = (function () {
     `;
 
     document.getElementById("sm-open-lib").onclick = () => W().openVoiceLibraryDrawer();
+    document.getElementById("sm-episodes-btn")?.addEventListener("click", () => openEpisodeQueueModal());
+    document.getElementById("sm-checkpoints-btn")?.addEventListener("click", () => openCheckpointsModal());
+    document.getElementById("sm-regen-failed")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      A().toast("Regenerating failed/missing voice segments...", "info");
+      try {
+        const res = await A().api(`/api/projects/${p.id}/voices/regenerate-failed`, { method: "POST" });
+        A().state.project = res.project;
+        A().toast(`Targeted ${res.targeted}, recovered ${res.recovered}, still failed ${res.still_failed}.`, res.still_failed ? "warn" : "ok");
+        W().refreshVisiblePanels(["speaker_manager", "translation", "transcription"]);
+      } catch (err) { A().toast(err.message, "err"); }
+      finally { e.target.disabled = false; }
+    });
+    document.getElementById("sm-clear-vcache")?.addEventListener("click", async () => {
+      const selIds = state.checkedSegIds?.size ? Array.from(state.checkedSegIds) : null;
+      const msg = selIds ? `Clear cached voice audio for ${selIds.length} selected segment(s)?` : "Clear ALL generated voice cache for this project? (Transcript, translation & video are preserved.)";
+      if (!confirm(msg)) return;
+      try {
+        const res = await A().api(`/api/projects/${p.id}/voices/clear-selected-cache`, { method: "POST", body: { segment_ids: selIds } });
+        A().state.project = res.project;
+        A().toast(`Cleared ${res.cleared_count} segment voice cache (${res.removed_files} files).`, "ok");
+        W().refreshVisiblePanels(["speaker_manager", "translation", "transcription"]);
+      } catch (err) { A().toast(err.message, "err"); }
+    });
     document.getElementById("sc-analyze")?.addEventListener("click", async () => {
       const job = await A().api(`/api/projects/${p.id}/scenes/analyze`, { method: "POST" });
       A().trackJob(job);
@@ -1586,8 +1614,10 @@ window.StudioViews = (function () {
           <select id="tr-src" class="compact-select" title="Source Language (Auto or Manual)">${langOptions(p.source_language, true)}</select>
           <button class="btn btn-sm btn-primary" id="tr-go">${p.segments.length ? "🔄 Re-Transcribe" : "🎙 Transcribe"}</button>
           <button class="btn btn-sm" id="tr-reanalyze-audio" title="Classify Speech vs Background Music, Sound Effects, Noise &amp; Silence (Silero VAD + MIT AST)">🎵 Re-analyze Audio</button>
+          ${p.segments.length ? `<button class="btn btn-sm" id="tr-targeted-scan" title="Targeted Scan &amp; Repair (Selected Segment, All Unclear, Missing Speech, or Custom Range) with Diff Comparison">🎯 Targeted Scan</button>` : ""}
           ${p.segments.length ? `<button class="btn btn-sm" id="tr-recheck" title="Recheck unclear &amp; low-confidence segments in High Accuracy mode (preserves manual edits)">🔍 Recheck Unclear</button>` : ""}
-          ${p.segments.length ? `<button class="btn btn-sm" id="tr-quality" title="Open 8-Indicator Transcription, Translation &amp; Khmer Quality Panel">🛡 Quality Panel</button>` : ""}
+          ${p.segments.length ? `<a class="btn btn-sm" href="/api/projects/${esc(p.id)}/subtitles/download?fmt=srt" download title="Export independent SRT subtitle file">⬇ Export SRT</a>` : ""}
+          ${p.segments.length ? `<button class="btn btn-sm" id="tr-quality" title="Open 12-Metric Quality Control Dashboard">🛡 Quality Panel</button>` : ""}
           ${p.segments.length ? `<button class="btn btn-sm btn-danger" id="tr-clear" title="Clear transcription &amp; speech detection cache (keeps video &amp; settings)">🗑 Clear Transcription</button>` : ""}
           <button class="btn btn-sm" id="tr-add">＋ Add</button>
           <input type="text" id="tr-find" placeholder="Search script..." value="${esc(state.searchQuery)}" style="width:145px;height:32px;" />
@@ -1742,6 +1772,7 @@ window.StudioViews = (function () {
       finally { e.target.disabled = false; }
     });
     document.getElementById("tr-quality")?.addEventListener("click", () => openQualityPanelModal());
+    document.getElementById("tr-targeted-scan")?.addEventListener("click", () => openTargetedScanModal(state.selectedSegmentId));
     document.getElementById("tr-clear")?.addEventListener("click", async () => {
       if (!confirm("Clear current transcription segments & speech-detection cache? Your original video, Voice Library, and settings will NOT be deleted.")) return;
       const res = await A().api(`/api/projects/${p.id}/clear-transcription`, { method: "POST" });
@@ -1880,7 +1911,8 @@ window.StudioViews = (function () {
             <option value="western" ${p.khmer_numeral_style === "western" ? "selected" : ""}>Numerals: 1 លាន (Western)</option>
           </select>
           <button class="btn btn-sm btn-primary" id="tl-all">🌐 Translate All</button>
-          <button class="btn btn-sm" id="tl-quality" title="Open 8-Indicator Quality Assurance Panel (Accuracy, Khmer Naturalness, Numbers, Completeness)">🛡 Quality Panel</button>
+          <button class="btn btn-sm" id="tl-verify-repair" title="Run automated Verify -> Repair -> 5-Level Fallback + Smart Khmer Dubbing Compression (never replaces good translations with worse ones)">🩺 Verify &amp; Repair</button>
+          <button class="btn btn-sm" id="tl-quality" title="Open 12-Metric Quality Control Dashboard">🛡 Quality Panel</button>
           <button class="btn btn-sm" id="tl-sel" ${state.checkedSegIds.size ? "" : "disabled"}>✨ Selected (${state.checkedSegIds.size})</button>
           ${
             overflowSegIds.length > 0
@@ -1941,6 +1973,7 @@ window.StudioViews = (function () {
                     <div class="script-row-actions">
                       <button class="btn btn-xs" data-tla="play" data-id="${s.id}">▶ Orig</button>
                       ${s.voice_audio_path || s.autofit_audio_path ? `<button class="btn btn-xs btn-primary" data-tla="afprev" data-id="${s.id}" title="Preview Adjusted Khmer Voice">🔊 Adjusted</button>` : ""}
+                      <button class="btn btn-xs" data-tla="candprev" data-id="${s.id}" title="Generate &amp; preview NEW candidate voice before replacing current audio (Keep / Replace / Restore Previous)">🎧 Preview New</button>
                       ${s.autofit_status === "OVERFLOW" ? `<button class="btn btn-xs btn-warn" data-tla="shorten" data-id="${s.id}" title="Suggest shorter spoken wording (requires your approval)">✨ Shorten</button><button class="btn btn-xs" data-tla="fitone" data-id="${s.id}" title="Fit this line to its timeline window using Timeline Lock">🎯 Fit</button>` : ""}
                       <button class="btn btn-xs" data-tla="reproc" data-id="${s.id}" title="Reprocess this segment (re-translate + voice + timeline fit)">♻</button>
                       <button class="btn btn-xs" data-tla="regen" data-id="${s.id}" title="Regenerate & auto-fit voice for this line">🔄 Voice</button>
@@ -1957,10 +1990,16 @@ window.StudioViews = (function () {
                            <summary class="small muted" style="cursor:pointer;">🔎 Khmer Review, Alternative &amp; QA${(s.translation_qa_warnings || []).length ? ` (${s.translation_qa_warnings.length} warning)` : ""}${(s.translation_history || []).length ? ` · ${s.translation_history.length} prev` : ""}</summary>
                            <div style="margin-top:6px;padding:7px 9px;background:var(--bg-subtle,rgba(255,255,255,0.03));border-radius:6px;border:1px solid var(--border);display:grid;gap:5px;">
                              ${s.literal_translation ? `<div class="small"><span class="muted">Literal ref:</span> ${esc(s.literal_translation)}</div>` : ""}
+                             ${s.shortened_dubbing_translation ? `<div class="small" style="padding:5px 7px;border-radius:5px;background:rgba(99,102,241,0.08);border:1px solid rgba(99,102,241,0.22);">
+                               <span class="muted">Shortened Dubbing (${s.est_full_speech_sec || 0}s → <strong>${s.est_short_speech_sec || 0}s</strong>):</span>
+                               <strong>${esc(s.shortened_dubbing_translation)}</strong>
+                               <label style="margin-left:8px;cursor:pointer;"><input type="checkbox" data-tldub-short="${s.id}" ${s.use_shortened_for_dub ? "checked" : ""} /> Use Short for Dub</label>
+                             </div>` : ""}
                              ${s.alternative_translation ? `<div class="small"><span class="muted">Alternative Khmer:</span> <strong>${esc(s.alternative_translation)}</strong> <button class="btn btn-xs" data-tlrev="use_alternative" data-id="${s.id}" style="margin-left:6px;">Use Alternative</button></div>` : ""}
                              ${(s.translation_qa_warnings || []).length ? `<div class="small" style="color:var(--warn);">⚠ ${(s.translation_qa_warnings || []).map((w) => esc(w)).join(" · ")}</div>` : `<div class="small" style="color:var(--ok);">✓ Passed 9-point Khmer QA (meaning, numbers, grammar, pronouns, pacing)</div>`}
                              <div class="toolbar-group" style="gap:5px;margin-top:2px;">
                                <button class="btn btn-xs btn-primary" data-tlrev="approve" data-id="${s.id}">✓ Approve</button>
+                               <button class="btn btn-xs" data-tlrev="compress_khmer" data-id="${s.id}" title="Generate concise Khmer dubbing version without altering original transcript">✂ Compress for Dub</button>
                                <button class="btn btn-xs" data-tlrev="regenerate" data-id="${s.id}">🔄 Regenerate</button>
                                ${(s.translation_history || []).length ? `<button class="btn btn-xs" data-tlrev="restore_previous" data-id="${s.id}">↩ Restore Previous</button>` : ""}
                              </div>
@@ -1995,6 +2034,21 @@ window.StudioViews = (function () {
       A().trackJob(job);
     };
     document.getElementById("tl-all").onclick = () => runTr(false, false);
+    document.getElementById("tl-verify-repair")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      A().toast("Running Translation Verify -> Repair -> 5-Level Fallback & Khmer Compression...", "info");
+      try {
+        const res = await A().api(`/api/projects/${p.id}/translation/verify-repair`, {
+          method: "POST",
+          body: { segment_ids: state.checkedSegIds.size ? Array.from(state.checkedSegIds) : null, auto_compress_khmer: true, respect_user_edits: true },
+        });
+        A().state.project = res.project;
+        const r = res.report || {};
+        A().toast(`Verified ${r.checked}: repaired ${r.repaired}, QA ${r.avg_score_before} → ${r.avg_score_after}, compressed ${r.compressed_count}, unresolved ${r.unresolved_ids?.length || 0}.`, r.unresolved_ids?.length ? "warn" : "ok");
+        renderTranslation(el, A().state);
+      } catch (err) { A().toast(err.message, "err"); }
+      finally { e.target.disabled = false; }
+    });
     document.getElementById("tl-quality")?.addEventListener("click", () => openQualityPanelModal());
     document.getElementById("tl-sel").onclick = () => runTr(true, true);
     document.getElementById("tl-fit-ov")?.addEventListener("click", async () => {
@@ -2060,6 +2114,35 @@ window.StudioViews = (function () {
         b.onclick = () => {
           const id = parseInt(b.dataset.id, 10);
           A().playAudioUrl(`/api/projects/${p.id}/segments/${id}/autofit-audio`, `Adjusted Voice #${id}`);
+        };
+      });
+      el.querySelectorAll("[data-tla='candprev']").forEach((b) => {
+        b.onclick = () => openCandidateVoiceModal(parseInt(b.dataset.id, 10));
+      });
+      el.querySelectorAll("[data-tldub-short]").forEach((cb) => {
+        cb.onchange = async () => {
+          const id = parseInt(cb.dataset.tldubShort, 10);
+          try {
+            const res = await A().api(`/api/projects/${p.id}/segments/${id}/toggle-shortened`, {
+              method: "POST",
+              body: { use_shortened_for_dub: cb.checked },
+            });
+            A().state.project = res.project;
+            A().toast(`Segment #${id}: ${cb.checked ? "Using Shortened Dubbing text" : "Using Full Translation"} for voice generation.`, "ok");
+          } catch (err) { A().toast(err.message, "err"); }
+        };
+      });
+      el.querySelectorAll("[data-tlrev='compress_khmer']").forEach((b) => {
+        b.onclick = async () => {
+          const id = parseInt(b.dataset.id, 10);
+          b.disabled = true;
+          try {
+            const res = await A().api(`/api/projects/${p.id}/segments/${id}/compress-khmer`, { method: "POST" });
+            A().state.project = res.project;
+            const c = res.compression || {};
+            A().toast(`Compressed #${id}: ${c.est_full_sec}s → ${c.est_short_sec}s (avail ${c.available_sec}s).`, "ok");
+            renderTranslation(el, A().state);
+          } catch (err) { A().toast(err.message, "err"); b.disabled = false; }
         };
       });
       el.querySelectorAll("[data-tla='fitone']").forEach((b) => {
@@ -2259,10 +2342,21 @@ window.StudioViews = (function () {
             <input type="range" id="ae-dub-v" min="0" max="2.0" step="0.05" value="${m.dub_voice_volume}" />
             <span class="small mono" style="width:42px;">${Math.round((m.dub_voice_volume || 0) * 100)}%</span>
           </div>
-          <div class="toolbar-group" style="gap:10px;">
-            <label class="small"><input type="checkbox" id="ae-duck" ${m.auto_duck_background !== false ? "checked" : ""} /> Auto-Duck Music</label>
+          <div class="toolbar-group" style="gap:10px;flex-wrap:wrap;">
+            <label class="small"><input type="checkbox" id="ae-duck" ${m.auto_duck_background !== false ? "checked" : ""} /> Auto-Duck BGM &amp; SFX</label>
             <label class="small"><input type="checkbox" id="ae-norm" ${m.normalize_dub_loudness !== false ? "checked" : ""} /> Normalize Loudness</label>
+            <label class="small" title="Disable auto-ducking and hold exact manual track levels"><input type="checkbox" id="ae-duck-man" ${m.duck_manual_override ? "checked" : ""} /> Manual Override</label>
           </div>
+          <details style="margin-top:6px;">
+            <summary class="small muted" style="cursor:pointer;">🎚 Ducking Envelope (BGM ${Math.round((m.duck_strength ?? 0.45) * 100)}% · SFX ${Math.round((m.duck_sfx_strength ?? 0.25) * 100)}% · ${m.duck_attack_ms ?? 120}ms / ${m.duck_release_ms ?? 340}ms)</summary>
+            <div class="grid-2" style="gap:6px;margin-top:6px;">
+              <label class="small">BGM Duck % <input type="range" id="ae-duck-bgm" min="0" max="0.90" step="0.05" value="${m.duck_strength ?? 0.45}" /><span class="mono">${Math.round((m.duck_strength ?? 0.45) * 100)}%</span></label>
+              <label class="small">SFX Duck % <input type="range" id="ae-duck-sfx" min="0" max="0.75" step="0.05" value="${m.duck_sfx_strength ?? 0.25}" /><span class="mono">${Math.round((m.duck_sfx_strength ?? 0.25) * 100)}%</span></label>
+              <label class="small">Attack (ms) <input type="number" id="ae-duck-att" min="20" max="600" step="20" value="${m.duck_attack_ms ?? 120}" style="width:68px;height:26px;" /></label>
+              <label class="small">Release (ms) <input type="number" id="ae-duck-rel" min="60" max="1500" step="20" value="${m.duck_release_ms ?? 340}" style="width:68px;height:26px;" /></label>
+              <label class="small">Fade (ms) <input type="number" id="ae-duck-fade" min="40" max="800" step="20" value="${m.duck_fade_ms ?? 180}" style="width:68px;height:26px;" /></label>
+            </div>
+          </details>
         </div>
 
         <!-- Track 3: Background Music -->
@@ -2437,6 +2531,12 @@ window.StudioViews = (function () {
       dub_voice_enabled: document.getElementById("ae-dub").checked,
       dub_voice_volume: parseFloat(document.getElementById("ae-dub-v").value),
       auto_duck_background: document.getElementById("ae-duck").checked,
+      duck_strength: parseFloat(document.getElementById("ae-duck-bgm")?.value ?? m.duck_strength ?? 0.45),
+      duck_sfx_strength: parseFloat(document.getElementById("ae-duck-sfx")?.value ?? m.duck_sfx_strength ?? 0.25),
+      duck_attack_ms: parseInt(document.getElementById("ae-duck-att")?.value ?? m.duck_attack_ms ?? 120, 10) || 120,
+      duck_release_ms: parseInt(document.getElementById("ae-duck-rel")?.value ?? m.duck_release_ms ?? 340, 10) || 340,
+      duck_fade_ms: parseInt(document.getElementById("ae-duck-fade")?.value ?? m.duck_fade_ms ?? 180, 10) || 180,
+      duck_manual_override: document.getElementById("ae-duck-man")?.checked ?? false,
       normalize_dub_loudness: document.getElementById("ae-norm").checked,
       separation_model: document.getElementById("ae-sep-model").value,
       sync_mode: document.getElementById("ae-sync").value,
@@ -2455,7 +2555,7 @@ window.StudioViews = (function () {
       };
       inp.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
     };
-    ["ae-voc-v", "ae-dub-v", "ae-bgm-v", "ae-sfx-v", "ae-amb-v"].forEach(bindRangeLabel);
+    ["ae-voc-v", "ae-dub-v", "ae-bgm-v", "ae-sfx-v", "ae-amb-v", "ae-duck-bgm", "ae-duck-sfx"].forEach(bindRangeLabel);
 
     const masterInp = document.getElementById("ae-master");
     masterInp.oninput = (e) => {
@@ -2464,7 +2564,7 @@ window.StudioViews = (function () {
     masterInp.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
 
     // Auto-save track checkboxes & mode selects immediately so changes stay synced with Export & Preview!
-    ["ae-mmode", "ae-voc", "ae-voc-dn", "ae-dub", "ae-duck", "ae-norm", "ae-bgm", "ae-bgm-loop", "ae-sfx", "ae-amb", "ae-orig", "ae-sep-model", "ae-sync"].forEach((id) => {
+    ["ae-mmode", "ae-voc", "ae-voc-dn", "ae-dub", "ae-duck", "ae-duck-man", "ae-duck-att", "ae-duck-rel", "ae-duck-fade", "ae-norm", "ae-bgm", "ae-bgm-loop", "ae-sfx", "ae-amb", "ae-orig", "ae-sep-model", "ae-sync"].forEach((id) => {
       const node = document.getElementById(id);
       if (node) node.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
     });
@@ -4224,67 +4324,371 @@ window.StudioViews = (function () {
     });
   }
 
+  function jumpToSegmentFromDashboard(segId, startSec) {
+    A().closeModal();
+    if (segId != null) {
+      A().state.selectedSegmentId = segId;
+      const seg = (A().state.project?.segments || []).find((s) => s.id === segId);
+      if (seg) A().seekVideo(seg.start);
+      W().refreshVisiblePanels(["transcription", "translation", "smart_inspector"]);
+      setTimeout(() => {
+        const row = document.querySelector(`[data-seg-id="${segId}"], [data-tl-row="${segId}"]`);
+        if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 80);
+    } else if (startSec != null) {
+      A().seekVideo(startSec);
+    }
+  }
+
+  async function openTargetedScanModal(defaultSegId) {
+    const p = A().state.project;
+    if (!p) return;
+    const selSeg = (p.segments || []).find((s) => s.id === defaultSegId) || (p.segments || [])[0];
+    A().openModal("🎯 Targeted Transcription Scan & Repair", (body) => {
+      body.innerHTML = `
+        <p class="small muted" style="margin-top:0;">Re-scan ONLY the problematic audio slice (±context margin) without reprocessing the full video. Compare diffs before accepting.</p>
+        <div class="grid-2" style="gap:8px;margin-bottom:10px;">
+          <div class="field"><label>Scan Mode</label>
+            <select id="ts-mode">
+              <option value="selected_segment">Selected Segment (#${selSeg?.id || 1})</option>
+              <option value="all_unclear">All Unclear / Low-Confidence Segments</option>
+              <option value="missing_speech">Missing Speech Gaps Only</option>
+              <option value="custom_range">Custom Time Range (s)</option>
+            </select>
+          </div>
+          <div class="field"><label>Context Margin (s)</label><input type="number" id="ts-margin" step="0.05" min="0.1" max="1.5" value="0.45" /></div>
+          <div class="field"><label>Segment ID</label><input type="number" id="ts-segid" min="1" value="${selSeg?.id || 1}" /></div>
+          <div class="field"><label>Custom Range Start → End (s)</label>
+            <div style="display:flex;gap:6px;"><input type="number" id="ts-s" step="0.1" value="${selSeg?.start ?? 0}" style="width:50%;" /><input type="number" id="ts-e" step="0.1" value="${selSeg?.end ?? 5}" style="width:50%;" /></div>
+          </div>
+        </div>
+        <div class="toolbar" style="margin:0 0 10px;">
+          <button class="btn btn-sm btn-primary" id="ts-run">🔍 Scan Targeted Audio</button>
+          <button class="btn btn-sm" id="ts-restore" title="Undo the last applied targeted repair on Segment ID">↩ Restore Previous (#${selSeg?.id || 1})</button>
+        </div>
+        <div id="ts-results" class="small muted">Choose a scan mode and click <strong>Scan Targeted Audio</strong>.</div>
+      `;
+
+      const renderDiffHtml = (diffs) => (diffs || []).map((d) => {
+        if (d.op === "delete") return `<span style="background:rgba(239,68,68,0.22);text-decoration:line-through;padding:0 2px;border-radius:3px;">${esc(d.text)}</span>`;
+        if (d.op === "insert") return `<span style="background:rgba(34,197,94,0.24);font-weight:700;padding:0 2px;border-radius:3px;">${esc(d.text)}</span>`;
+        return `<span>${esc(d.text)}</span>`;
+      }).join(" ");
+
+      document.getElementById("ts-restore").onclick = async () => {
+        const sid = parseInt(document.getElementById("ts-segid").value, 10);
+        if (!sid) return;
+        try {
+          const res = await A().api(`/api/projects/${p.id}/transcription/targeted-apply`, { method: "POST", body: { decision: "restore", repairs: [{ segment_id: sid }] } });
+          A().state.project = res.project;
+          A().toast(res.restored_ids?.length ? `Restored previous transcript for #${sid}!` : `No repair history found for #${sid}.`, res.restored_ids?.length ? "ok" : "warn");
+          W().refreshVisiblePanels(["transcription", "translation"]);
+        } catch (err) { A().toast(err.message, "err"); }
+      };
+
+      document.getElementById("ts-run").onclick = async (ev) => {
+        const out = document.getElementById("ts-results");
+        ev.target.disabled = true;
+        out.innerHTML = `<div class="muted">Scanning targeted audio slice(s)...</div>`;
+        try {
+          const scan = await A().api(`/api/projects/${p.id}/transcription/targeted-scan`, {
+            method: "POST",
+            body: {
+              scan_mode: document.getElementById("ts-mode").value,
+              segment_id: parseInt(document.getElementById("ts-segid").value, 10) || null,
+              start_sec: parseFloat(document.getElementById("ts-s").value),
+              end_sec: parseFloat(document.getElementById("ts-e").value),
+              context_margin_sec: parseFloat(document.getElementById("ts-margin").value) || 0.45,
+            },
+          });
+          const cands = scan.candidates || [];
+          if (!cands.length) {
+            out.innerHTML = `<div class="studio-card">Scanned ${scan.scanned_slices} slice(s) (${scan.total_audio_scanned_sec}s / ${scan.total_video_duration_sec}s). No changes or missing dialogue detected.</div>`;
+            return;
+          }
+          out.innerHTML = `
+            <div style="margin-bottom:8px;">Scanned <strong>${scan.scanned_slices}</strong> slice(s) (<strong>${scan.total_audio_scanned_sec}s</strong> of ${scan.total_video_duration_sec}s) via <code>${esc(scan.model_used)}</code></div>
+            <div style="max-height:280px;overflow:auto;display:grid;gap:8px;">
+              ${cands.map((c, i) => `
+                <div class="studio-card" style="margin:0;padding:8px 10px;">
+                  <div class="toolbar" style="margin:0 0 6px;justify-content:space-between;">
+                    <label><input type="checkbox" class="ts-pick" data-idx="${i}" ${c.changed && !c.protected_by_user ? "checked" : ""} /> <strong>${c.action === "insert" ? "＋ Insert Missing Speech" : `Update #${c.segment_id}`}</strong> · <span class="mono">${c.old_start}–${c.old_end}s → ${c.new_start}–${c.new_end}s</span></label>
+                    <span><span class="tag">${Math.round((c.confidence_before || 0) * 100)}% → ${Math.round((c.confidence_after || 0) * 100)}%</span>${c.protected_by_user ? ` <span class="tag tag-warn">🔒 Verified/Edited</span>` : ""}</span>
+                  </div>
+                  <div class="small" style="line-height:1.55;">${renderDiffHtml(c.word_diff)}</div>
+                </div>`).join("")}
+            </div>
+            <div class="toolbar" style="justify-content:flex-end;gap:6px;margin-top:10px;">
+              <button class="btn btn-sm" id="ts-reject">✕ Reject</button>
+              <button class="btn btn-sm btn-primary" id="ts-accept">✓ Accept Selected Repairs</button>
+            </div>
+          `;
+          document.getElementById("ts-reject").onclick = () => A().closeModal();
+          document.getElementById("ts-accept").onclick = async () => {
+            const picked = Array.from(out.querySelectorAll(".ts-pick:checked")).map((cb) => cands[parseInt(cb.dataset.idx, 10)]);
+            if (!picked.length) { A().toast("Select at least one repair candidate.", "warn"); return; }
+            const hasProt = picked.some((c) => c.protected_by_user);
+            const force = hasProt ? confirm("One or more selected segments were manually edited/verified. Overwrite them?") : false;
+            const res = await A().api(`/api/projects/${p.id}/transcription/targeted-apply`, {
+              method: "POST",
+              body: { decision: "accept", repairs: picked, force_overwrite_verified: force },
+            });
+            A().state.project = res.project;
+            A().closeModal();
+            A().toast(`Applied repairs: ${res.updated_ids.length} updated, ${res.inserted_ids.length} inserted (speakers & approved translations preserved).`, "ok");
+            W().refreshVisiblePanels(["transcription", "translation", "subtitle_editor"]);
+            A().drawStudioWaveform();
+          };
+        } catch (err) {
+          out.innerHTML = `<div class="compat-warning">${esc(err.message)}</div>`;
+        } finally {
+          ev.target.disabled = false;
+        }
+      };
+    });
+  }
+
+  async function openCandidateVoiceModal(segId) {
+    const p = A().state.project;
+    if (!p) return;
+    A().openModal(`🎧 Preview Candidate Voice — Segment #${segId}`, async (body) => {
+      body.innerHTML = `<div class="muted">Synthesizing new candidate audio (current audio is NOT replaced yet)...</div>`;
+      try {
+        const res = await A().api(`/api/projects/${p.id}/segments/${segId}/voice/preview-candidate`, { method: "POST", body: {} });
+        body.innerHTML = `
+          <div class="small muted" style="margin-bottom:8px;">Engine: <strong>${esc(res.engine_used)}</strong> · Text: "${esc(res.text_used)}"</div>
+          <div class="grid-2" style="gap:10px;margin-bottom:12px;">
+            <div class="studio-card" style="margin:0;padding:9px;">
+              <div class="small" style="font-weight:700;margin-bottom:6px;">Current Audio (${res.current_duration}s)</div>
+              ${res.has_current_audio ? `<audio controls src="${res.current_audio_url}&_t=${Date.now()}" style="width:100%;"></audio>` : `<div class="small muted">No existing audio.</div>`}
+            </div>
+            <div class="studio-card" style="margin:0;padding:9px;border-color:var(--accent);">
+              <div class="small" style="font-weight:700;margin-bottom:6px;">New Candidate (${res.candidate_duration}s)</div>
+              <audio controls autoplay src="${res.audio_url}&_t=${Date.now()}" style="width:100%;"></audio>
+            </div>
+          </div>
+          <div class="toolbar" style="justify-content:flex-end;gap:6px;">
+            ${res.has_previous_audio ? `<button class="btn btn-sm" id="cv-restore">↩ Restore Previous</button>` : ""}
+            <button class="btn btn-sm" id="cv-keep">Keep Current</button>
+            <button class="btn btn-sm btn-primary" id="cv-replace">✓ Replace Current Audio</button>
+          </div>
+        `;
+        const doAct = async (action) => {
+          const out = await A().api(`/api/projects/${p.id}/segments/${segId}/voice/apply-candidate`, { method: "POST", body: { action } });
+          A().state.project = out.project || A().state.project;
+          A().closeModal();
+          A().toast(`Voice #${segId}: ${action} complete.`, "ok");
+          W().refreshVisiblePanels(["translation", "transcription", "speaker_manager"]);
+        };
+        document.getElementById("cv-replace").onclick = () => doAct("replace");
+        document.getElementById("cv-keep").onclick = () => doAct("keep_current");
+        document.getElementById("cv-restore")?.addEventListener("click", () => doAct("restore_previous"));
+      } catch (err) {
+        body.innerHTML = `<div class="compat-warning">${esc(err.message)}</div>`;
+      }
+    });
+  }
+
+  async function openEpisodeQueueModal() {
+    const p = A().state.project;
+    if (!p) return;
+    A().openModal("📺 Multi-Episode Sequential Queue (1 Episode at a Time)", async (body) => {
+      const renderQueue = async () => {
+        const q = await A().api(`/api/projects/${p.id}/episodes`);
+        const eps = q.episodes || [];
+        const vmap = Object.values(q.series_voice_map || {});
+        body.innerHTML = `
+          <div class="toolbar" style="margin:0 0 10px;flex-wrap:wrap;gap:6px;justify-content:space-between;">
+            <div class="toolbar-group" style="gap:6px;">
+              <span class="tag tag-accent">State: ${esc((q.queue_state || "idle").toUpperCase())}</span>
+              <span class="tag">Completed: ${q.completed_episodes}/${q.total_episodes}</span>
+              <span class="tag">Progress: ${q.overall_progress_pct}%</span>
+            </div>
+            <div class="toolbar-group" style="gap:6px;">
+              <button class="btn btn-xs btn-primary" id="eq-add">＋ Add Video Episode</button>
+              <button class="btn btn-xs btn-primary" id="eq-start" ${eps.length ? "" : "disabled"}>▶ Start / Resume</button>
+              <button class="btn btn-xs" id="eq-pause">⏸ Pause</button>
+              <button class="btn btn-xs btn-danger" id="eq-stop">⏹ Stop</button>
+              <button class="btn btn-xs" id="eq-refresh">🔄</button>
+            </div>
+          </div>
+          ${vmap.length ? `<div class="small muted" style="margin-bottom:8px;">Consistent Series Voices: ${vmap.map((v) => `<strong>${esc(v.speaker_id)}</strong>→${esc(v.assigned_character_name || v.voice_character_id)}`).join(" · ")}</div>` : ""}
+          ${
+            eps.length
+              ? `<div style="max-height:280px;overflow:auto;display:grid;gap:6px;">
+                  ${eps.map((ep, idx) => `
+                    <div class="studio-card" style="margin:0;padding:8px 10px;">
+                      <div class="toolbar" style="margin:0;justify-content:space-between;">
+                        <div><strong>#${idx + 1} ${esc(ep.title)}</strong> <span class="tag ${ep.status === "completed" ? "tag-ok" : ep.status === "failed" ? "tag-err" : ep.status === "processing" ? "tag-accent" : ""}">${esc(ep.status)}</span> <span class="small muted">Stage: ${esc(ep.current_stage)} (${ep.progress}%)</span></div>
+                        <div class="toolbar-group" style="gap:4px;">
+                          ${ep.status === "failed" ? `<button class="btn btn-xs btn-warn" data-eq-retry="${esc(ep.episode_id)}">♻ Retry</button>` : ""}
+                          ${ep.child_project_id ? `<button class="btn btn-xs" data-eq-open="${esc(ep.child_project_id)}">📂 Open</button>` : ""}
+                          <button class="btn btn-xs btn-danger" data-eq-del="${esc(ep.episode_id)}">✕</button>
+                        </div>
+                      </div>
+                      ${ep.error_message ? `<div class="small" style="color:var(--err);margin-top:4px;">${esc(ep.error_message)}</div>` : ""}
+                    </div>`).join("")}
+                </div>`
+              : `<div class="studio-card small muted">No episodes queued yet. Click <strong>＋ Add Video Episode</strong> to queue multiple episodes sequentially.</div>`
+          }
+        `;
+        document.getElementById("eq-add").onclick = async () => {
+          const picked = await A().api("/api/dialogs/pick-video");
+          if (!picked.path) return;
+          const res = await A().api(`/api/projects/${p.id}/episodes`, { method: "POST", body: { episodes: [{ video_path: picked.path }] } });
+          A().state.project = res.project;
+          A().toast("Added episode to sequential queue.", "ok");
+          await renderQueue();
+        };
+        document.getElementById("eq-start").onclick = async () => { await A().api(`/api/projects/${p.id}/episodes/control/start`, { method: "POST" }); A().toast("Sequential episode queue started (1 episode at a time).", "ok"); await renderQueue(); };
+        document.getElementById("eq-pause").onclick = async () => { await A().api(`/api/projects/${p.id}/episodes/control/pause`, { method: "POST" }); A().toast("Episode queue paused safely at checkpoint.", "info"); await renderQueue(); };
+        document.getElementById("eq-stop").onclick = async () => { await A().api(`/api/projects/${p.id}/episodes/control/stop`, { method: "POST" }); A().toast("Episode queue stopped.", "info"); await renderQueue(); };
+        document.getElementById("eq-refresh").onclick = renderQueue;
+        body.querySelectorAll("[data-eq-retry]").forEach((b) => { b.onclick = async () => { await A().api(`/api/projects/${p.id}/episodes/${b.dataset.eqRetry}/retry`, { method: "POST" }); await renderQueue(); }; });
+        body.querySelectorAll("[data-eq-open]").forEach((b) => { b.onclick = () => { A().closeModal(); A().loadProject(b.dataset.eqOpen); }; });
+        body.querySelectorAll("[data-eq-del]").forEach((b) => { b.onclick = async () => { await A().api(`/api/projects/${p.id}/episodes/${b.dataset.eqDel}`, { method: "DELETE" }); await renderQueue(); }; });
+      };
+      await renderQueue();
+    });
+  }
+
+  async function openCheckpointsModal() {
+    const p = A().state.project;
+    if (!p) return;
+    A().openModal("💾 Project Checkpoints, Crash Recovery & Backup", async (body) => {
+      const loadView = async () => {
+        const res = await A().api(`/api/projects/${p.id}/checkpoints`);
+        const cps = res.checkpoints || [];
+        body.innerHTML = `
+          <div class="toolbar" style="margin:0 0 10px;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+            <div class="toolbar-group" style="gap:6px;">
+              <input type="text" id="cp-label" placeholder="Checkpoint label..." value="manual_snapshot" style="width:170px;height:30px;" />
+              <button class="btn btn-sm btn-primary" id="cp-save">💾 Save Checkpoint</button>
+            </div>
+            <a class="btn btn-sm" href="/api/projects/${esc(p.id)}/backup-zip" download>📦 Download Backup ZIP</a>
+          </div>
+          ${
+            cps.length
+              ? `<div style="max-height:280px;overflow:auto;display:grid;gap:6px;">
+                  ${cps.map((c) => `
+                    <div class="studio-card" style="margin:0;padding:8px 10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                      <div class="small">
+                        <strong>${esc(c.label)}</strong> <span class="tag">${esc(c.status || "saved")}</span>
+                        <div class="muted">${esc(c.created_at)} · ${c.segment_count} segs · ${c.voiced_count} voiced</div>
+                      </div>
+                      <button class="btn btn-xs btn-warn" data-cp-restore="${esc(c.checkpoint_id)}">↩ Restore</button>
+                    </div>`).join("")}
+                </div>`
+              : `<div class="small muted">No checkpoints saved yet. Click <strong>💾 Save Checkpoint</strong> to create a versioned snapshot.</div>`
+          }
+        `;
+        document.getElementById("cp-save").onclick = async () => {
+          const lbl = document.getElementById("cp-label").value || "manual";
+          await A().api(`/api/projects/${p.id}/checkpoints`, { method: "POST", body: { label: lbl } });
+          A().toast(`Checkpoint '${lbl}' saved!`, "ok");
+          await loadView();
+        };
+        body.querySelectorAll("[data-cp-restore]").forEach((b) => {
+          b.onclick = async () => {
+            if (!confirm("Restore project to this checkpoint? A safety backup of your current state will be saved automatically first.")) return;
+            const out = await A().api(`/api/projects/${p.id}/checkpoints/${b.dataset.cpRestore}/restore`, { method: "POST" });
+            A().state.project = out.project;
+            A().closeModal();
+            A().toast("Project restored from checkpoint!", "ok");
+            W().refreshVisiblePanels(["transcription", "translation", "speaker_manager", "subtitle_editor"]);
+          };
+        });
+      };
+      await loadView();
+    });
+  }
+
   async function openQualityPanelModal() {
     const p = A().state.project;
     if (!p) return;
-    A().openModal("🛡 Studio Quality Assurance Panel (Speech, Meaning, Natural Khmer & Numbers)", async (body) => {
-      body.innerHTML = `<div class="muted">Running full 8-indicator speech, accuracy, Khmer naturalness &amp; number audit...</div>`;
+    A().openModal("🛡 Quality Control Dashboard (12 Metrics & Clickable Navigation)", async (body) => {
+      body.innerHTML = `<div class="muted">Running full 12-metric speech, translation, voice, timeline &amp; export audit...</div>`;
       try {
         const q = await A().api(`/api/projects/${p.id}/quality-dashboard`);
-        const sp = q.speech_detection || {};
-        const renderWarnList = (items, emptyMsg) =>
+        const m = q.qc_metrics || {};
+        const stCls = (lbl) => lbl === "Completed" || lbl === "Ready" ? "tag-ok" : lbl === "Failed" ? "tag-err" : lbl === "Processing" ? "tag-accent" : "tag-warn";
+        const renderJumpList = (items, emptyMsg) =>
           items && items.length
-            ? `<div style="max-height:110px;overflow:auto;display:grid;gap:3px;">${items.slice(0, 15).map((x) => `<div class="small" style="color:var(--warn);">• ${x.segment_id ? `<strong>#${x.segment_id}</strong> ` : ""}${esc(x.warning || x)}</div>`).join("")}</div>`
+            ? `<div style="max-height:110px;overflow:auto;display:grid;gap:4px;">${items.slice(0, 15).map((x) => {
+                const sid = x.segment_id;
+                return `<div class="small" style="display:flex;justify-content:space-between;align-items:center;gap:6px;color:var(--warn);">
+                  <span>• ${sid ? `<strong>#${sid}</strong> ` : ""}${esc(x.warning || x)}</span>
+                  ${sid ? `<button class="btn btn-xs" data-qa-jump-seg="${sid}">Go →</button>` : ""}
+                </div>`;
+              }).join("")}</div>`
             : `<div class="small" style="color:var(--ok);">✓ ${esc(emptyMsg)}</div>`;
 
         body.innerHTML = `
           <div class="toolbar" style="justify-content:space-between;margin:0 0 10px;flex-wrap:wrap;gap:6px;">
             <div class="toolbar-group" style="gap:6px;">
-              <span class="tag ${q.completeness_gate_passed ? "tag-ok" : "tag-warn"}">${q.completeness_gate_passed ? "✓ Completeness Review Passed" : "⚠ Completeness Review Pending"}</span>
-              <span class="tag ${q.translation_review_approved ? "tag-ok" : ""}">${q.translation_review_approved ? "✓ Translation Approved" : "Translation Unapproved"}</span>
+              <span class="tag ${stCls(q.overall_status)}">Status: ${esc(q.overall_status || "Ready")}</span>
+              <span class="tag ${q.completeness_gate_passed ? "tag-ok" : "tag-warn"}">${q.completeness_gate_passed ? "✓ Completeness Passed" : "⚠ Needs Review"}</span>
+              <span class="tag ${stCls(m.export_status)}">Export: ${esc(m.export_status || "Pending")}</span>
             </div>
             <div class="toolbar-group" style="gap:6px;">
-              <button class="btn btn-xs ${q.transcript_completeness_approved ? "btn-primary" : ""}" id="qa-app-orig">${q.transcript_completeness_approved ? "✓ Original Approved" : "✓ Approve Original Transcript"}</button>
+              <button class="btn btn-xs ${q.transcript_completeness_approved ? "btn-primary" : ""}" id="qa-app-orig">${q.transcript_completeness_approved ? "✓ Original Approved" : "✓ Approve Original"}</button>
               <button class="btn btn-xs ${q.translation_review_approved ? "btn-primary" : ""}" id="qa-app-tr">${q.translation_review_approved ? "✓ Translation Approved" : "✓ Approve Translation"}</button>
             </div>
           </div>
 
+          <div class="grid-3" style="gap:6px;margin-bottom:10px;">
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">1. Video Duration</div><strong>${A().formatDuration(m.video_duration_sec || 0, true)}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">2. Speech Segments</div><strong>${m.detected_speech_segments || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">3. Detected Speakers</div><strong>${m.detected_speakers || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">4. Transcription %</div><strong>${m.transcription_completion_pct || 0}%</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">5. Unclear Segments</div><strong style="color:${(m.unclear_segments_count || 0) ? "var(--warn)" : "var(--ok)"};">${m.unclear_segments_count || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">6. Missing Dialogue</div><strong style="color:${(m.missing_dialogue_warnings_count || 0) ? "var(--warn)" : "var(--ok)"};">${m.missing_dialogue_warnings_count || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">7. Translation Errors</div><strong style="color:${(m.translation_errors_count || 0) ? "var(--err)" : "var(--ok)"};">${m.translation_errors_count || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">8. Review Status</div><strong>${esc(m.translation_review_status || "Ready")}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">9. Voice Progress</div><strong>${m.voice_generation_progress_pct || 0}% (${m.voice_generated_count || 0}/${m.detected_speech_segments || 0})</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">10. Timeline Fit Errors</div><strong style="color:${(m.timeline_fitting_errors_count || 0) ? "var(--err)" : "var(--ok)"};">${m.timeline_fitting_errors_count || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">11. Overlap Warnings</div><strong style="color:${(m.audio_overlap_warnings_count || 0) ? "var(--warn)" : "var(--ok)"};">${m.audio_overlap_warnings_count || 0}</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">12. Export Status</div><strong>${esc(m.export_status || "Pending")} (${m.export_count || 0})</strong></div>
+          </div>
+
           <div class="grid-2" style="gap:8px;">
             <div class="studio-card" style="margin:0;padding:8px 10px;">
-              <div class="section-heading"><span>1. Speech Detection Status</span><span class="tag tag-ok">${esc((sp.status || "ready").toUpperCase())}</span></div>
-              <div class="small">VAD Speech: <strong>${sp.vad_speech_sec || 0}s</strong> · Transcribed: <strong>${sp.transcribed_sec || 0}s</strong> (${sp.coverage_pct || 0}%)</div>
+              <div class="section-heading"><span>Unclear / Low-Confidence</span><span class="tag ${(q.low_confidence_segments?.count || 0) ? "tag-warn" : "tag-ok"}">${q.low_confidence_segments?.count || 0}</span></div>
+              ${(q.low_confidence_segments?.segment_ids || []).length
+                ? `<div style="display:flex;flex-wrap:wrap;gap:4px;">${q.low_confidence_segments.segment_ids.slice(0, 16).map((sid) => `<button class="btn btn-xs" data-qa-jump-seg="${sid}">#${sid}</button>`).join("")}</div>`
+                : `<div class="small" style="color:var(--ok);">✓ All segments have healthy confidence.</div>`}
             </div>
             <div class="studio-card" style="margin:0;padding:8px 10px;">
-              <div class="section-heading"><span>2. Completeness Warnings</span><span class="tag ${(q.transcription_completeness_warnings || []).length ? "tag-warn" : "tag-ok"}">${(q.transcription_completeness_warnings || []).length}</span></div>
-              ${renderWarnList((q.transcription_completeness_warnings || []).map((w) => ({ warning: w })), "No completeness warnings.")}
+              <div class="section-heading"><span>Possible Missing Dialogue</span><span class="tag ${(q.possible_missing_dialogue?.count || 0) ? "tag-warn" : "tag-ok"}">${q.possible_missing_dialogue?.count || 0}</span></div>
+              ${(q.possible_missing_dialogue?.gaps || []).length
+                ? `<div style="display:flex;flex-wrap:wrap;gap:4px;">${q.possible_missing_dialogue.gaps.slice(0, 8).map((g) => `<button class="btn btn-xs" data-qa-jump-time="${g.start}">▶ ${A().formatDuration(g.start, true)}–${A().formatDuration(g.end, true)}</button>`).join("")}</div>`
+                : `<div class="small" style="color:var(--ok);">✓ No suspicious missing-speech intervals.</div>`}
             </div>
             <div class="studio-card" style="margin:0;padding:8px 10px;">
-              <div class="section-heading"><span>3. Low-Confidence Segments</span><span class="tag ${(q.low_confidence_segments?.count || 0) ? "tag-warn" : "tag-ok"}">${q.low_confidence_segments?.count || 0}</span></div>
-              <div class="small muted">${(q.low_confidence_segments?.segment_ids || []).length ? `Flagged IDs: #${q.low_confidence_segments.segment_ids.slice(0, 14).join(", #")}` : "All segments have healthy confidence."}</div>
+              <div class="section-heading"><span>Translation Accuracy &amp; Numbers</span><span class="tag ${((q.translation_accuracy_warnings?.count || 0) + (q.number_conversion_warnings?.count || 0)) ? "tag-err" : "tag-ok"}">${(q.translation_accuracy_warnings?.count || 0) + (q.number_conversion_warnings?.count || 0)}</span></div>
+              ${renderJumpList([...(q.translation_accuracy_warnings?.items || []), ...(q.number_conversion_warnings?.items || [])], "Meaning & numbers verified.")}
             </div>
             <div class="studio-card" style="margin:0;padding:8px 10px;">
-              <div class="section-heading"><span>4. Possible Missing Dialogue</span><span class="tag ${(q.possible_missing_dialogue?.count || 0) ? "tag-warn" : "tag-ok"}">${q.possible_missing_dialogue?.count || 0}</span></div>
-              <div class="small muted">${(q.possible_missing_dialogue?.gaps || []).length ? q.possible_missing_dialogue.gaps.slice(0, 5).map((g) => `${A().formatDuration(g.start, true)}–${A().formatDuration(g.end, true)}`).join(" · ") : "No suspicious missing-speech intervals."}</div>
+              <div class="section-heading"><span>Timeline Overflow &amp; Overlap</span><span class="tag ${((m.timeline_fitting_errors_count || 0) + (m.audio_overlap_warnings_count || 0)) ? "tag-err" : "tag-ok"}">${(m.timeline_fitting_errors_count || 0) + (m.audio_overlap_warnings_count || 0)}</span></div>
+              ${renderJumpList([...(m.timeline_fitting_errors || []), ...(m.audio_overlap_warnings || [])], "All dialogue fits timeline cleanly with zero overlap.")}
             </div>
             <div class="studio-card" style="margin:0;padding:8px 10px;">
-              <div class="section-heading"><span>5. Translation Accuracy Warnings</span><span class="tag ${(q.translation_accuracy_warnings?.count || 0) ? "tag-err" : "tag-ok"}">${q.translation_accuracy_warnings?.count || 0}</span></div>
-              ${renderWarnList(q.translation_accuracy_warnings?.items, "Original meaning & clauses preserved.")}
+              <div class="section-heading"><span>Unnatural Khmer Expressions</span><span class="tag ${(q.unnatural_khmer_warnings?.count || 0) ? "tag-warn" : "tag-ok"}">${q.unnatural_khmer_warnings?.count || 0}</span></div>
+              ${renderJumpList(q.unnatural_khmer_warnings?.items, "Natural Cambodian Khmer phrasing.")}
             </div>
             <div class="studio-card" style="margin:0;padding:8px 10px;">
-              <div class="section-heading"><span>6. Unnatural Khmer Warnings</span><span class="tag ${(q.unnatural_khmer_warnings?.count || 0) ? "tag-warn" : "tag-ok"}">${q.unnatural_khmer_warnings?.count || 0}</span></div>
-              ${renderWarnList(q.unnatural_khmer_warnings?.items, "Natural Cambodian Khmer expressions.")}
-            </div>
-            <div class="studio-card" style="margin:0;padding:8px 10px;">
-              <div class="section-heading"><span>7. Number Conversion Warnings</span><span class="tag ${(q.number_conversion_warnings?.count || 0) ? "tag-warn" : "tag-ok"}">${q.number_conversion_warnings?.count || 0}</span></div>
-              ${renderWarnList(q.number_conversion_warnings?.items, "All numbers, units & IDs verified.")}
-            </div>
-            <div class="studio-card" style="margin:0;padding:8px 10px;">
-              <div class="section-heading"><span>8. Speaker Identification Warnings</span><span class="tag ${(q.speaker_identification_warnings?.count || 0) ? "tag-warn" : "tag-ok"}">${q.speaker_identification_warnings?.count || 0}</span></div>
-              ${renderWarnList(q.speaker_identification_warnings?.items, "All speakers identified & assigned cleanly.")}
+              <div class="section-heading"><span>Speaker Identification</span><span class="tag ${(q.speaker_identification_warnings?.count || 0) ? "tag-warn" : "tag-ok"}">${q.speaker_identification_warnings?.count || 0}</span></div>
+              ${renderJumpList(q.speaker_identification_warnings?.items, "All speakers identified & assigned cleanly.")}
             </div>
           </div>
         `;
 
+        body.querySelectorAll("[data-qa-jump-seg]").forEach((b) => {
+          b.onclick = () => jumpToSegmentFromDashboard(parseInt(b.dataset.qaJumpSeg, 10), null);
+        });
+        body.querySelectorAll("[data-qa-jump-time]").forEach((b) => {
+          b.onclick = () => jumpToSegmentFromDashboard(null, parseFloat(b.dataset.qaJumpTime));
+        });
         document.getElementById("qa-app-orig")?.addEventListener("click", async () => {
           const res = await A().api(`/api/projects/${p.id}/approve-review`, {
             method: "POST",

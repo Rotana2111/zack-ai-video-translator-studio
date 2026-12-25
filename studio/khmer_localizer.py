@@ -656,3 +656,170 @@ def run_translation_qa(
         "number_warnings": number_warnings,
         "alternative": alt,
     }
+
+
+# ---------------------------------------------------------------------------
+# Smart Khmer Dubbing Sentence Compression (Section 5 of Master Prompt)
+# ---------------------------------------------------------------------------
+def estimate_spoken_duration_sec(text: str, lang: str = "km") -> float:
+    """
+    Pre-TTS spoken duration estimator for Khmer/English/Chinese dubbing compression guidance.
+    NOTE: Actual audio fitting ALWAYS measures real generated WAV duration via soundfile/FFprobe;
+    this estimate guides whether a full translation should also prepare a concise dubbing version.
+    """
+    t = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", (text or "")).strip()
+    if not t:
+        return 0.0
+    pauses = len(re.findall(r"[,，;；.!?។?!]", t)) * 0.12
+    base = (lang or "km").lower().split("-")[0]
+    if base == "km":
+        # Natural Cambodian Khmer TTS averages ~12.5-13.5 Unicode chars/sec (each syllable ~3-4 codepoints)
+        n_kh = len(re.findall(r"[\u1780-\u17FF]", t))
+        n_other = len(re.findall(r"[A-Za-z0-9]", t))
+        return round(max(0.45, (n_kh / 12.8) + (n_other / 10.0) + pauses), 2)
+    if base == "zh":
+        n_cjk = len(re.findall(r"[\u4e00-\u9fff]", t))
+        return round(max(0.45, (n_cjk / 4.2) + pauses), 2)
+    words = len(re.findall(r"\S+", t))
+    return round(max(0.45, (words / 2.6) + pauses), 2)
+
+
+def _extract_critical_tokens(text: str) -> list[str]:
+    """Extract numeric values & Latin proper names/IDs that smart compression MUST NEVER drop."""
+    if not text:
+        return []
+    norm = to_western_digits(text)
+    nums = re.findall(r"\d+(?:[,\.]\d+)?", norm)
+    # Also preserve Khmer quantity scale keywords if present
+    scales = re.findall(r"(?:ពាន់លាន|លាន|សែន|ម៉ឺន|ពាន់|ដុល្លារ|រៀល|ភាគរយ|គីឡូម៉ែត្រ|ម៉ោង|នាទី)", text)
+    # Preserve capitalized Latin acronyms / brand / model codes
+    codes = re.findall(r"\b[A-Z][A-Za-z0-9\-]{2,}\b", text)
+    return list(dict.fromkeys(nums + scales + codes))
+
+
+def compress_khmer_for_dubbing(
+    full_khmer: str,
+    orig_text: str = "",
+    available_sec: float = 0.0,
+    numeral_style: str = "khmer",
+    settings: Any = None,
+) -> dict[str, Any]:
+    """
+    Create a natural, concise Khmer dubbing version alongside the full translation:
+      - NEVER alters original_text
+      - Keeps Full Translation untouched
+      - Preserves ALL critical numbers, scales, currencies, names & core emotion
+      - Estimates spoken duration before and after compression
+      - Flags `needs_manual_review=True` if speech still cannot fit naturally within available_sec
+    """
+    full_clean = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", (full_khmer or "")).strip()
+    est_full = estimate_spoken_duration_sec(full_clean, "km")
+    avail = max(0.0, float(available_sec or 0.0))
+
+    if not full_clean:
+        return {
+            "full_translation": "",
+            "shortened_dubbing_translation": "",
+            "est_full_sec": 0.0,
+            "est_short_sec": 0.0,
+            "available_sec": round(avail, 2),
+            "fits_window": True,
+            "safe_to_shorten": False,
+            "needs_manual_review": False,
+            "changed": False,
+        }
+
+    critical = _extract_critical_tokens(full_clean)
+    cand = full_clean
+
+    # Tier 1: Natural spoken Cambodian contractions (zero meaning loss, cleaner voice-over rhythm)
+    tier1_rules = [
+        ("ខ្ញុំបានធ្វើការយ៉ាងលំបាក", "ខ្ញុំខំធ្វើការ"),
+        ("បានធ្វើការយ៉ាងលំបាក", "ខំធ្វើការ"),
+        ("ដោយមិនខ្ជះខ្ជាយពេលណាមួយឡើយ", "ភ្លាមៗ"),
+        ("ទោះបីជាយ៉ាងណាក៏ដោយ", "ទោះយ៉ាងណា"),
+        ("វាត្រូវចំណាយពេល", "ចំណាយពេល"),
+        ("អស់រយៈពេល", "អស់"),
+        ("រហូតដល់វាធាត់ពេញខ្លួន", "ដល់ធាត់ល្អ"),
+        ("ដល់កម្រិតកំពូលនៃខ្លាញ់", "ដល់ធាត់ល្អ"),
+        ("ទ្រព្យសម្បត្តិចំនួន", "ទ្រព្យ"),
+        ("នៅក្នុងពេលដែល", "ពេល"),
+        ("នៅក្នុងពេលនេះ", "ពេលនេះ"),
+        ("កាលពីយប់មិញ", "យប់មិញ"),
+        ("កាលពីម្សិលមិញ", "ម្សិលមិញ"),
+        ("ដោយសារតែ", "ព្រោះ"),
+        ("ពីព្រោះតែ", "ព្រោះ"),
+        ("ពីព្រោះ", "ព្រោះ"),
+        ("ប្រសិនបើ", "បើ"),
+        ("ហេតុអ្វីបានជា", "ម៉េចបាន"),
+        ("នោះគឺជា", "នោះជា"),
+        ("នេះគឺជា", "នេះជា"),
+        ("នៅក្នុង", "ក្នុង"),
+        ("សម្រាប់ពួកយើង", "ឱ្យយើង"),
+        ("ឱ្យពួកយើង", "ឱ្យយើង"),
+        ("ពួកយើងទាំងអស់គ្នា", "យើងទាំងអស់គ្នា"),
+        ("ពួកយើង", "យើង"),
+        ("ពួកគេ", "គេ"),
+        ("បានខិតខំប្រឹងប្រែង", "ខំប្រឹង"),
+        ("ខិតខំប្រឹងប្រែង", "ខំប្រឹង"),
+        ("បាននិយាយថា", "ថា"),
+        ("ភ្លាមៗតែម្ដង", "ភ្លាមៗ"),
+        ("យ៉ាងពិតប្រាកដ", "ពិតប្រាកដ"),
+        ("ជាច្រើនណាស់", "ច្រើនណាស់"),
+        ("គឺជា", "ជា"),
+    ]
+    for old, new in tier1_rules:
+        if old in cand:
+            cand = cand.replace(old, new)
+
+    # Tier 2: Only apply tighter dubbing economy if still longer than available window!
+    est_t1 = estimate_spoken_duration_sec(cand, "km")
+    if avail > 0.3 and est_t1 > avail * 1.05:
+        tier2_rules = [
+            ("ដោយមើលថែគ្រួសារមួយដែលមាន", "ដាក់"),
+            ("រហូតដល់វា", "ដល់"),
+            ("ដែលមានឈ្មោះថា", "ឈ្មោះ"),
+            ("ដែលមាន", "មាន"),
+            ("មិនអាចឱ្យពួកគេ", "មិនឱ្យគេ"),
+            ("មិនអាចឱ្យ", "មិនឱ្យ"),
+            ("យ៉ាងណាក៏ដោយ", "តែ"),
+            ("ទាំងអស់គ្នា", "ទាំងអស់"),
+            ("ចាប់ផ្តើមធ្វើ", "ចាប់ផ្តើម"),
+            ("កំពុងតែ", "កំពុង"),
+            ("នឹងត្រូវ", "ត្រូវ"),
+            ("បានទិញ", "ទិញ"),
+            ("បានឃើញ", "ឃើញ"),
+            ("បានដឹង", "ដឹង"),
+            ("តើអ្នក", "អ្នក"),
+            ("តើឯង", "ឯង"),
+        ]
+        for old, new in tier2_rules:
+            if old in cand:
+                cand = cand.replace(old, new)
+
+    cand = re.sub(r"\s{2,}", " ", cand).strip()
+    cand = localize_khmer_numbers_and_units(cand, orig_text=orig_text, numeral_style=numeral_style)
+
+    # Safety Guard: verify ALL critical numbers, scales & proper codes survived intact!
+    cand_norm = to_western_digits(cand)
+    preserved_all = all((tok in cand or tok in cand_norm) for tok in critical)
+    if not preserved_all or len(cand) < max(3, int(len(full_clean) * 0.42)):
+        # Never risk losing critical numbers/facts — fall back safely to full translation
+        cand = full_clean
+        preserved_all = True
+
+    est_short = estimate_spoken_duration_sec(cand, "km")
+    fits = (avail <= 0.0) or (est_short <= avail * 1.15)
+    needs_review = (avail > 0.3) and (est_short > avail * 1.25)
+
+    return {
+        "full_translation": full_clean,
+        "shortened_dubbing_translation": cand,
+        "est_full_sec": est_full,
+        "est_short_sec": est_short,
+        "available_sec": round(avail, 2),
+        "fits_window": fits,
+        "safe_to_shorten": bool(preserved_all and cand != full_clean and est_short < est_full),
+        "needs_manual_review": needs_review,
+        "changed": cand != full_clean,
+    }

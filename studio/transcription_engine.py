@@ -2138,3 +2138,485 @@ def build_audio_validation_report(
             log.warning("Could not write audio_validation_report.json: %s", exc)
 
     return report
+
+
+# ---------------------------------------------------------------------------
+# Targeted Transcription Scan & Repair (Section 3 of Master Prompt)
+# ---------------------------------------------------------------------------
+def _tokenize_for_diff(text: str) -> list[str]:
+    """Tokenize multilingual text (Latin words, Khmer syllables/clusters, CJK chars) for readable word diffs."""
+    t = (text or "").strip()
+    if not t:
+        return []
+    # Match Latin/digit words, CJK single chars, Khmer runs separated by spaces or punctuation
+    if re.search(r"[\u4e00-\u9fff]", t) and " " not in t:
+        return [ch for ch in t if ch.strip()]
+    return re.findall(r"[A-Za-z0-9']+|\S+", t)
+
+
+def compute_transcript_word_diff(old_text: str, new_text: str) -> list[dict[str, str]]:
+    """
+    Compare previous transcript against newly scanned transcript and return highlighted diff chunks:
+      [{"op": "equal"|"delete"|"insert", "text": "..."}]
+    """
+    import difflib
+
+    a = _tokenize_for_diff(old_text)
+    b = _tokenize_for_diff(new_text)
+    sm = difflib.SequenceMatcher(None, a, b)
+    joiner = "" if (re.search(r"[\u4e00-\u9fff]", (old_text or "") + (new_text or "")) and " " not in (old_text or "")) else " "
+    out: list[dict[str, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            txt = joiner.join(a[i1:i2]).strip()
+            if txt:
+                out.append({"op": "equal", "text": txt})
+        elif tag == "delete":
+            txt = joiner.join(a[i1:i2]).strip()
+            if txt:
+                out.append({"op": "delete", "text": txt})
+        elif tag == "insert":
+            txt = joiner.join(b[j1:j2]).strip()
+            if txt:
+                out.append({"op": "insert", "text": txt})
+        elif tag == "replace":
+            d_txt = joiner.join(a[i1:i2]).strip()
+            i_txt = joiner.join(b[j1:j2]).strip()
+            if d_txt:
+                out.append({"op": "delete", "text": d_txt})
+            if i_txt:
+                out.append({"op": "insert", "text": i_txt})
+    return out
+
+
+def _read_audio_slice_16k(audio_wav_path: str | Path, start_sec: float, end_sec: float) -> tuple[np.ndarray, float]:
+    """
+    Seek directly inside audio_wav_path and extract ONLY [start_sec, end_sec] as 16kHz mono float32
+    so targeted scan NEVER decodes or reprocesses the full video!
+    Returns (clip_16k, total_audio_duration_sec).
+    """
+    with sf.SoundFile(str(audio_wav_path)) as f:
+        sr = int(f.samplerate)
+        total_frames = int(len(f))
+        total_dur = total_frames / float(max(1, sr))
+        s_t = max(0.0, float(start_sec))
+        e_t = min(total_dur, max(s_t + 0.15, float(end_sec)))
+        s_fr = max(0, min(total_frames, int(round(s_t * sr))))
+        n_fr = max(1, min(total_frames - s_fr, int(round((e_t - s_t) * sr))))
+        f.seek(s_fr)
+        data = f.read(frames=n_fr, dtype="float32", always_2d=False)
+    if data.ndim > 1:
+        data = np.mean(data, axis=1).astype(np.float32)
+    else:
+        data = np.asarray(data, dtype=np.float32)
+    if sr != 16000 and len(data) > 0:
+        data = soxr.resample(data, sr, 16000, quality="HQ").astype(np.float32)
+    # Gentle local peak normalization ONLY on quiet targeted slices so whispered words recover cleanly
+    if len(data) > 0:
+        rms = float(np.sqrt(np.mean(data * data) + 1e-12))
+        if 0.002 <= rms < 0.07:
+            data = np.clip(data * min(3.8, 0.10 / rms), -0.96, 0.96).astype(np.float32)
+    return data, total_dur
+
+
+def targeted_scan_transcription(
+    audio_wav_path: str | Path,
+    segments: list[Segment],
+    scan_mode: str,
+    source_language: str,
+    model_id: str,
+    settings: AppSettings,
+    segment_id: int | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    context_margin_sec: float = 0.45,
+    story_context: str = "",
+    allow_singing: bool = False,
+    respect_verified: bool = True,
+) -> dict[str, Any]:
+    """
+    Targeted Transcription Scan & Repair — NEVER reprocesses the entire video!
+    Supports 4 modes:
+      - 'selected_segment': re-scan ONLY segment_id (±context_margin_sec)
+      - 'all_unclear': re-scan ONLY unclear / low-confidence / flagged segments
+      - 'missing_speech': scan ONLY active-speech gaps missing from transcript
+      - 'custom_range': re-scan ONLY [start_sec, end_sec] (±context_margin_sec)
+
+    Returns non-destructive comparison candidates with word-level diffs and timestamps
+    so the user can inspect and Accept, Reject, or Restore Previous!
+    """
+    mode = (scan_mode or "selected_segment").strip().lower()
+    if mode not in ("selected_segment", "all_unclear", "missing_speech", "custom_range"):
+        raise ValueError(f"Unsupported scan_mode '{scan_mode}'.")
+
+    margin = max(0.10, min(1.50, float(context_margin_sec or 0.45)))
+    lang_entry = LANGUAGES.get(source_language, LANGUAGES["auto"])
+    whisper_lang = lang_entry["whisper"] if isinstance(lang_entry["whisper"], str) else None
+    eff_model_id = "whisper-khmer" if (whisper_lang == "km" and model_id != "whisper-khmer") else model_id
+    try:
+        model, device_used = get_whisper_model(eff_model_id, settings, force_cpu=False)
+    except Exception:
+        eff_model_id = model_id
+        model, device_used = get_whisper_model(eff_model_id, settings, force_cpu=False)
+
+    story_prompt = _clean_story_prompt(story_context)
+    ordered = sorted(segments or [], key=lambda s: (s.start, s.id))
+
+    with sf.SoundFile(str(audio_wav_path)) as f_meta:
+        total_dur = len(f_meta) / float(max(1, f_meta.samplerate))
+
+    candidates: list[dict[str, Any]] = []
+    skipped_protected_ids: list[int] = []
+    scanned_slices = 0
+    total_scanned_sec = 0.0
+
+    def _decode_slice(w_s: float, w_e: float, orig_s: float, orig_e: float) -> tuple[str, float, float, float, str]:
+        nonlocal scanned_slices, total_scanned_sec
+        clip, _ = _read_audio_slice_16k(audio_wav_path, w_s, w_e)
+        if len(clip) < 1600:
+            return "", orig_s, orig_e, 0.0, "empty_slice"
+        scanned_slices += 1
+        total_scanned_sec += len(clip) / 16000.0
+        evt = classify_audio_window(clip, 16000, allow_singing=allow_singing)
+        if not evt["should_transcribe"] and evt["music_prob"] >= 0.65 and evt["speech_prob"] < 0.08:
+            return "", orig_s, orig_e, 0.0, f"non_speech:{evt['event_class']}"
+
+        gen, info = _decode_window(model, clip, whisper_lang, mode="high_accuracy", use_vad=False, initial_prompt=story_prompt)
+        raws = list(gen)
+        if not raws:
+            return "", orig_s, orig_e, 0.0, "no_speech_detected"
+
+        # Keep words/segments whose midpoint falls inside [orig_s - 0.15, orig_e + 0.15] so margin context doesn't bleed neighbor lines!
+        kept_texts: list[str] = []
+        kept_starts: list[float] = []
+        kept_ends: list[float] = []
+        lps: list[float] = []
+        for r in raws:
+            abs_s = w_s + float(r.start)
+            abs_e = w_s + float(r.end)
+            words = list(getattr(r, "words", None) or [])
+            if words and (orig_e - orig_s) < (w_e - w_s) - 0.15:
+                in_words = []
+                for w in words:
+                    ws = w_s + float(getattr(w, "start", r.start))
+                    we = w_s + float(getattr(w, "end", r.end))
+                    mid = 0.5 * (ws + we)
+                    if (orig_s - 0.14) <= mid <= (orig_e + 0.14):
+                        in_words.append((ws, we, str(getattr(w, "word", "") or "")))
+                if in_words:
+                    kept_starts.append(in_words[0][0])
+                    kept_ends.append(in_words[-1][1])
+                    kept_texts.append("".join(x[2] for x in in_words).strip())
+                    lps.append(float(getattr(r, "avg_logprob", -0.5) or -0.5))
+                    continue
+            mid_r = 0.5 * (abs_s + abs_e)
+            if (orig_s - 0.18) <= mid_r <= (orig_e + 0.18) or (abs_s <= orig_e and abs_e >= orig_s):
+                txt_r = re.sub(r"\s+", " ", (r.text or "").strip())
+                if txt_r:
+                    kept_texts.append(txt_r)
+                    kept_starts.append(max(orig_s - 0.15, abs_s))
+                    kept_ends.append(min(orig_e + 0.15, abs_e))
+                    lps.append(float(getattr(r, "avg_logprob", -0.5) or -0.5))
+
+        merged = _clean_stutter_repetition(" ".join(kept_texts).strip())
+        dl = whisper_lang or getattr(info, "language", None) or "en"
+        det_lang = "zh-CN" if dl == "zh" else dl
+        merged = _clean_khmer_and_mixed_transcript(merged, det_lang, source_language)
+        if not merged or _is_hallucination_or_garbage(merged, max(0.3, orig_e - orig_s)):
+            return "", orig_s, orig_e, 0.0, "filtered_hallucination"
+
+        avg_lp = float(np.mean(lps)) if lps else -0.55
+        conf = round(max(0.05, min(0.99, math.exp(max(-3.0, avg_lp)))), 2)
+        ns = round(min(kept_starts), 2) if kept_starts else round(orig_s, 2)
+        ne = round(max(kept_ends), 2) if kept_ends else round(orig_e, 2)
+        if ne <= ns + 0.08:
+            ns, ne = round(orig_s, 2), round(orig_e, 2)
+        return merged, ns, ne, conf, "ok"
+
+    # 1. SELECTED SEGMENT or ALL UNCLEAR
+    if mode in ("selected_segment", "all_unclear"):
+        targets: list[Segment] = []
+        if mode == "selected_segment":
+            if segment_id is None:
+                raise ValueError("segment_id is required for selected_segment scan.")
+            targets = [s for s in ordered if s.id == int(segment_id)]
+        else:
+            for s in ordered:
+                if s.unclear_flag or s.needs_review or s.confidence < 0.72 or s.confidence_color in ("yellow", "red") or bool(s.unclear_words) or s.missing_speech_warning:
+                    if respect_verified and (getattr(s, "manually_verified", False) or s.user_edited_orig):
+                        skipped_protected_ids.append(s.id)
+                        continue
+                    targets.append(s)
+            targets = targets[:40]
+
+        for seg in targets:
+            is_protected = bool(getattr(seg, "manually_verified", False) or seg.user_edited_orig)
+            w_s = max(0.0, seg.start - margin)
+            w_e = min(total_dur, seg.end + margin)
+            new_txt, ns, ne, new_conf, status_note = _decode_slice(w_s, w_e, seg.start, seg.end)
+            old_txt = (seg.original_text or "").strip()
+            changed = bool(new_txt and (_normalize_for_dedupe(new_txt) != _normalize_for_dedupe(old_txt) or abs(ns - seg.start) >= 0.08 or abs(ne - seg.end) >= 0.08))
+            candidates.append({
+                "candidate_id": f"upd_{seg.id}",
+                "action": "update",
+                "segment_id": seg.id,
+                "old_text": old_txt,
+                "new_text": new_txt or old_txt,
+                "old_start": round(seg.start, 2),
+                "old_end": round(seg.end, 2),
+                "new_start": ns if new_txt else round(seg.start, 2),
+                "new_end": ne if new_txt else round(seg.end, 2),
+                "confidence_before": round(float(seg.confidence or 0.0), 2),
+                "confidence_after": new_conf if new_txt else round(float(seg.confidence or 0.0), 2),
+                "word_diff": compute_transcript_word_diff(old_txt, new_txt or old_txt),
+                "changed": changed,
+                "status_note": status_note,
+                "protected_by_user": is_protected,
+                "preserved_speaker_id": seg.speaker_id,
+                "preserved_translation_approved": bool(getattr(seg, "translation_approved", False)),
+                "has_repair_history": bool(getattr(seg, "repair_history", [])),
+            })
+
+    # 2. MISSING SPEECH ONLY (scans ONLY un-transcribed active-speech gaps!)
+    elif mode == "missing_speech":
+        gaps: list[tuple[float, float]] = []
+        prev_t = 0.0
+        for s in ordered:
+            if s.start - prev_t >= 0.85:
+                gaps.append((prev_t, s.start))
+            prev_t = max(prev_t, s.end)
+        if total_dur - prev_t >= 0.85:
+            gaps.append((prev_t, total_dur))
+
+        for g_idx, (gs, ge) in enumerate(gaps[:35]):
+            # Fast energy check on just this gap slice before touching Whisper!
+            slice_clip, _ = _read_audio_slice_16k(audio_wav_path, gs, ge)
+            if len(slice_clip) < 3200:
+                continue
+            rms_db = 20.0 * math.log10(float(np.sqrt(np.mean(slice_clip * slice_clip) + 1e-12)))
+            if rms_db < -46.0:
+                continue
+            w_s = max(0.0, gs - min(margin, 0.25))
+            w_e = min(total_dur, ge + min(margin, 0.25))
+            new_txt, ns, ne, new_conf, status_note = _decode_slice(w_s, w_e, gs, ge)
+            if new_txt and new_conf >= 0.45:
+                # Pick nearest existing speaker as default suggestion
+                nearest_spk = "SPEAKER_0001"
+                if ordered:
+                    nearest = min(ordered, key=lambda s: min(abs(s.end - ns), abs(s.start - ne)))
+                    nearest_spk = nearest.speaker_id
+                candidates.append({
+                    "candidate_id": f"ins_{g_idx}_{int(ns*100)}",
+                    "action": "insert",
+                    "segment_id": None,
+                    "old_text": "",
+                    "new_text": new_txt,
+                    "old_start": round(gs, 2),
+                    "old_end": round(ge, 2),
+                    "new_start": max(round(gs, 2), ns),
+                    "new_end": min(round(ge, 2), ne) if ne > gs + 0.15 else round(ge, 2),
+                    "confidence_before": 0.0,
+                    "confidence_after": new_conf,
+                    "word_diff": compute_transcript_word_diff("", new_txt),
+                    "changed": True,
+                    "status_note": status_note,
+                    "protected_by_user": False,
+                    "preserved_speaker_id": nearest_spk,
+                    "preserved_translation_approved": False,
+                    "has_repair_history": False,
+                })
+
+    # 3. CUSTOM TIME RANGE
+    elif mode == "custom_range":
+        if start_sec is None or end_sec is None or float(end_sec) <= float(start_sec) + 0.15:
+            raise ValueError("Valid start_sec and end_sec (end > start + 0.15s) are required for custom_range scan.")
+        cs = max(0.0, float(start_sec))
+        ce = min(total_dur, float(end_sec))
+        w_s = max(0.0, cs - margin)
+        w_e = min(total_dur, ce + margin)
+        overlapping = [s for s in ordered if s.end > cs + 0.05 and s.start < ce - 0.05]
+        new_txt, ns, ne, new_conf, status_note = _decode_slice(w_s, w_e, cs, ce)
+        if len(overlapping) == 1:
+            seg = overlapping[0]
+            old_txt = (seg.original_text or "").strip()
+            candidates.append({
+                "candidate_id": f"upd_{seg.id}",
+                "action": "update",
+                "segment_id": seg.id,
+                "old_text": old_txt,
+                "new_text": new_txt or old_txt,
+                "old_start": round(seg.start, 2),
+                "old_end": round(seg.end, 2),
+                "new_start": ns if new_txt else round(seg.start, 2),
+                "new_end": ne if new_txt else round(seg.end, 2),
+                "confidence_before": round(float(seg.confidence or 0.0), 2),
+                "confidence_after": new_conf if new_txt else round(float(seg.confidence or 0.0), 2),
+                "word_diff": compute_transcript_word_diff(old_txt, new_txt or old_txt),
+                "changed": bool(new_txt and _normalize_for_dedupe(new_txt) != _normalize_for_dedupe(old_txt)),
+                "status_note": status_note,
+                "protected_by_user": bool(getattr(seg, "manually_verified", False) or seg.user_edited_orig),
+                "preserved_speaker_id": seg.speaker_id,
+                "preserved_translation_approved": bool(getattr(seg, "translation_approved", False)),
+                "has_repair_history": bool(getattr(seg, "repair_history", [])),
+            })
+        elif new_txt:
+            nearest_spk = overlapping[0].speaker_id if overlapping else (ordered[0].speaker_id if ordered else "SPEAKER_0001")
+            old_joined = " ".join(s.original_text for s in overlapping).strip()
+            candidates.append({
+                "candidate_id": f"ins_range_{int(cs*100)}",
+                "action": "insert",
+                "segment_id": overlapping[0].id if overlapping else None,
+                "old_text": old_joined,
+                "new_text": new_txt,
+                "old_start": round(cs, 2),
+                "old_end": round(ce, 2),
+                "new_start": round(max(cs, ns), 2),
+                "new_end": round(min(ce, ne) if ne > cs + 0.15 else ce, 2),
+                "confidence_before": round(float(overlapping[0].confidence), 2) if overlapping else 0.0,
+                "confidence_after": new_conf,
+                "word_diff": compute_transcript_word_diff(old_joined, new_txt),
+                "changed": True,
+                "status_note": status_note,
+                "protected_by_user": any(getattr(s, "manually_verified", False) or s.user_edited_orig for s in overlapping),
+                "preserved_speaker_id": nearest_spk,
+                "preserved_translation_approved": any(getattr(s, "translation_approved", False) for s in overlapping),
+                "has_repair_history": False,
+            })
+
+    return {
+        "scan_mode": mode,
+        "model_used": eff_model_id,
+        "device_used": device_used,
+        "context_margin_sec": margin,
+        "scanned_slices": scanned_slices,
+        "total_audio_scanned_sec": round(total_scanned_sec, 2),
+        "total_video_duration_sec": round(total_dur, 2),
+        "candidates": candidates,
+        "skipped_protected_ids": skipped_protected_ids,
+    }
+
+
+def apply_targeted_repair(
+    project: Any,
+    repairs: list[dict[str, Any]],
+    decision: str = "accept",
+    force_overwrite_verified: bool = False,
+) -> dict[str, Any]:
+    """
+    Apply user decision ('accept' | 'reject' | 'restore') for Targeted Transcription Repair:
+      - Preserves verified/user-edited segments unless force_overwrite_verified=True
+      - Preserves existing speaker assignments & approved translations
+      - Records full undoable repair_history on each segment!
+    """
+    import time as _time
+
+    dec = (decision or "accept").strip().lower()
+    if dec == "reject":
+        return {"decision": "reject", "updated_ids": [], "inserted_ids": [], "restored_ids": [], "skipped_protected_ids": []}
+
+    seg_map = {s.id: s for s in (project.segments or [])}
+    updated_ids: list[int] = []
+    inserted_ids: list[int] = []
+    restored_ids: list[int] = []
+    skipped_protected_ids: list[int] = []
+
+    if dec == "restore":
+        for item in repairs or []:
+            sid = item.get("segment_id")
+            if sid is None or int(sid) not in seg_map:
+                continue
+            seg = seg_map[int(sid)]
+            hist = list(getattr(seg, "repair_history", []) or [])
+            if not hist:
+                continue
+            prev = hist.pop()
+            seg.repair_history = hist
+            seg.original_text = str(prev.get("original_text", seg.original_text))
+            seg.start = round(float(prev.get("start", seg.start)), 2)
+            seg.end = round(float(prev.get("end", seg.end)), 2)
+            seg.confidence = round(float(prev.get("confidence", seg.confidence)), 2)
+            seg.source_text_hash = compute_text_hash(seg.original_text)
+            seg.unclear_flag = bool(seg.confidence < 0.65)
+            _assign_confidence_indicators(seg)
+            restored_ids.append(seg.id)
+        return {
+            "decision": "restore",
+            "updated_ids": [],
+            "inserted_ids": [],
+            "restored_ids": restored_ids,
+            "skipped_protected_ids": [],
+        }
+
+    # decision == 'accept'
+    next_id = max((s.id for s in (project.segments or [])), default=0) + 1
+    for item in repairs or []:
+        action = str(item.get("action") or "update").lower()
+        new_text = str(item.get("new_text") or "").strip()
+        if not new_text:
+            continue
+        if action == "update" and item.get("segment_id") is not None and int(item["segment_id"]) in seg_map:
+            seg = seg_map[int(item["segment_id"])]
+            if not force_overwrite_verified and (getattr(seg, "manually_verified", False) or seg.user_edited_orig):
+                skipped_protected_ids.append(seg.id)
+                continue
+            # Push snapshot to repair_history BEFORE modifying
+            hist = list(getattr(seg, "repair_history", []) or [])
+            hist.append({
+                "original_text": seg.original_text,
+                "start": round(seg.start, 2),
+                "end": round(seg.end, 2),
+                "confidence": round(float(seg.confidence or 0.0), 2),
+                "repaired_at": round(_time.time(), 2),
+            })
+            seg.repair_history = hist[-15:]
+            seg.original_text = new_text
+            if item.get("new_start") is not None and item.get("new_end") is not None:
+                ns = round(float(item["new_start"]), 2)
+                ne = round(float(item["new_end"]), 2)
+                if ne > ns + 0.08:
+                    seg.start = ns
+                    seg.end = ne
+            if item.get("confidence_after") is not None:
+                seg.confidence = round(max(0.05, min(0.99, float(item["confidence_after"]))), 2)
+            seg.source_text_hash = compute_text_hash(seg.original_text)
+            seg.refined_pass2 = True
+            seg.missing_speech_warning = False
+            seg.unclear_flag = bool(seg.confidence < 0.65)
+            seg.needs_review = bool(seg.confidence < 0.70)
+            _assign_confidence_indicators(seg)
+            # Strictly preserve seg.speaker_id and seg.translated_text / seg.translation_approved!
+            updated_ids.append(seg.id)
+        elif action == "insert":
+            ns = round(float(item.get("new_start", item.get("old_start", 0.0))), 2)
+            ne = round(float(item.get("new_end", item.get("old_end", ns + 1.0))), 2)
+            if ne <= ns + 0.08:
+                ne = round(ns + 0.6, 2)
+            new_seg = Segment(
+                id=next_id,
+                start=ns,
+                end=ne,
+                speaker_id=str(item.get("preserved_speaker_id") or "SPEAKER_0001"),
+                original_language=getattr(project, "detected_language", "") or getattr(project, "source_language", "auto"),
+                original_text=new_text,
+                confidence=round(float(item.get("confidence_after", 0.78)), 2),
+                source_text_hash=compute_text_hash(new_text),
+                refined_pass2=True,
+                status="transcribed",
+            )
+            _assign_confidence_indicators(new_seg)
+            project.segments.append(new_seg)
+            inserted_ids.append(next_id)
+            next_id += 1
+
+    if inserted_ids:
+        project.segments.sort(key=lambda s: (s.start, s.id))
+        for idx, s in enumerate(project.segments, start=1):
+            s.id = idx
+
+    return {
+        "decision": "accept",
+        "updated_ids": updated_ids,
+        "inserted_ids": inserted_ids,
+        "restored_ids": [],
+        "skipped_protected_ids": skipped_protected_ids,
+    }

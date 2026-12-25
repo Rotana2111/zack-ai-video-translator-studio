@@ -529,7 +529,11 @@ def analyze_project_autofit_status(project: Project) -> dict[str, Any]:
         seg.autofit_available_sec = round(avail_dur, 3)
         seg.gap_after_sec = round(gap_after, 3)
 
-        cur_text = (seg.translated_text or seg.original_text or "").strip()
+        cur_text = (
+            (seg.shortened_dubbing_translation or "").strip()
+            if getattr(seg, "use_shortened_for_dub", False) and (getattr(seg, "shortened_dubbing_translation", "") or "").strip()
+            else (seg.translated_text or seg.original_text or "").strip()
+        )
         cur_hash = compute_text_hash(cur_text) if cur_text else ""
 
         raw_exists = bool(seg.voice_audio_path and os.path.exists(seg.voice_audio_path))
@@ -721,7 +725,11 @@ def autofit_project_segments(
         avail_dur = float(win.get("available_duration", max(0.3, seg.end - seg.start)))
         seg.autofit_available_sec = round(avail_dur, 4)
 
-        cur_text = (seg.translated_text or seg.original_text or "").strip()
+        cur_text = (
+            (seg.shortened_dubbing_translation or "").strip()
+            if getattr(seg, "use_shortened_for_dub", False) and (getattr(seg, "shortened_dubbing_translation", "") or "").strip()
+            else (seg.translated_text or seg.original_text or "").strip()
+        )
         cur_hash = compute_text_hash(cur_text) if cur_text else ""
 
         if not seg.voice_audio_path or not os.path.exists(seg.voice_audio_path):
@@ -1006,7 +1014,11 @@ def apply_manual_segment_speed(
     target_sr = int(settings.audio_sample_rate or 24000)
     voices_dir = Path(project.project_dir) / "voices"
     voices_dir.mkdir(parents=True, exist_ok=True)
-    cur_text = (seg.translated_text or seg.original_text or "").strip()
+    cur_text = (
+        (seg.shortened_dubbing_translation or "").strip()
+        if getattr(seg, "use_shortened_for_dub", False) and (getattr(seg, "shortened_dubbing_translation", "") or "").strip()
+        else (seg.translated_text or seg.original_text or "").strip()
+    )
     cur_hash = compute_text_hash(cur_text) if cur_text else f"seg{seg.id}"
 
     y_raw = _read_mono_f32(seg.voice_audio_path, target_sr)
