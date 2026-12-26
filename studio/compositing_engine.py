@@ -42,6 +42,7 @@ from studio.models import (
     Project,
     RenderSettings,
     SponsorAd,
+    VideoEnhanceSettings,
     VideoMetadata,
 )
 from studio.perf_monitor import perf_monitor
@@ -80,9 +81,66 @@ def _has_audio_stream(video_path: str) -> bool:
         return False
 
 
+def has_active_video_enhance(enh: VideoEnhanceSettings | None) -> bool:
+    if not enh or not enh.enabled:
+        return False
+    if float(enh.denoise_strength or 0.0) > 0.01:
+        return True
+    if float(enh.sharpen_strength or 0.0) > 0.01:
+        return True
+    if (enh.upscale_mode or "original").lower() not in ("", "original"):
+        return True
+    if abs(float(enh.brightness or 0.0)) > 0.005:
+        return True
+    if abs(float(enh.contrast if enh.contrast is not None else 1.0) - 1.0) > 0.005:
+        return True
+    if abs(float(enh.saturation if enh.saturation is not None else 1.0) - 1.0) > 0.005:
+        return True
+    if (enh.aspect_ratio or "original").lower() not in ("", "original"):
+        return True
+    if bool(enh.stabilize):
+        return True
+    return False
+
+
+def compute_enhanced_dimensions(src_w: int, src_h: int, enh: VideoEnhanceSettings | None) -> tuple[int, int]:
+    """Compute final even (width, height) honoring V3 Upscale + Aspect Ratio conversion."""
+    w = max(16, int(src_w or 1280))
+    h = max(16, int(src_h or 720))
+    if not has_active_video_enhance(enh):
+        return _clamp_even(w, 16, 3840), _clamp_even(h, 16, 2160)
+
+    assert enh is not None
+    up_map = {"1080p": 1080, "1440p": 1440, "2160p": 2160}
+    up_short = up_map.get((enh.upscale_mode or "original").lower(), 0)
+    ar = (enh.aspect_ratio or "original").lower()
+
+    if ar in ("16:9", "9:16", "1:1", "4:5"):
+        base_short = up_short if up_short > 0 else max(720, min(w, h))
+        if ar == "16:9":
+            tw, th = int(round(base_short * 16 / 9)), base_short
+        elif ar == "9:16":
+            tw, th = base_short, int(round(base_short * 16 / 9))
+        elif ar == "1:1":
+            tw, th = base_short, base_short
+        else:  # 4:5
+            tw, th = base_short, int(round(base_short * 5 / 4))
+        return _clamp_even(tw, 16, 3840), _clamp_even(th, 16, 3840)
+
+    if up_short > 0:
+        cur_short = min(w, h)
+        if cur_short < up_short:
+            scale = up_short / float(max(1, cur_short))
+            return _clamp_even(int(round(w * scale)), 16, 3840), _clamp_even(int(round(h * scale)), 16, 3840)
+
+    return _clamp_even(w, 16, 3840), _clamp_even(h, 16, 2160)
+
+
 def has_active_compositing(cfg: CompositingConfig | None) -> bool:
     if not cfg:
         return False
+    if has_active_video_enhance(getattr(cfg, "enhance", None)):
+        return True
     if any(m.enabled for m in (cfg.masks or [])):
         return True
     if any(l.enabled and l.image_path and os.path.exists(l.image_path) for l in (cfg.logos or [])):
@@ -228,20 +286,64 @@ def _build_stage_a_filtergraph(
         v_idx += 1
         return f"v_{tag}_{v_idx}"
 
-    # Normalize base stream pixel format to RGBA-friendly yuv420p/format first
+    is_preview = preview_timestamp_sec is not None
+
+    # Normalize base stream & apply V3 AI Video Quality Enhancement (only when enabled!)
+    enh = getattr(comp, "enhance", None)
+    enh_active = has_active_video_enhance(enh)
     base_lbl = _next_v("base")
-    if target_scale_filter:
+    if enh_active and enh is not None and (enh.aspect_ratio or "original").lower() in ("16:9", "9:16", "1:1", "4:5"):
+        fill_mode = (enh.aspect_fill_mode or "pad_black").lower()
+        if fill_mode == "pad_blur":
+            bg_s = _next_v("ebg")
+            fg_s = _next_v("efg")
+            bg_f = _next_v("ebgb")
+            fg_f = _next_v("efgf")
+            fparts.append(f"[{cur_v}]split=2[{bg_s}][{fg_s}]")
+            fparts.append(f"[{bg_s}]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{H},gblur=sigma=24,setsar=1[{bg_f}]")
+            fparts.append(f"[{fg_s}]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd,setsar=1[{fg_f}]")
+            fparts.append(f"[{bg_f}][{fg_f}]overlay=(W-w)/2:(H-h)/2,format=yuv420p[{base_lbl}]")
+        elif fill_mode == "crop_fill":
+            fparts.append(f"[{cur_v}]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd,crop={W}:{H},setsar=1,format=yuv420p[{base_lbl}]")
+        else:
+            fparts.append(f"[{cur_v}]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p[{base_lbl}]")
+    elif enh_active and enh is not None and (enh.upscale_mode or "original").lower() not in ("", "original"):
+        fparts.append(f"[{cur_v}]scale={W}:{H}:flags=lanczos+accurate_rnd,setsar=1,format=yuv420p[{base_lbl}]")
+    elif target_scale_filter:
         fparts.append(f"[{cur_v}]{target_scale_filter},setsar=1,format=yuv420p[{base_lbl}]")
     else:
         fparts.append(f"[{cur_v}]setsar=1,format=yuv420p[{base_lbl}]")
     cur_v = base_lbl
 
+    if enh_active and enh is not None:
+        e_filters: list[str] = []
+        if bool(enh.stabilize) and not is_preview:
+            e_filters.append("deshake=rx=16:ry=16:edge=mirror")
+        dn = max(0.0, min(1.0, float(enh.denoise_strength or 0.0)))
+        if dn > 0.01:
+            luma_s = round(dn * 6.0, 2)
+            chroma_s = round(dn * 4.5, 2)
+            luma_t = round(dn * 7.0, 2)
+            chroma_t = round(dn * 5.0, 2)
+            e_filters.append(f"hqdn3d={luma_s}:{chroma_s}:{luma_t}:{chroma_t}")
+        sh = max(0.0, min(1.0, float(enh.sharpen_strength or 0.0)))
+        if sh > 0.01:
+            sh_amt = round(sh * 1.5, 2)
+            e_filters.append(f"unsharp=5:5:{sh_amt}:5:5:0.0")
+        br = max(-0.5, min(0.5, float(enh.brightness or 0.0)))
+        ct = max(0.5, min(2.0, float(enh.contrast if enh.contrast is not None else 1.0)))
+        st = max(0.0, min(2.5, float(enh.saturation if enh.saturation is not None else 1.0)))
+        if abs(br) > 0.005 or abs(ct - 1.0) > 0.005 or abs(st - 1.0) > 0.005:
+            e_filters.append(f"eq=brightness={br:.3f}:contrast={ct:.3f}:saturation={st:.3f}")
+        if e_filters:
+            enh_lbl = _next_v("enh")
+            fparts.append(f"[{cur_v}]{','.join(e_filters)},format=yuv420p[{enh_lbl}]")
+            cur_v = enh_lbl
+
     stage_order = list(comp.stage_order or ["masks", "subtitles", "logos", "kols", "sponsors"])
     for req_stage in ("masks", "subtitles", "logos", "kols"):
         if req_stage not in stage_order:
             stage_order.append(req_stage)
-
-    is_preview = preview_timestamp_sec is not None
 
     for stage in stage_order:
         # ------------------------------------------------------------------
@@ -661,22 +763,29 @@ def render_composited_video(
     elif render_settings.trim_start > 0:
         target_dur = max(0.5, target_dur - render_settings.trim_start)
 
-    # Compute target output resolution cleanly
+    # Compute target output resolution cleanly (honoring V3 Video Enhance Upscale & Aspect Ratio!)
     src_w = int(source_meta.width or 1280)
     src_h = int(source_meta.height or 720)
-    res_map = {"2160p": 2160, "1440p": 1440, "1080p": 1080, "720p": 720, "480p": 480}
-    target_short = res_map.get(render_settings.resolution, 0)
-    if target_short == 0 and int(profile_cfg.get("max_height", 0)) > 0:
-        target_short = int(profile_cfg["max_height"])
-    is_portrait = src_h > src_w > 0
-    src_short = min(src_w, src_h) if (src_w > 0 and src_h > 0) else src_h
+    enh = getattr(compositing, "enhance", None)
+    enh_dims_override = has_active_video_enhance(enh) and (
+        (enh.aspect_ratio or "original").lower() not in ("", "original")
+        or (enh.upscale_mode or "original").lower() not in ("", "original")
+    )
     scale_filter = ""
-    out_w, out_h = src_w, src_h
-    if target_short > 0 and src_short > target_short:
-        ratio = target_short / float(src_short)
-        out_w = _clamp_even(int(round(src_w * ratio)), 16, 3840)
-        out_h = _clamp_even(int(round(src_h * ratio)), 16, 2160)
-        scale_filter = f"scale={out_w}:{out_h}"
+    if enh_dims_override:
+        out_w, out_h = compute_enhanced_dimensions(src_w, src_h, enh)
+    else:
+        res_map = {"2160p": 2160, "1440p": 1440, "1080p": 1080, "720p": 720, "480p": 480}
+        target_short = res_map.get(render_settings.resolution, 0)
+        if target_short == 0 and int(profile_cfg.get("max_height", 0)) > 0:
+            target_short = int(profile_cfg["max_height"])
+        src_short = min(src_w, src_h) if (src_w > 0 and src_h > 0) else src_h
+        out_w, out_h = src_w, src_h
+        if target_short > 0 and src_short > target_short:
+            ratio = target_short / float(src_short)
+            out_w = _clamp_even(int(round(src_w * ratio)), 16, 3840)
+            out_h = _clamp_even(int(round(src_h * ratio)), 16, 2160)
+            scale_filter = f"scale={out_w}:{out_h}"
 
     sponsor_events = compute_sponsor_schedule(compositing.sponsors, target_dur)
     has_sponsors = len(sponsor_events) > 0
@@ -830,8 +939,7 @@ def render_composited_preview_frame(
     if not src or not os.path.exists(src):
         raise MediaError("Project source video missing.")
 
-    W = int(project.video.width or 1280)
-    H = int(project.video.height or 720)
+    W, H = compute_enhanced_dimensions(int(project.video.width or 1280), int(project.video.height or 720), getattr(project.compositing, "enhance", None))
     dur = float(project.video.duration or 10.0)
     ts = max(0.0, min(max(0.0, dur - 0.05), float(timestamp_sec or 0.0)))
 

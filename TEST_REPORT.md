@@ -1,4 +1,4 @@
-# Test & Performance Benchmark Report — Zack AI Video Translator Studio v2.0
+# Test & Performance Benchmark Report — Zack AI Video Translator Studio V3 Professional Edition
 
 **Test Date**: 2026-12-26  
 **Environment**: Windows 11 (64-bit), Python 3.11.9 (`venv_studio`), PyTorch 2.6.0+cu124, NVIDIA GeForce RTX 4050 Laptop GPU (6,140 MB VRAM), FFmpeg 9.1.
@@ -74,12 +74,13 @@ Executed via `tests/test_full_studio_28.py`, `tests/test_complete_master_studio.
 
 | Suite | Result | Verified Highlights |
 |---|---|---|
+| `tests/test_v3_professional_suite.py` | **7/7 PASS (15s)** | T1 V3.0.0 version & neutral zero-overhead skip; T2 Video Enhance (Denoise + Sharpen + Brightness/Contrast/Saturation + Deshake: luma `61.0->103.7`, `1.22s` NVENC); T3 9:16 `pad_blur` + 1080p Lanczos Upscale (`1080×1920` video + preview frame, `0.92s`); T4 3-Band Parametric EQ + 100Hz HPF FFT proof (`40Hz -22.0dB`, `2800Hz +6.1dB`, `7000Hz +3.9dB`); T5 Smooth RMS 4:1 Broadcast Compressor (`22.3dB -> 13.6dB` dynamic gap) + Master Fades (`head/mid=0.05`, `tail/mid=0.05`); T6 Asset Audit & Missing-File Detection (`detected_missing=1`, `after_fix_healthy=True`); T7 30s 15-segment 720p Multi-Speaker + EQ + Comp + Blur Mask + Video Enhance Benchmark (`mix=0.28s`, `render=1.63s` on NVENC, **RTF=0.054 / 18.4× realtime!**) |
 | `tests/test_video_compositing_master.py` | **7/7 PASS (118s)** | T1 Multi-Box Blur/Mosaic/Blackout + Keyframes (`blackout=0.0`, `blur_grad=19.5->0.0`, NVENC); T2 Multi-Logo Transparent PNG + Chroma Key JPG (`keyed_corner=[14,30,61]` dark navy, red emblem `[253,18,18]`); T3 Green & Blue-Screen KOL + Despill + Feather + Loop (`6.0s` from `2.0s` clips + audio); T4 Sponsor Mid-Roll `1x/2x/3x/Manual` (`8.0s/10.02s/12.0s/10.0s`) with pixel-verified zero overlay bleed (`before=0.0`, `during=[0,227,253]` pure cyan, `after=0.0`); T5 4 Render Profiles + CPU `libx264` fallback; T6 Multilingual `km`/`en`/`de`/`hi` (5/5 TTS, auto-detected ASR `en`/`de`/`hi`, Wav2Vec2 M/F gender, native translation); T7 8-Track Timeline + `logo_kol_overlap` conflict detection + API persistence |
-| `tests/test_full_studio_28.py` | **28/28 PASS (43s)** | Full 28-item regression suite passed with zero regressions after v2.1 compositing upgrade |
+| `tests/test_full_studio_28.py` | **28/28 PASS (43s)** | Full 28-item regression suite passed with zero regressions |
 | `tests/test_complete_master_studio.py` | **5/5 PASS (38s)** | BGM/SFX ducking, 4-mode targeted ASR, 5-level translation repair, voice preview/cache, multi-episode + 12-metric dashboard |
 | `tests/test_real_project_before_after.py` | **PASS** | Fresh Off The Boat `det_lang=zh-CN`, `avg_qa=100.0/100`, 26.9s drama blob split into 6 clean segments |
 | `tests/test_voice_timeline_sync.py` | **PASS** | All 7 timeline sync checks PASS, reopened MP4 `median_drift=0.000s`, genuine overlap preserved |
-| Standalone EXE v2.1 Live Verify (`verify_exe.py`) | **PASS (67s)** | Booted in `6.0s` (clean env without `venv_studio`), verified `compositing.js` (`45,976 B`), ASR + Khmer translation + Edge-TTS + Multi-Box Blur/Blackout masks + Live FFmpeg Preview Frame + 8-Track Timeline + Composited MP4 Export (`72,637 B`), zero DLL/startup errors |
+| Standalone EXE V3.0.0 Live Verify (`verify_exe.py`) | **PASS (41s)** | Booted in `9.5s` (clean env without `venv_studio`), verified `compositing.js` (`52,589 B`), ASR + Khmer translation + Edge-TTS + V3 Video Enhance + Multi-Box Blur/Blackout masks + Live FFmpeg Preview Frame + 8-Track Timeline + V3 Asset Audit (`healthy=True`) + Composited MP4 Export (`72,542 B`), zero DLL/startup errors |
 
 ---
 

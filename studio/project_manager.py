@@ -586,3 +586,94 @@ def export_project_backup_zip(project: Project) -> Path:
                     continue
                 zf.write(p, arcname=str(p.relative_to(proj_dir)))
     return zip_path
+
+
+def audit_project_assets(project: Project) -> dict[str, Any]:
+    """
+    V3 Asset Management, Missing-File Detection & Render History Audit.
+    Inspects source video, stems, speaker refs, logo images, KOL banners, sponsor clips, and exports.
+    """
+    assets: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+
+    def _check(category: str, label: str, path_str: str | None, required: bool = False):
+        if not path_str:
+            return
+        p = Path(path_str)
+        exists = p.exists() and p.is_file()
+        sz = p.stat().st_size if exists else 0
+        item = {
+            "category": category,
+            "label": label,
+            "path": str(p),
+            "exists": exists,
+            "size_bytes": sz,
+            "required": required,
+        }
+        assets.append(item)
+        if not exists:
+            missing.append(item)
+
+    if project.video and project.video.source_path:
+        _check("source_video", project.video.filename or "Source Video", project.video.source_path, required=True)
+
+    folders = ensure_project_folders(Path(project.project_dir))
+    for stem_name in ("original_24k.wav", "vocals.wav", "bgm.wav", "sfx.wav", "ambient.wav", "mixed_master.wav"):
+        sp = folders["audio"] / stem_name
+        if sp.exists():
+            _check("audio_stem", stem_name, str(sp), required=False)
+
+    for spk in (project.speakers or []):
+        if spk.reference_audio_path:
+            _check("speaker_ref", f"{spk.display_name} Reference", spk.reference_audio_path, required=False)
+
+    comp = getattr(project, "compositing", None)
+    if comp:
+        for lg in (comp.logos or []):
+            if lg.image_path:
+                _check("logo", lg.label, lg.image_path, required=lg.enabled)
+        for kol in (comp.kols or []):
+            if kol.video_path:
+                _check("kol_banner", kol.label, kol.video_path, required=kol.enabled)
+        for ad in (comp.sponsors or []):
+            if ad.video_path:
+                _check("sponsor_ad", ad.label, ad.video_path, required=ad.enabled)
+
+    render_history: list[dict[str, Any]] = []
+    for ex in (project.exports or []):
+        ep = Path(ex.path)
+        ex_exists = ep.exists() and ep.is_file()
+        render_history.append({
+            "id": ex.id,
+            "filename": ex.filename,
+            "path": ex.path,
+            "format": ex.format,
+            "profile": ex.profile,
+            "size_bytes": ep.stat().st_size if ex_exists else ex.size_bytes,
+            "exists": ex_exists,
+            "created_at": ex.created_at,
+        })
+        if not ex_exists:
+            missing.append({"category": "export", "label": ex.filename, "path": ex.path, "exists": False, "size_bytes": 0, "required": False})
+
+    # Compute project folder disk usage
+    proj_bytes = 0
+    for f in Path(project.project_dir).rglob("*"):
+        if f.is_file():
+            try:
+                proj_bytes += f.stat().st_size
+            except OSError:
+                pass
+
+    return {
+        "project_id": project.id,
+        "project_name": project.name,
+        "healthy": len(missing) == 0,
+        "total_assets": len(assets),
+        "missing_count": len(missing),
+        "missing_files": missing,
+        "assets": assets,
+        "render_history": render_history,
+        "project_disk_bytes": proj_bytes,
+        "project_disk_mb": round(proj_bytes / (1024 * 1024), 2),
+    }

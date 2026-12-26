@@ -237,6 +237,16 @@ class AudioMixSettings(BaseModel):
     normalize_dub_loudness: bool = True
     fade_in_sec: float = 0.0
     fade_out_sec: float = 0.0
+    # V3 Professional Audio Mastering (3-Band EQ + Dynamic Range Compressor)
+    eq_enabled: bool = False
+    eq_highpass_hz: int = 80
+    eq_low_db: float = 0.0
+    eq_mid_db: float = 0.0
+    eq_high_db: float = 0.0
+    compressor_enabled: bool = False
+    compressor_threshold_db: float = -16.0
+    compressor_ratio: float = 3.0
+    compressor_makeup_db: float = 2.0
     mixing_mode: str = "auto"  # auto | manual
     original_dialogue_mode: str = "removed"  # removed (A: Original Voice Removed) | background (B: Original Voice Background)
     master_volume: float = 1.0
@@ -373,12 +383,27 @@ class SponsorAd(BaseModel):
     preserve_aspect: bool = True
 
 
+class VideoEnhanceSettings(BaseModel):
+    """V3 AI Video Quality Enhancement: denoise, sharpen, upscale, color grade, aspect ratio & stabilization."""
+    enabled: bool = False
+    denoise_strength: float = 0.0  # 0.0..1.0 -> hqdn3d
+    sharpen_strength: float = 0.0  # 0.0..1.0 -> unsharp
+    upscale_mode: str = "original"  # original | 1080p | 1440p | 2160p (Lanczos)
+    brightness: float = 0.0  # -0.50..+0.50
+    contrast: float = 1.0  # 0.50..2.00
+    saturation: float = 1.0  # 0.00..2.50
+    aspect_ratio: str = "original"  # original | 16:9 | 9:16 | 1:1 | 4:5
+    aspect_fill_mode: str = "pad_black"  # pad_black | pad_blur | crop_fill
+    stabilize: bool = False  # single-pass FFmpeg deshake stabilizer
+
+
 class CompositingConfig(BaseModel):
-    """Unified video compositing, masking, logo, KOL & sponsor ad pipeline settings."""
+    """Unified video compositing, masking, logo, KOL, sponsor ad & video quality enhancement settings."""
     masks: list[MaskBox] = Field(default_factory=list)
     logos: list[LogoOverlay] = Field(default_factory=list)
     kols: list[KolOverlay] = Field(default_factory=list)
     sponsors: list[SponsorAd] = Field(default_factory=list)
+    enhance: VideoEnhanceSettings = Field(default_factory=VideoEnhanceSettings)
     exclude_overlays_during_sponsors: bool = True
     stage_order: list[str] = Field(
         default_factory=lambda: [

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Build Standalone EXE ^& Installer - Zack AI Video Translator Studio v2.0
+title Build Standalone EXE ^& Installer - Zack AI Video Translator Studio V3.0 Professional Edition
 cd /d "%~dp0"
 
 if not exist "venv_studio\Scripts\pyinstaller.exe" (
@@ -32,10 +32,10 @@ for /f "delims=" %%F in ('where ffprobe 2^>nul') do (
 :copied_ffprobe
 
 echo [3/4] Writing release README.txt and VERSION.txt into standalone folder...
-> "dist\ZackAIVideoTranslatorStudio\VERSION.txt" echo Zack AI Video Translator Studio v2.0.0
+> "dist\ZackAIVideoTranslatorStudio\VERSION.txt" echo Zack AI Video Translator Studio V3.0.0 Professional Edition
 (
-echo Zack AI Video Translator Studio v2.0 - Standalone Windows Release
-echo ==================================================================
+echo Zack AI Video Translator Studio V3.0 Professional Edition - Standalone Windows Release
+echo ======================================================================================
 echo 1. Double-click ZackAIVideoTranslatorStudio.exe to launch the Desktop Studio.
 echo    Or run: ZackAIVideoTranslatorStudio.exe --web  ^(browser mode^)
 echo 2. User data, projects, checkpoints, and logs are saved in:
@@ -58,7 +58,7 @@ if defined ISCC_EXE (
     if errorlevel 1 (
         echo [WARN] Inno Setup compilation failed. Portable standalone EXE is still ready in dist\.
     ) else (
-        echo     Installer ready: dist_installer\ZackAIVideoTranslatorStudio_Setup_v2.0.exe
+        echo     Installer ready: dist_installer\ZackAIVideoTranslatorStudio_Setup_v3.0.exe
     )
 ) else (
     echo [INFO] Inno Setup 6 not found. Install via: winget install JRSoftware.InnoSetup

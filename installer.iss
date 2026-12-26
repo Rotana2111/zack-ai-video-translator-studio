@@ -1,9 +1,9 @@
-; Inno Setup 6 Script — Zack AI Video Translator Studio v2.0 Windows Installer
+; Inno Setup 6 Script — Zack AI Video Translator Studio V3 Professional Edition Windows Installer
 ; Installs a completely standalone Windows 10/11 desktop app (no Python or source code required).
 ; Multi-GB AI models (VoxCPM2, Whisper) download externally on first use or via Settings -> Model Manager.
 
-#define MyAppName "Zack AI Video Translator Studio"
-#define MyAppVersion "2.0.0"
+#define MyAppName "Zack AI Video Translator Studio V3"
+#define MyAppVersion "3.0.0"
 #define MyAppPublisher "Zack AI Studio"
 #define MyAppExeName "ZackAIVideoTranslatorStudio.exe"
 
@@ -18,7 +18,7 @@ AllowNoIcons=yes
 SetupIconFile=studio\web\assets\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 OutputDir=dist_installer
-OutputBaseFilename=ZackAIVideoTranslatorStudio_Setup_v2.0
+OutputBaseFilename=ZackAIVideoTranslatorStudio_Setup_v3.0
 Compression=lzma2/fast
 SolidCompression=no
 DiskSpanning=yes

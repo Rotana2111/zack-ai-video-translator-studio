@@ -1,15 +1,18 @@
-# Core Desktop Studio, API, Speech Recognition, Translation, Speaker Analysis & Fallback TTS
+# Core Desktop Studio, API, Speech Recognition, Translation, Speaker Analysis, Audio DSP, Video Compositing & TTS
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 python-multipart>=0.0.9
 pydantic>=2.9.0
 pywebview>=5.3.0
 psutil>=6.0.0
+Pillow>=10.4.0
 numpy>=1.26.0,<2.3.0
 scipy>=1.13.0
 scikit-learn>=1.5.0
 soundfile>=0.12.1
+soxr>=0.5.0
 librosa>=0.10.2
+pyrubberband>=0.4.0
 faster-whisper>=1.1.0
 ctranslate2>=4.5.0
 onnxruntime>=1.19.0

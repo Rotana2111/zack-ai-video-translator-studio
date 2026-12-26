@@ -2,6 +2,25 @@
 
 All notable engineering upgrades, bug fixes, and verified releases for **Zack AI Video Translator Studio**.
 
+## [3.0.0] — 2026-12-26 — V3 Professional Edition
+
+### Added
+- **V3 AI Video Quality Enhancement Engine (`studio/models.py`, `studio/compositing_engine.py`, `studio/web/js/compositing.js`)**:
+  - Configurable **Denoise** (`hqdn3d`), **Sharpen** (`unsharp`), **Color Correction** (Brightness, Contrast, Saturation via `eq`), **Lanczos Upscaling** (`1080p`, `1440p`, `2160p`), **Aspect Ratio Conversion** (`16:9`, `9:16`, `1:1`, `4:5` with `pad_blur` Blurred Background Fit, `pad_black`, and `crop_fill`), and single-pass **Video Stabilization** (`deshake`).
+  - Integrated into both full GPU/CPU renders and `< 1s` live FFmpeg Preview frames, with zero-overhead neutral skip so lossless Stream Copy remains untouched when disabled.
+  - Added dedicated **✨ Video Enhance** tab inside the **🎞 Overlays & Ads** panel.
+- **V3 Professional Audio Mastering DSP (`studio/models.py`, `studio/sync_engine.py`, `studio/web/js/views.js`)**:
+  - **3-Band Broadcast Parametric EQ + Sub-Rumble High-Pass Filter** (`apply_professional_eq`: Butterworth HPF + Audio EQ Cookbook low-shelf 160 Hz, vocal presence peaking 2.8 kHz, high-shelf 6.8 kHz).
+  - **Smooth RMS-Envelope Dynamic Range Broadcast Compressor** (`apply_dynamic_compressor`: 2 ms block RMS follower with asymmetric attack/release, configurable threshold, ratio, and makeup gain).
+  - **Master Fade-In / Fade-Out** integrated directly into the 5-layer Audio Mixer UI & `build_synchronized_mix()`.
+- **V3 Asset Management, Missing-File Detection & Render History (`studio/project_manager.py`, `studio/server.py`, `studio/web/js/views.js`)**:
+  - Added `audit_project_assets()` & `GET /api/projects/{id}/assets/audit` inspecting source video, audio stems, speaker refs, logo images, KOL videos, sponsor clips, export history, and project disk usage, exposed via the **📦 Assets** modal.
+- **V3 Automated Verification & Complete Documentation Suite**:
+  - Added `tests/test_v3_professional_suite.py` (7/7 PASS with FFT spectral EQ proof, 4:1 compressor gain-reduction proof, `1080×1920` 9:16 `pad_blur` check, asset audit missing-file check, and 30s 15-segment 720p NVENC `18.4×–19.7×` realtime benchmark).
+  - Added complete V3 documentation set: `ARCHITECTURE.md`, `FEATURES.md`, `WORKFLOW.md`, `INSTALLATION.md`, `BUILD_EXE.md`, `TROUBLESHOOTING.md`, updated `README.md`, `CHANGELOG.md`, `TEST_REPORT.md`, and `requirements.txt`.
+- **V3.0.0 Standalone Windows EXE & Setup Installer**:
+  - Upgraded `studio/__init__.py`, `installer.iss`, `build_exe.bat`, and UI branding to **V3.0.0 Professional Edition** (`ZackAIVideoTranslatorStudio_Setup_v3.0.exe`).
+
 ## [2.1.0] — 2026-12-26
 
 ### Added

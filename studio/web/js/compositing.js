@@ -79,6 +79,10 @@ window.StudioCompositing = (function () {
     p.compositing.logos = p.compositing.logos || [];
     p.compositing.kols = p.compositing.kols || [];
     p.compositing.sponsors = p.compositing.sponsors || [];
+    p.compositing.enhance = Object.assign(
+      { enabled: false, denoise_strength: 0, sharpen_strength: 0, upscale_mode: "original", brightness: 0, contrast: 1, saturation: 1, aspect_ratio: "original", aspect_fill_mode: "pad_black", stabilize: false },
+      p.compositing.enhance || {}
+    );
     return p.compositing;
   }
 
@@ -468,6 +472,7 @@ window.StudioCompositing = (function () {
           <button class="btn btn-sm ${st.activeTab === "logos" ? "btn-primary" : ""}" data-ov-tab="logos">🖼 Logos (${comp.logos.length})</button>
           <button class="btn btn-sm ${st.activeTab === "kols" ? "btn-primary" : ""}" data-ov-tab="kols">🎥 KOL Banners (${comp.kols.length})</button>
           <button class="btn btn-sm ${st.activeTab === "sponsors" ? "btn-primary" : ""}" data-ov-tab="sponsors">📢 Sponsors (${comp.sponsors.length})</button>
+          <button class="btn btn-sm ${st.activeTab === "enhance" ? "btn-primary" : ""}" data-ov-tab="enhance">✨ Video Enhance${comp.enhance?.enabled ? " ●" : ""}</button>
         </div>
         <div class="toolbar-group" style="gap:5px;flex-wrap:wrap;">
           <button class="btn btn-sm ${st.editOverlayOnVideo ? "btn-warn" : ""}" id="ov-toggle-edit" title="Enable direct dragging & resizing of Masks, Logos & KOL on the Video Preview">✏ ${st.editOverlayOnVideo ? "Editing On Video" : "Edit On Video"}</button>
@@ -810,6 +815,87 @@ window.StudioCompositing = (function () {
       body.querySelectorAll("[data-sp-del]").forEach((b) => {
         b.onclick = () => { A().pushUndo(); comp.sponsors.splice(parseInt(b.dataset.spDel, 10), 1); saveCompositing(true); renderPanel(el, state); };
       });
+    }
+
+    // ------------------ TAB 5: V3 VIDEO QUALITY ENHANCEMENT ------------------
+    else if (st.activeTab === "enhance") {
+      const e = comp.enhance;
+      body.innerHTML = `
+        <div class="studio-card" style="margin:0;padding:10px 12px;display:grid;gap:10px;">
+          <div class="toolbar" style="margin:0;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <label style="font-weight:700;"><input type="checkbox" id="en-enabled" ${e.enabled ? "checked" : ""} /> ✨ Enable V3 Video Quality Enhancement (Zero overhead when OFF)</label>
+            <div class="toolbar-group" style="gap:6px;">
+              <button class="btn btn-xs" id="en-preview">👁 Preview Enhanced Frame</button>
+              <button class="btn btn-xs" id="en-reset">↺ Reset Neutral</button>
+            </div>
+          </div>
+          <div class="toolbar-group small" style="gap:12px;flex-wrap:wrap;">
+            <label>Denoise <input type="range" min="0" max="1" step="0.05" id="en-dn" value="${e.denoise_strength}" style="width:90px;" /> <span class="mono">${Math.round(e.denoise_strength * 100)}%</span></label>
+            <label>Sharpen <input type="range" min="0" max="1" step="0.05" id="en-sh" value="${e.sharpen_strength}" style="width:90px;" /> <span class="mono">${Math.round(e.sharpen_strength * 100)}%</span></label>
+            <label>Brightness <input type="range" min="-0.4" max="0.4" step="0.02" id="en-br" value="${e.brightness}" style="width:90px;" /> <span class="mono">${Number(e.brightness).toFixed(2)}</span></label>
+            <label>Contrast <input type="range" min="0.5" max="1.8" step="0.05" id="en-ct" value="${e.contrast}" style="width:90px;" /> <span class="mono">${Number(e.contrast).toFixed(2)}×</span></label>
+            <label>Saturation <input type="range" min="0" max="2.2" step="0.05" id="en-st" value="${e.saturation}" style="width:90px;" /> <span class="mono">${Number(e.saturation).toFixed(2)}×</span></label>
+          </div>
+          <div class="toolbar-group small" style="gap:12px;flex-wrap:wrap;">
+            <label>Lanczos Upscale
+              <select id="en-up" class="compact-select" style="height:26px;">
+                <option value="original" ${e.upscale_mode === "original" ? "selected" : ""}>Original (No Upscale)</option>
+                <option value="1080p" ${e.upscale_mode === "1080p" ? "selected" : ""}>1080p Full HD</option>
+                <option value="1440p" ${e.upscale_mode === "1440p" ? "selected" : ""}>1440p QHD</option>
+                <option value="2160p" ${e.upscale_mode === "2160p" ? "selected" : ""}>2160p 4K UHD</option>
+              </select>
+            </label>
+            <label>Aspect Ratio
+              <select id="en-ar" class="compact-select" style="height:26px;">
+                <option value="original" ${e.aspect_ratio === "original" ? "selected" : ""}>Original</option>
+                <option value="16:9" ${e.aspect_ratio === "16:9" ? "selected" : ""}>16:9 YouTube / Landscape</option>
+                <option value="9:16" ${e.aspect_ratio === "9:16" ? "selected" : ""}>9:16 TikTok / Reels / Shorts</option>
+                <option value="1:1" ${e.aspect_ratio === "1:1" ? "selected" : ""}>1:1 Square</option>
+                <option value="4:5" ${e.aspect_ratio === "4:5" ? "selected" : ""}>4:5 Social Feed</option>
+              </select>
+            </label>
+            <label>Fill Mode
+              <select id="en-fill" class="compact-select" style="height:26px;">
+                <option value="pad_blur" ${e.aspect_fill_mode === "pad_blur" ? "selected" : ""}>Blurred Background Fit</option>
+                <option value="pad_black" ${e.aspect_fill_mode === "pad_black" ? "selected" : ""}>Clean Black Bars</option>
+                <option value="crop_fill" ${e.aspect_fill_mode === "crop_fill" ? "selected" : ""}>Center Crop Fill</option>
+              </select>
+            </label>
+            <label><input type="checkbox" id="en-stab" ${e.stabilize ? "checked" : ""} /> 🎥 Video Stabilization (Deshake)</label>
+          </div>
+        </div>
+      `;
+      const syncEnh = (rerender = false) => {
+        comp.enhance.enabled = document.getElementById("en-enabled").checked;
+        comp.enhance.denoise_strength = parseFloat(document.getElementById("en-dn").value) || 0;
+        comp.enhance.sharpen_strength = parseFloat(document.getElementById("en-sh").value) || 0;
+        comp.enhance.brightness = parseFloat(document.getElementById("en-br").value) || 0;
+        comp.enhance.contrast = parseFloat(document.getElementById("en-ct").value) || 1;
+        comp.enhance.saturation = parseFloat(document.getElementById("en-st").value) || 1;
+        comp.enhance.upscale_mode = document.getElementById("en-up").value;
+        comp.enhance.aspect_ratio = document.getElementById("en-ar").value;
+        comp.enhance.aspect_fill_mode = document.getElementById("en-fill").value;
+        comp.enhance.stabilize = document.getElementById("en-stab").checked;
+        saveCompositing(false);
+        if (rerender) renderPanel(el, state);
+      };
+      ["en-dn", "en-sh", "en-br", "en-ct", "en-st"].forEach((id) => {
+        const node = document.getElementById(id);
+        node.oninput = () => {
+          const v = parseFloat(node.value);
+          node.nextElementSibling.textContent = (id === "en-dn" || id === "en-sh") ? `${Math.round(v * 100)}%` : id === "en-br" ? v.toFixed(2) : `${v.toFixed(2)}×`;
+        };
+        node.onchange = () => syncEnh(false);
+      });
+      ["en-enabled", "en-up", "en-ar", "en-fill", "en-stab"].forEach((id) => {
+        document.getElementById(id).onchange = () => syncEnh(id === "en-enabled");
+      });
+      document.getElementById("en-preview").onclick = () => { syncEnh(false); setTimeout(() => openLivePreviewModal(), 150); };
+      document.getElementById("en-reset").onclick = () => {
+        comp.enhance = { enabled: false, denoise_strength: 0, sharpen_strength: 0, upscale_mode: "original", brightness: 0, contrast: 1, saturation: 1, aspect_ratio: "original", aspect_fill_mode: "pad_black", stabilize: false };
+        saveCompositing(true);
+        renderPanel(el, state);
+      };
     }
 
     drawVideoOverlayCanvas();

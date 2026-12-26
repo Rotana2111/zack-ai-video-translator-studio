@@ -390,6 +390,7 @@ window.StudioViews = (function () {
                  <div class="meta-kv"><span>Audio</span><strong>${esc((v.audio_codec || "").toUpperCase())} ${v.audio_sample_rate}Hz</strong></div>
                  <div class="toolbar-group" style="margin-top:8px;">
                    <button class="btn btn-xs" id="pb-folder">📂 Folder</button>
+                   <button class="btn btn-xs" id="pb-assets" title="Inspect project assets, missing-file alerts &amp; render history">📦 Assets</button>
                    <a class="btn btn-xs" href="/api/projects/${esc(p.id)}/subtitles/download/srt" download>⬇ SRT</a>
                    <a class="btn btn-xs" href="/api/projects/${esc(p.id)}/subtitles/download/ass" download>⬇ ASS</a>
                  </div>
@@ -429,6 +430,32 @@ window.StudioViews = (function () {
       if (!e.target.closest("button,a")) A().setSelectionContext("video", null, true);
     });
     document.getElementById("pb-folder")?.addEventListener("click", () => A().api(`/api/projects/${p.id}/open-folder`, { method: "POST" }));
+    document.getElementById("pb-assets")?.addEventListener("click", async () => {
+      try {
+        const rep = await A().api(`/api/projects/${p.id}/assets/audit`);
+        const html = `
+          <div style="display:grid;gap:10px;">
+            <div class="toolbar-group" style="gap:8px;flex-wrap:wrap;">
+              <span class="tag ${rep.healthy ? "tag-ok" : "tag-danger"}">${rep.healthy ? "✓ All Assets Healthy" : `⚠ ${rep.missing_count} Missing File(s)`}</span>
+              <span class="tag">📦 ${rep.total_assets} Tracked Assets</span>
+              <span class="tag">💾 Project Disk: ${rep.project_disk_mb} MB</span>
+              <span class="tag">🎬 ${rep.render_history.length} Render Export(s)</span>
+            </div>
+            ${rep.missing_files.length ? `<div class="compat-warning"><strong>Missing Files Detected:</strong><ul>${rep.missing_files.map((x) => `<li><strong>[${esc(x.category)}]</strong> ${esc(x.label)} — <span class="mono small">${esc(x.path)}</span></li>`).join("")}</ul></div>` : ""}
+            <div class="studio-card" style="margin:0;">
+              <div class="small" style="font-weight:700;margin-bottom:6px;">Project Media &amp; Overlay Assets</div>
+              <table class="seg-table"><thead><tr><th>Type</th><th>Name</th><th>Status</th><th>Size</th></tr></thead>
+                <tbody>${rep.assets.map((a) => `<tr><td>${esc(a.category)}</td><td>${esc(a.label)}</td><td>${a.exists ? '<span class="tag tag-ok">OK</span>' : '<span class="tag tag-danger">MISSING</span>'}</td><td class="mono small">${A().formatBytes(a.size_bytes)}</td></tr>`).join("")}</tbody>
+              </table>
+            </div>
+            <div class="studio-card" style="margin:0;">
+              <div class="small" style="font-weight:700;margin-bottom:6px;">Render Export History</div>
+              ${rep.render_history.length ? `<table class="seg-table"><thead><tr><th>File</th><th>Format</th><th>Profile</th><th>Size</th></tr></thead><tbody>${rep.render_history.map((r) => `<tr><td>${esc(r.filename)}</td><td>${esc(r.format.toUpperCase())}</td><td>${esc(r.profile)}</td><td class="mono small">${A().formatBytes(r.size_bytes)}</td></tr>`).join("")}</tbody></table>` : `<div class="small muted">No exports yet.</div>`}
+            </div>
+          </div>`;
+        A().openModal("📦 Project Assets, Missing-File Audit & Render History", html);
+      } catch (err) { A().toast(err.message, "err"); }
+    });
     document.getElementById("pb-all").onclick = () => openProjectsModal();
     el.querySelectorAll("[data-pb-open]").forEach((i) => { i.onclick = () => A().loadProject(i.dataset.pbOpen); });
   }
@@ -2489,6 +2516,23 @@ window.StudioViews = (function () {
             </div>
           </div>
 
+          <div class="studio-card" style="margin:0 0 10px;padding:8px 10px;">
+            <div class="small" style="font-weight:700;margin-bottom:6px;">🎛 V3 Pro Audio Mastering (3-Band Parametric EQ &amp; Dynamic Compressor)</div>
+            <div class="toolbar-group small" style="gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+              <label><input type="checkbox" id="ae-eq-en" ${m.eq_enabled ? "checked" : ""} /> <strong>3-Band EQ</strong></label>
+              <label>HPF(Hz) <input type="number" min="0" max="250" step="10" id="ae-eq-hp" value="${m.eq_highpass_hz ?? 80}" style="width:56px;height:24px;" /></label>
+              <label>Low(dB) <input type="number" min="-12" max="12" step="0.5" id="ae-eq-lo" value="${m.eq_low_db ?? 0}" style="width:54px;height:24px;" /></label>
+              <label>Vocal Mid(dB) <input type="number" min="-12" max="12" step="0.5" id="ae-eq-md" value="${m.eq_mid_db ?? 0}" style="width:54px;height:24px;" /></label>
+              <label>High(dB) <input type="number" min="-12" max="12" step="0.5" id="ae-eq-hi" value="${m.eq_high_db ?? 0}" style="width:54px;height:24px;" /></label>
+            </div>
+            <div class="toolbar-group small" style="gap:10px;flex-wrap:wrap;">
+              <label><input type="checkbox" id="ae-cmp-en" ${m.compressor_enabled ? "checked" : ""} /> <strong>Broadcast Compressor</strong></label>
+              <label>Thresh(dB) <input type="number" min="-40" max="-2" step="1" id="ae-cmp-th" value="${m.compressor_threshold_db ?? -16}" style="width:56px;height:24px;" /></label>
+              <label>Ratio <input type="number" min="1" max="10" step="0.5" id="ae-cmp-ra" value="${m.compressor_ratio ?? 3}" style="width:52px;height:24px;" /></label>
+              <label>Makeup(dB) <input type="number" min="-4" max="12" step="0.5" id="ae-cmp-mk" value="${m.compressor_makeup_db ?? 2}" style="width:52px;height:24px;" /></label>
+            </div>
+          </div>
+
           ${
             rep.warnings?.length
               ? `<div class="compat-warning" style="margin-bottom:8px;"><strong>Separation Quality Notes:</strong> ${rep.warnings.map((w) => esc(w)).join(" · ")}</div>`
@@ -2546,6 +2590,15 @@ window.StudioViews = (function () {
       global_offset_ms: parseInt(document.getElementById("ae-off").value, 10) || 0,
       fade_in_sec: parseFloat(document.getElementById("ae-fi").value) || 0,
       fade_out_sec: parseFloat(document.getElementById("ae-fo").value) || 0,
+      eq_enabled: document.getElementById("ae-eq-en")?.checked ?? false,
+      eq_highpass_hz: parseInt(document.getElementById("ae-eq-hp")?.value ?? 80, 10) || 80,
+      eq_low_db: parseFloat(document.getElementById("ae-eq-lo")?.value ?? 0) || 0,
+      eq_mid_db: parseFloat(document.getElementById("ae-eq-md")?.value ?? 0) || 0,
+      eq_high_db: parseFloat(document.getElementById("ae-eq-hi")?.value ?? 0) || 0,
+      compressor_enabled: document.getElementById("ae-cmp-en")?.checked ?? false,
+      compressor_threshold_db: parseFloat(document.getElementById("ae-cmp-th")?.value ?? -16),
+      compressor_ratio: parseFloat(document.getElementById("ae-cmp-ra")?.value ?? 3) || 3,
+      compressor_makeup_db: parseFloat(document.getElementById("ae-cmp-mk")?.value ?? 2) || 0,
     });
 
     const bindRangeLabel = (inputId) => {
@@ -2566,7 +2619,7 @@ window.StudioViews = (function () {
     masterInp.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
 
     // Auto-save track checkboxes & mode selects immediately so changes stay synced with Export & Preview!
-    ["ae-mmode", "ae-voc", "ae-voc-dn", "ae-dub", "ae-duck", "ae-duck-man", "ae-duck-att", "ae-duck-rel", "ae-duck-fade", "ae-norm", "ae-bgm", "ae-bgm-loop", "ae-sfx", "ae-amb", "ae-orig", "ae-sep-model", "ae-sync"].forEach((id) => {
+    ["ae-mmode", "ae-voc", "ae-voc-dn", "ae-dub", "ae-duck", "ae-duck-man", "ae-duck-att", "ae-duck-rel", "ae-duck-fade", "ae-norm", "ae-bgm", "ae-bgm-loop", "ae-sfx", "ae-amb", "ae-orig", "ae-sep-model", "ae-sync", "ae-eq-en", "ae-eq-hp", "ae-eq-lo", "ae-eq-md", "ae-eq-hi", "ae-cmp-en", "ae-cmp-th", "ae-cmp-ra", "ae-cmp-mk"].forEach((id) => {
       const node = document.getElementById(id);
       if (node) node.onchange = () => A().saveProjectConfig({ audio_mix: readMix() });
     });

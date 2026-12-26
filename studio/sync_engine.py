@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import soxr
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import butter, lfilter, sosfilt, sosfiltfilt
 
 from studio.logging_utils import get_logger
 from studio.media_engine import has_rubberband_filter, probe_audio_duration_exact, run_ffmpeg_simple
@@ -35,6 +35,124 @@ def _rubberband_available() -> bool:
     if _USE_RUBBERBAND is None:
         _USE_RUBBERBAND = has_rubberband_filter()
     return _USE_RUBBERBAND
+
+
+def _biquad_shelf_or_peak(kind: str, fc: float, sr: int, gain_db: float, q: float = 0.707) -> tuple[np.ndarray, np.ndarray]:
+    """Audio EQ Cookbook biquad coefficients for low_shelf, high_shelf, and peaking filters."""
+    fc = max(20.0, min(sr * 0.45, float(fc)))
+    A = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * fc / float(sr)
+    cw = float(np.cos(w0))
+    sw = float(np.sin(w0))
+    alpha = sw / (2.0 * max(0.2, float(q)))
+    if kind == "low_shelf":
+        sq = 2.0 * float(np.sqrt(A)) * alpha
+        b0 = A * ((A + 1.0) - (A - 1.0) * cw + sq)
+        b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw)
+        b2 = A * ((A + 1.0) - (A - 1.0) * cw - sq)
+        a0 = (A + 1.0) + (A - 1.0) * cw + sq
+        a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw)
+        a2 = (A + 1.0) + (A - 1.0) * cw - sq
+    elif kind == "high_shelf":
+        sq = 2.0 * float(np.sqrt(A)) * alpha
+        b0 = A * ((A + 1.0) + (A - 1.0) * cw + sq)
+        b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw)
+        b2 = A * ((A + 1.0) + (A - 1.0) * cw - sq)
+        a0 = (A + 1.0) - (A - 1.0) * cw + sq
+        a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw)
+        a2 = (A + 1.0) - (A - 1.0) * cw - sq
+    else:  # peaking
+        b0 = 1.0 + alpha * A
+        b1 = -2.0 * cw
+        b2 = 1.0 - alpha * A
+        a0 = 1.0 + alpha / A
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha / A
+    b = np.array([b0 / a0, b1 / a0, b2 / a0], dtype=np.float64)
+    a = np.array([1.0, a1 / a0, a2 / a0], dtype=np.float64)
+    return b, a
+
+
+def apply_professional_eq(
+    y: np.ndarray,
+    sr: int,
+    highpass_hz: int = 80,
+    low_db: float = 0.0,
+    mid_db: float = 0.0,
+    high_db: float = 0.0,
+) -> np.ndarray:
+    """V3 3-Band Broadcast Parametric EQ + Sub-Rumble High-Pass Filter."""
+    if len(y) < 64 or sr < 4000:
+        return y
+    out = y.astype(np.float64, copy=True)
+    hp = max(0, min(int(sr * 0.2), int(highpass_hz or 0)))
+    if hp >= 25:
+        sos = butter(2, hp / (0.5 * sr), btype="highpass", output="sos")
+        out = sosfilt(sos, out)
+    low_g = max(-12.0, min(12.0, float(low_db or 0.0)))
+    mid_g = max(-12.0, min(12.0, float(mid_db or 0.0)))
+    high_g = max(-12.0, min(12.0, float(high_db or 0.0)))
+    if abs(low_g) > 0.15:
+        b, a = _biquad_shelf_or_peak("low_shelf", 160.0, sr, low_g, q=0.707)
+        out = lfilter(b, a, out)
+    if abs(mid_g) > 0.15:
+        b, a = _biquad_shelf_or_peak("peaking", 2800.0, sr, mid_g, q=1.0)
+        out = lfilter(b, a, out)
+    if abs(high_g) > 0.15:
+        b, a = _biquad_shelf_or_peak("high_shelf", 6800.0, sr, high_g, q=0.707)
+        out = lfilter(b, a, out)
+    return out.astype(np.float32)
+
+
+def apply_dynamic_compressor(
+    y: np.ndarray,
+    sr: int,
+    threshold_db: float = -16.0,
+    ratio: float = 3.0,
+    makeup_db: float = 2.0,
+    attack_ms: float = 12.0,
+    release_ms: float = 120.0,
+) -> np.ndarray:
+    """V3 Smooth RMS-Envelope Dynamic Range Broadcast Compressor (artifact-free, fast block envelope)."""
+    n = len(y)
+    if n < 64 or sr < 4000:
+        return y
+    ratio = max(1.0, min(12.0, float(ratio or 3.0)))
+    thresh = max(-48.0, min(-1.0, float(threshold_db if threshold_db is not None else -16.0)))
+    makeup = max(-6.0, min(18.0, float(makeup_db or 0.0)))
+
+    hop = max(16, int(round(sr * 0.002)))  # 2ms envelope blocks
+    n_blk = max(1, (n + hop - 1) // hop)
+    padded_len = n_blk * hop
+    sq = np.square(y.astype(np.float32))
+    if padded_len > n:
+        sq = np.pad(sq, (0, padded_len - n))
+    blk_rms = np.sqrt(np.mean(sq.reshape(n_blk, hop), axis=1) + 1e-12)
+    blk_db = 20.0 * np.log10(np.maximum(blk_rms, 1e-6))
+
+    # Asymmetric attack / release envelope smoother in dB domain
+    dt_ms = (hop / float(sr)) * 1000.0
+    a_att = float(np.exp(-dt_ms / max(1.0, attack_ms)))
+    a_rel = float(np.exp(-dt_ms / max(5.0, release_ms)))
+    env_db = np.empty_like(blk_db)
+    cur = float(blk_db[0])
+    for i in range(n_blk):
+        lvl = float(blk_db[i])
+        if lvl > cur:
+            cur = a_att * cur + (1.0 - a_att) * lvl
+        else:
+            cur = a_rel * cur + (1.0 - a_rel) * lvl
+        env_db[i] = cur
+
+    over_db = np.maximum(0.0, env_db - thresh)
+    gain_red_db = over_db * (1.0 - 1.0 / ratio)
+    blk_gain = (10.0 ** ((makeup - gain_red_db) / 20.0)).astype(np.float32)
+
+    # Smooth sample-level linear interpolation of block gain
+    blk_x = (np.arange(n_blk, dtype=np.float32) + 0.5) * hop
+    sample_x = np.arange(n, dtype=np.float32)
+    gain_curve = np.interp(sample_x, blk_x, blk_gain).astype(np.float32)
+    return (y * gain_curve).astype(np.float32)
 
 
 def trim_clip_edges(y: np.ndarray, sr: int, threshold_db: float = -44.0, pad_ms: int = 75) -> np.ndarray:
@@ -887,6 +1005,29 @@ def build_synchronized_mix(
         if master_gain != 1.0:
             acc *= master_gain
 
+    # V3 Professional Audio Mastering: 3-Band Parametric EQ & Dynamic Range Broadcast Compressor
+    eq_applied = False
+    compressor_applied = False
+    if bool(getattr(mix_settings, "eq_enabled", False)) and len(mixed) > 64:
+        mixed = apply_professional_eq(
+            mixed,
+            sample_rate,
+            highpass_hz=int(getattr(mix_settings, "eq_highpass_hz", 80) or 80),
+            low_db=float(getattr(mix_settings, "eq_low_db", 0.0) or 0.0),
+            mid_db=float(getattr(mix_settings, "eq_mid_db", 0.0) or 0.0),
+            high_db=float(getattr(mix_settings, "eq_high_db", 0.0) or 0.0),
+        )
+        eq_applied = True
+    if bool(getattr(mix_settings, "compressor_enabled", False)) and len(mixed) > 64:
+        mixed = apply_dynamic_compressor(
+            mixed,
+            sample_rate,
+            threshold_db=float(getattr(mix_settings, "compressor_threshold_db", -16.0)),
+            ratio=float(getattr(mix_settings, "compressor_ratio", 3.0) or 3.0),
+            makeup_db=float(getattr(mix_settings, "compressor_makeup_db", 2.0) or 0.0),
+        )
+        compressor_applied = True
+
     # Global audio fade in / fade out
     if mix_settings.fade_in_sec > 0 and len(mixed) > 0:
         fn = min(len(mixed) // 2, int(mix_settings.fade_in_sec * sample_rate))
@@ -936,6 +1077,8 @@ def build_synchronized_mix(
         "rms_db": round(float(20.0 * np.log10(rms_master)), 1),
         "clipping_detected": clipping_detected,
         "clipped_samples": clipped_samples,
+        "eq_applied": eq_applied,
+        "compressor_applied": compressor_applied,
         "mixing_mode": "auto" if auto_mix else "manual",
         "track_peaks_db": {
             "original_vocals": round(float(20.0 * np.log10(max(pk_voc, 1e-6))), 1),

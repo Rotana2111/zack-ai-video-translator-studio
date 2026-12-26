@@ -1,6 +1,6 @@
-# Zack AI Video Translator Studio v2.0
+# Zack AI Video Translator Studio V3 Professional Edition
 
-A professional, standalone, GPU-accelerated **Windows 10 / 11 Desktop AI Video Translation & Dubbing Studio** built for accurate multilingual transcription, natural Cambodian Khmer (and multilingual) dubbing translation, consistent multi-speaker voice generation, exact video timeline synchronization, and sequential multi-episode production.
+A professional, standalone, GPU-accelerated **Windows 10 / 11 Desktop AI Video Translation, Dubbing & Video Production Studio** built for accurate multilingual transcription (Khmer, English, German, Hindi & Indian languages, Chinese, Thai, and more), natural Cambodian Khmer dubbing translation, consistent multi-speaker voice generation, exact timeline synchronization, V3 Pro Audio Mastering, 12-stage Video Compositing & Quality Enhancement, and sequential multi-episode production.
 
 ---
 
@@ -39,9 +39,12 @@ A professional, standalone, GPU-accelerated **Windows 10 / 11 Desktop AI Video T
   - **Live FFmpeg Preview & 8-Track Timeline**: Render exact single-frame composited previews in `< 1s`, inspect all 8 tracks (Video, Original Audio, Translated Audio, Subtitles, Logos, Masks, KOL, Sponsors) with automatic overlap conflict detection, and toggle **EN / ខ្មែរ (Khmer)** UI language live.
 - **Expanded Multilingual Audio & Voice Support**:
   - Verified ASR, automatic language detection, acoustic/neural gender detection, translation, and native neural TTS voices for **Khmer (`km`)**, **English (`en`)**, **German (`de`)**, **Hindi (`hi`)**, **Tamil (`ta`)**, **Telugu (`te`)**, **Bengali (`bn`)**, plus Chinese, Thai, Vietnamese, Japanese, Korean, French, Spanish, and more.
-- **12-Metric Quality Control Dashboard & Project Safety**:
-  - Displays all 12 project health metrics with status badges (`Completed` / `Processing` / `Needs Review` / `Failed` / `Warning`) and **clickable segment navigation** straight to affected dialogue lines.
-  - Automatic & manual versioned **Checkpoints**, crash-recovery detection for interrupted projects, one-click rollback (with automatic `pre_restore` safety backup), and portable **Project Backup ZIP** export.
+- **V3 AI Video Quality Enhancement (`studio/compositing_engine.py`, `✨ Video Enhance`)**:
+  - **Denoise** (`hqdn3d`), **Sharpen** (`unsharp`), **Color Correction** (Brightness, Contrast, Saturation via `eq`), **Lanczos Upscaling** (`1080p`, `1440p`, `2160p`), **Aspect Ratio Conversion** (`16:9`, `9:16`, `1:1`, `4:5` with Blurred Background Fit `pad_blur`, Clean Black Bars, or Center Crop), and single-pass **Video Stabilization** (`deshake`) — with zero overhead when disabled.
+- **V3 Pro Audio Mastering DSP (`studio/sync_engine.py`)**:
+  - **3-Band Parametric EQ + Sub-Rumble High-Pass Filter**, **Smooth RMS Dynamic Range Broadcast Compressor**, **Master Fade-In / Fade-Out**, and Soft Mastering Limiter integrated directly into the 5-layer audio mixer.
+- **12-Metric Quality Control Dashboard, Asset Audit & Project Safety**:
+  - Displays all 12 project health metrics with status badges and clickable segment navigation, **📦 Project Assets & Missing-File Detection (`GET /api/projects/{id}/assets/audit`)** with render history and disk usage, versioned **Checkpoints**, crash recovery, and portable **Project Backup ZIP** export.
 
 ---
 
@@ -49,7 +52,7 @@ A professional, standalone, GPU-accelerated **Windows 10 / 11 Desktop AI Video T
 
 1. Build on your development machine by running `build_exe.bat` (bundles the Python runtime, CUDA/CPU AI stack, UI, and `ffmpeg.exe`/`ffprobe.exe` into a standalone Windows application — AI model weights stay external and download on demand).
 2. Install or run on **any Windows 10/11 (64-bit) PC**:
-   - **Installer**: Run `dist_installer\ZackAIVideoTranslatorStudio_Setup_v2.0.exe` (Start Menu + Desktop shortcut + clean Uninstaller).
+   - **Installer**: Run `dist_installer\ZackAIVideoTranslatorStudio_Setup_v3.0.exe` (Start Menu + Desktop shortcut + clean Uninstaller).
    - **Portable**: Copy the `dist\ZackAIVideoTranslatorStudio\` folder to any Windows PC and double-click `ZackAIVideoTranslatorStudio.exe`.
 3. User projects, checkpoints, Voice Character Library, settings, and logs are saved in `%LOCALAPPDATA%\ZackAIVideoTranslatorStudio\studio_data` (or beside the EXE when `portable.flag` is present).
 
@@ -77,6 +80,7 @@ venv_studio\Scripts\python.exe video_translator.py --web    :: Browser Mode (htt
 
 ### Verification Tests
 ```bat
+venv_studio\Scripts\python.exe tests/test_v3_professional_suite.py
 venv_studio\Scripts\python.exe tests/test_video_compositing_master.py
 venv_studio\Scripts\python.exe tests/test_full_studio_28.py
 venv_studio\Scripts\python.exe tests/test_complete_master_studio.py
@@ -91,10 +95,14 @@ venv_studio\Scripts\python.exe tests/test_voice_timeline_sync.py
 - **Slow Video Export**: Keep Resolution & FPS on `original` with Subtitles OFF to engage lossless instant **Stream Copy** (`-c:v copy`).
 
 ### Documentation
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Phase 1 audit, system & V3 pipeline architecture
+- [FEATURES.md](FEATURES.md) — Complete V3 Professional Edition feature catalog
+- [WORKFLOW.md](WORKFLOW.md) — Step-by-step production workflow guide
+- [INSTALLATION.md](INSTALLATION.md) — Windows Installer, Portable & Developer setup
+- [BUILD_EXE.md](BUILD_EXE.md) — Standalone Windows EXE & Inno Setup V3 build guide
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — Diagnostics & common issue fixes
 - [COMPOSITING_PIPELINE.md](COMPOSITING_PIPELINE.md) — 12-stage Video Compositing, Overlays, KOL, Sponsor Mid-Rolls & Multilingual Reference
-- [PROJECT_ARCHITECTURE.md](PROJECT_ARCHITECTURE.md) — System & pipeline architecture
-- [BUILD_INSTRUCTIONS.md](BUILD_INSTRUCTIONS.md) — Standalone Windows EXE & Installer build guide
-- [TEST_REPORT.md](TEST_REPORT.md) — Functional, compositing, multilingual, EXE & benchmark test report
+- [TEST_REPORT.md](TEST_REPORT.md) — Functional, V3, compositing, multilingual, EXE & benchmark test report
 - [CHANGELOG.md](CHANGELOG.md) — Version history & release notes
 
 ### AI Models (Stored Externally, Downloaded On Demand)

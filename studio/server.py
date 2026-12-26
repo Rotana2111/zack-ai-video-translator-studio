@@ -3304,6 +3304,14 @@ def api_get_8track_timeline(project_id: str):
     return build_8track_timeline(proj)
 
 
+@app.get("/api/projects/{project_id}/assets/audit")
+def api_audit_project_assets(project_id: str):
+    from studio.project_manager import audit_project_assets
+
+    proj = _require_project(project_id)
+    return audit_project_assets(proj)
+
+
 # ---------------------------------------------------------------------------
 # Rendering & Export Endpoints
 # ---------------------------------------------------------------------------
