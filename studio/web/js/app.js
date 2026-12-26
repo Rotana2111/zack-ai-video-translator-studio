@@ -822,6 +822,7 @@ window.StudioApp = (function () {
     document.getElementById("hdr-redo").onclick = redo;
     document.getElementById("hdr-clear-ws").onclick = () => window.StudioViews.openClearWorkspaceDialog();
     document.getElementById("hdr-settings").onclick = () => window.StudioViews.openSettingsModal();
+    document.getElementById("hdr-perf")?.addEventListener("click", () => window.StudioViews.openPerformanceDashboardModal());
     document.getElementById("hdr-refresh")?.addEventListener("click", () => refreshAndRevalidateProject());
     document.getElementById("hdr-cache")?.addEventListener("click", () => window.StudioViews.openCacheManagerModal());
     document.getElementById("hdr-theme").onclick = async () => {

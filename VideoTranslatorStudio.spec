@@ -56,6 +56,8 @@ for pkg in (
     "pythonnet",
     "deep_translator",
     "voxcpm",
+    "speechbrain",
+    "hyperpyyaml",
     "tokenizers",
     "huggingface_hub",
     "einops",
@@ -63,6 +65,7 @@ for pkg in (
     "addict",
     "wetext",
     "torchaudio",
+    "pyrubberband",
 ):
     try:
         d, b, h = collect_all(pkg)
@@ -79,6 +82,8 @@ try:
         "transformers",
         "transformers.models.qwen2",
         "transformers.models.llama",
+        "transformers.models.audio_spectrogram_transformer",
+        "transformers.models.wav2vec2",
         "transformers.generation",
     ]
 except Exception:

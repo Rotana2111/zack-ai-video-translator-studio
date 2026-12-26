@@ -25,7 +25,9 @@ import soxr
 from scipy.signal import butter, sosfiltfilt
 
 from studio.config import STUDIO_DATA_DIR
+from studio.hardware import update_model_status
 from studio.logging_utils import get_logger
+from studio.model_manager import model_manager
 
 log = get_logger("voice_analyzer")
 
@@ -181,10 +183,13 @@ def get_ecapa_model() -> tuple[Any | None, str]:
             from speechbrain.utils.fetching import LocalStrategy
 
             dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+            if dev.startswith("cuda"):
+                model_manager.prepare_vram_for("ecapa", keep_keys=("wav2vec2",))
             ECAPA_MODEL_DIR.mkdir(parents=True, exist_ok=True)
             # Load offline directly from local savedir if weights are already present!
             has_local = (ECAPA_MODEL_DIR / "hyperparams.yaml").exists() and (ECAPA_MODEL_DIR / "embedding_model.ckpt").exists()
             src = str(ECAPA_MODEL_DIR) if has_local else ECAPA_HF_REPO
+            t0 = __import__("time").perf_counter()
             clf = EncoderClassifier.from_hparams(
                 source=src,
                 savedir=str(ECAPA_MODEL_DIR),
@@ -194,12 +199,26 @@ def get_ecapa_model() -> tuple[Any | None, str]:
             clf.eval()
             _ECAPA_MODEL = clf
             _ECAPA_DEVICE = dev
+            model_manager.mark_loaded("ecapa", __import__("time").perf_counter() - t0)
+            update_model_status("ecapa", True, "ECAPA-TDNN-192d", dev, "ready")
             log.info("Loaded SpeechBrain ECAPA-TDNN speaker encoder on %s (offline=%s)", dev, has_local)
             return _ECAPA_MODEL, _ECAPA_DEVICE
         except Exception as exc:
             log.warning("SpeechBrain ECAPA-TDNN unavailable (%s); using local acoustic embeddings.", exc)
             _ECAPA_LOAD_FAILED = True
             return None, "cpu"
+
+
+def unload_ecapa_model() -> None:
+    """Release SpeechBrain ECAPA-TDNN from GPU VRAM."""
+    global _ECAPA_MODEL
+    with _ECAPA_LOCK:
+        if _ECAPA_MODEL is not None:
+            _ECAPA_MODEL = None
+            update_model_status("ecapa", False, None, None, "idle")
+
+
+model_manager.register_unloader("ecapa", unload_ecapa_model)
 
 
 def extract_ecapa_embedding(y_16k: np.ndarray, sr: int = 16000) -> np.ndarray | None:

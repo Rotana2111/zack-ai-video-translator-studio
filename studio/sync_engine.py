@@ -296,6 +296,9 @@ def build_synchronized_mix(
     When clip_start_sec / clip_end_sec is provided (preview mode), reads ONLY that time window
     directly from disk and prepares ONLY overlapping segments -> 50x faster on long videos!
     """
+    from studio.perf_monitor import perf_monitor
+
+    _t_perf = perf_monitor.start_stage("audio_processing", "Synchronized 5-layer mix & ducking")
     is_windowed = clip_start_sec is not None or clip_end_sec is not None
     full_dur = max(
         float(target_duration_sec or 0.0),
@@ -913,6 +916,7 @@ def build_synchronized_mix(
 
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(out_wav), mixed, sample_rate)
+    perf_monitor.finish_stage("audio_processing", _t_perf, media_sec=len(mixed) / float(max(1, sample_rate)), items=placed_count)
 
     return out_wav, {
         "placed_segments": placed_count,

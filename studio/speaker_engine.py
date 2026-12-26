@@ -774,6 +774,11 @@ def _cluster_embeddings_auto(
         return clust.fit_predict(X), best_k
 
     if upper_k < 2:
+        # Exact 2-segment special case (silhouette requires >= 3 samples, so compare ECAPA cosine distance directly!)
+        if n == 2:
+            cos_dist = float(1.0 - float(np.dot(E[0], E[1])))
+            if cos_dist >= 0.62:
+                return np.array([0, 1], dtype=int), 2
         return np.zeros(n, dtype=int), 1
 
     # Single-speaker homogeneity guard based on VOCAL-TRACT FORMANT & TIMBRE stability
@@ -881,6 +886,11 @@ def _cluster_ecapa_embeddings(
         return clust.fit_predict(E), best_k
 
     if upper_k < 2:
+        # Exact 2-segment special case (silhouette requires >= 3 samples, so compare ECAPA cosine distance directly!)
+        if n == 2:
+            cos_dist = float(1.0 - float(np.dot(E[0], E[1])))
+            if cos_dist >= 0.62:
+                return np.array([0, 1], dtype=int), 2
         return np.zeros(n, dtype=int), 1
 
     # Single-speaker homogeneity check in calibrated ECAPA-TDNN cosine distance space:
@@ -1118,6 +1128,9 @@ def diarize_and_match_speakers(
     if not segments:
         return segments, []
 
+    from studio.perf_monitor import perf_monitor
+
+    _t_perf = perf_monitor.start_stage("diarization", f"Diarize {len(segments)} segments")
     if progress_cb:
         progress_cb(6.0, "Detecting overlapping dialogue & preparing 16kHz audio...")
 
@@ -1497,6 +1510,7 @@ def diarize_and_match_speakers(
         [(s.speaker_id, s.gender, f"{int(s.gender_confidence*100)}%", f"{s.avg_pitch_hz}Hz", s.segment_count) for s in speakers],
         overlap_cnt,
     )
+    perf_monitor.finish_stage("diarization", _t_perf, media_sec=len(y) / float(max(1, sr)), items=len(speakers))
     return segments, speakers
 
 

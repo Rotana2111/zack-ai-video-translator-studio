@@ -50,9 +50,11 @@ from studio.audio_event_engine import (
 )
 from studio.cache_manager import compute_text_hash
 from studio.config import LANGUAGES, WHISPER_MODELS
-from studio.hardware import update_model_status
+from studio.hardware import check_hf_model_cached, update_model_status
 from studio.logging_utils import get_logger
+from studio.model_manager import model_manager
 from studio.models import AppSettings, Segment
+from studio.perf_monitor import perf_monitor
 
 log = get_logger("transcription")
 
@@ -120,19 +122,31 @@ def get_whisper_model(model_id: str, settings: AppSettings, force_cpu: bool = Fa
             gc.collect()
 
         update_model_status("whisper", False, model_id, device, "loading")
+        model_manager.prepare_vram_for("whisper", keep_keys=("ast",))
+        is_cached_local = bool(check_hf_model_cached(repo, cache_dir or "").get("cached"))
+        t_load = __import__("time").perf_counter()
         try:
-            log.info("Loading Whisper model '%s' (repo=%s, device=%s, compute=%s)", model_id, repo, device, compute_type)
-            model = WhisperModel(repo, device=device, compute_type=compute_type, download_root=cache_dir)
+            log.info("Loading Whisper model '%s' (repo=%s, device=%s, compute=%s, local_only=%s)", model_id, repo, device, compute_type, is_cached_local)
+            try:
+                model = WhisperModel(repo, device=device, compute_type=compute_type, download_root=cache_dir, local_files_only=is_cached_local)
+            except Exception as loc_err:
+                if is_cached_local:
+                    log.debug("Whisper local_files_only retry with online check: %s", loc_err)
+                    model = WhisperModel(repo, device=device, compute_type=compute_type, download_root=cache_dir)
+                else:
+                    raise
             _CACHED_MODEL = model
             _CACHED_KEY = key
+            model_manager.mark_loaded("whisper", __import__("time").perf_counter() - t_load)
             update_model_status("whisper", True, model_id, device, "ready")
             return model, device
         except Exception as exc:
             if device == "cuda":
                 log.warning("CUDA Whisper load failed (%s), falling back to CPU int8", exc)
-                model = WhisperModel(repo, device="cpu", compute_type="int8", download_root=cache_dir)
+                model = WhisperModel(repo, device="cpu", compute_type="int8", download_root=cache_dir, local_files_only=is_cached_local)
                 _CACHED_MODEL = model
                 _CACHED_KEY = (repo, "cpu", "int8")
+                model_manager.mark_loaded("whisper", __import__("time").perf_counter() - t_load)
                 update_model_status("whisper", True, model_id, "cpu", "ready")
                 return model, "cpu"
             update_model_status("whisper", False, model_id, None, "error")
@@ -156,6 +170,9 @@ def unload_whisper_model() -> None:
             except Exception:
                 pass
             update_model_status("whisper", False, None, None, "idle")
+
+
+model_manager.register_unloader("whisper", unload_whisper_model)
 
 
 # ---------------------------------------------------------------------------
@@ -1414,6 +1431,9 @@ def transcribe_audio(
     Returns: (segments, detected_language_code, device_used)
     """
     eff_mode = mode if mode in ("fast", "balanced", "high_accuracy") else (settings.processing_profile or "balanced")
+    if eff_mode == "high_quality":
+        eff_mode = "high_accuracy"
+    _t_perf = perf_monitor.start_stage("transcription", f"Whisper {model_id} ({eff_mode})")
     eff_vad = {
         "threshold": getattr(settings, "vad_threshold", 0.24),
         "min_speech_duration_ms": getattr(settings, "vad_min_speech_ms", 100),
@@ -1606,6 +1626,7 @@ def transcribe_audio(
 
     # Stage 9: Compare final transcript against original audio (QC: missing speech, duplicates, language mismatch)
     verify_transcript_against_audio(segments, y_16k, sr, noise_floor_db, detected_lang, source_language)
+    perf_monitor.finish_stage("transcription", _t_perf, media_sec=total_dur, items=len(segments))
 
     return segments, detected_lang, device_used
 

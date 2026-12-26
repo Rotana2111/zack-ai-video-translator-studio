@@ -69,10 +69,23 @@ venv_studio\Scripts\python.exe video_translator.py --web    :: Browser Mode (htt
 
 ### Verification Tests
 ```bat
+venv_studio\Scripts\python.exe tests/test_full_studio_28.py
 venv_studio\Scripts\python.exe tests/test_complete_master_studio.py
 venv_studio\Scripts\python.exe tests/test_real_project_before_after.py
 venv_studio\Scripts\python.exe tests/test_voice_timeline_sync.py
 ```
+
+### Troubleshooting Common Issues
+- **Missing AI Model Warning at Startup**: Open **📊 Perf** or **⚙ Settings** to inspect local model cache status, select a local model folder, or connect once to download on demand.
+- **GPU Out of Memory (6 GB VRAM)**: Open **📊 Perf → 🧹 Free VRAM** or let the automatic VRAM Guard unload idle models between stages; use **Balanced** or **Fast** processing profile.
+- **Desktop Window Fails to Open**: Run `ZackAIVideoTranslatorStudio.exe --web` to launch in your default browser; inspect `%LOCALAPPDATA%\ZackAIVideoTranslatorStudio\startup_error.log` for details.
+- **Slow Video Export**: Keep Resolution & FPS on `original` with Subtitles OFF to engage lossless instant **Stream Copy** (`-c:v copy`).
+
+### Documentation
+- [PROJECT_ARCHITECTURE.md](PROJECT_ARCHITECTURE.md) — System & pipeline architecture
+- [BUILD_INSTRUCTIONS.md](BUILD_INSTRUCTIONS.md) — Standalone Windows EXE & Installer build guide
+- [TEST_REPORT.md](TEST_REPORT.md) — 28-item functional tests, regression tests & Before/After benchmarks
+- [CHANGELOG.md](CHANGELOG.md) — Version history & release notes
 
 ### AI Models (Stored Externally, Downloaded On Demand)
 Models are cached outside the application directory in `%USERPROFILE%\.cache\huggingface\hub` (configurable in **Settings**):

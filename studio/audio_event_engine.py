@@ -36,7 +36,9 @@ import soxr
 import torch
 
 from studio.config import STUDIO_DATA_DIR
+from studio.hardware import update_model_status
 from studio.logging_utils import get_logger
+from studio.model_manager import model_manager
 
 log = get_logger("audio_events")
 
@@ -151,14 +153,16 @@ def get_ast_model() -> tuple[Any | None, Any | None, str]:
             from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
 
             dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+            if dev.startswith("cuda"):
+                model_manager.prepare_vram_for("ast", keep_keys=("whisper",))
             has_local = (AST_LOCAL_DIR / "config.json").exists() and (
                 (AST_LOCAL_DIR / "model.safetensors").exists()
                 or (AST_LOCAL_DIR / "pytorch_model.bin").exists()
             )
             src = str(AST_LOCAL_DIR) if has_local else AST_HF_REPO
             t0 = time.time()
-            fe = AutoFeatureExtractor.from_pretrained(src)
-            mdl = AutoModelForAudioClassification.from_pretrained(src).to(dev).eval()
+            fe = AutoFeatureExtractor.from_pretrained(src, local_files_only=has_local)
+            mdl = AutoModelForAudioClassification.from_pretrained(src, local_files_only=has_local).to(dev).eval()
             if not has_local:
                 try:
                     AST_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -170,12 +174,28 @@ def get_ast_model() -> tuple[Any | None, Any | None, str]:
             _AST_MODEL = mdl
             _AST_DEVICE = dev
             _AST_IDX_GROUPS = _build_index_groups(mdl.config.id2label)
-            log.info("Loaded MIT AST AudioSet classifier on %s in %.2fs (offline=%s)", dev, time.time() - t0, has_local)
+            load_s = time.time() - t0
+            model_manager.mark_loaded("ast", load_s)
+            update_model_status("ast", True, "MIT-AST-AudioSet", dev, "ready")
+            log.info("Loaded MIT AST AudioSet classifier on %s in %.2fs (offline=%s)", dev, load_s, has_local)
             return _AST_FE, _AST_MODEL, _AST_DEVICE
         except Exception as exc:
             log.warning("MIT AST AudioSet classifier unavailable (%s); using Silero VAD fallback.", exc)
             _AST_LOAD_FAILED = True
             return None, None, "cpu"
+
+
+def unload_ast_model() -> None:
+    """Release MIT AST AudioSet model from GPU VRAM."""
+    global _AST_FE, _AST_MODEL
+    with _AST_LOCK:
+        if _AST_MODEL is not None or _AST_FE is not None:
+            _AST_MODEL = None
+            _AST_FE = None
+            update_model_status("ast", False, None, None, "idle")
+
+
+model_manager.register_unloader("ast", unload_ast_model)
 
 
 def _silero_vad_speech_ratio(y_16k: np.ndarray) -> tuple[float, float, list[dict[str, int]]]:

@@ -37,7 +37,9 @@ import torch
 import torch.nn as nn
 
 from studio.config import STUDIO_DATA_DIR
+from studio.hardware import update_model_status
 from studio.logging_utils import get_logger
+from studio.model_manager import model_manager
 from studio.voice_analyzer import (
     analyze_speech_acoustics,
     classify_voice_characteristics,
@@ -161,15 +163,17 @@ def get_voice_classifier_model() -> tuple[Any | None, Any | None, str]:
             from transformers import Wav2Vec2Processor
 
             dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+            if dev.startswith("cuda"):
+                model_manager.prepare_vram_for("wav2vec2", keep_keys=("ecapa",))
             has_local = (VOICE_CLASSIFIER_MODEL_DIR / "config.json").exists() and (
                 (VOICE_CLASSIFIER_MODEL_DIR / "model.safetensors").exists()
                 or (VOICE_CLASSIFIER_MODEL_DIR / "pytorch_model.bin").exists()
             )
             src = str(VOICE_CLASSIFIER_MODEL_DIR) if has_local else VOICE_CLASSIFIER_HF_REPO
             t0 = time.time()
-            proc = Wav2Vec2Processor.from_pretrained(src)
+            proc = Wav2Vec2Processor.from_pretrained(src, local_files_only=has_local)
             model_cls = _build_age_gender_model_class()
-            mdl = model_cls.from_pretrained(src).to(dev).eval()
+            mdl = model_cls.from_pretrained(src, local_files_only=has_local).to(dev).eval()
 
             if not has_local:
                 try:
@@ -182,11 +186,14 @@ def get_voice_classifier_model() -> tuple[Any | None, Any | None, str]:
             _PROCESSOR = proc
             _MODEL = mdl
             _DEVICE = dev
+            load_s = time.time() - t0
+            model_manager.mark_loaded("wav2vec2", load_s)
+            update_model_status("wav2vec2", True, "Wav2Vec2-AgeGender", dev, "ready")
             log.info(
                 "Loaded neural voice-characteristic classifier %s on %s in %.2fs (offline=%s)",
                 VOICE_CLASSIFIER_HF_REPO,
                 dev,
-                time.time() - t0,
+                load_s,
                 has_local,
             )
             return _PROCESSOR, _MODEL, _DEVICE
@@ -194,6 +201,19 @@ def get_voice_classifier_model() -> tuple[Any | None, Any | None, str]:
             log.warning("Pretrained Wav2Vec2 voice classifier unavailable (%s); acoustic fallback active.", exc)
             _LOAD_FAILED = True
             return None, None, "cpu"
+
+
+def unload_voice_classifier() -> None:
+    """Release Wav2Vec2 Age/Gender classifier from GPU VRAM."""
+    global _PROCESSOR, _MODEL
+    with _MODEL_LOCK:
+        if _MODEL is not None or _PROCESSOR is not None:
+            _MODEL = None
+            _PROCESSOR = None
+            update_model_status("wav2vec2", False, None, None, "idle")
+
+
+model_manager.register_unloader("wav2vec2", unload_voice_classifier)
 
 
 def predict_neural_clip(y_16k: np.ndarray, sr: int = 16000) -> dict[str, Any] | None:

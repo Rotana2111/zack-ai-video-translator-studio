@@ -416,6 +416,14 @@ def unload_demucs_model() -> None:
             update_model_status("demucs", False, "HDEMUCS_HIGH_MUSDB_PLUS", None, "idle")
 
 
+try:
+    from studio.model_manager import model_manager as _mm_demucs
+
+    _mm_demucs.register_unloader("demucs", unload_demucs_model)
+except Exception:
+    pass
+
+
 def _fast_hpss_split(
     y: np.ndarray,
     sr: int,
@@ -1034,14 +1042,22 @@ def render_media_with_progress(
     if same_codec_copy:
         chosen_codec = "copy"
     else:
+        from studio.hardware import detect_best_hw_encoder
+
         if requested_codec in ("auto", "h264_nvenc"):
-            chosen_codec = "h264_nvenc" if probe_nvenc_encoder("h264_nvenc") else "libx264"
+            chosen_codec = detect_best_hw_encoder(prefer_hevc=False) if requested_codec == "auto" else (
+                "h264_nvenc" if probe_nvenc_encoder("h264_nvenc") else "libx264"
+            )
         elif requested_codec == "hevc_nvenc":
             chosen_codec = "hevc_nvenc" if probe_nvenc_encoder("hevc_nvenc") else "libx265"
+        elif requested_codec in ("h264_qsv", "h264_amf", "hevc_qsv", "hevc_amf"):
+            chosen_codec = requested_codec if probe_nvenc_encoder(requested_codec) else (
+                "libx265" if "hevc" in requested_codec else "libx264"
+            )
         elif requested_codec in ("libx264", "libx265"):
             chosen_codec = requested_codec
         else:
-            chosen_codec = "h264_nvenc" if probe_nvenc_encoder("h264_nvenc") else "libx264"
+            chosen_codec = detect_best_hw_encoder(prefer_hevc=False)
 
     def _build_cmd(vcodec: str) -> list[str]:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-nostats", "-progress", "pipe:1"]
@@ -1085,6 +1101,10 @@ def render_media_with_progress(
                 "-pix_fmt",
                 "yuv420p",
             ]
+        elif vcodec in ("h264_qsv", "hevc_qsv"):
+            cmd += ["-c:v", vcodec, "-global_quality", str(profile_cfg["cq"]), "-pix_fmt", "nv12"]
+        elif vcodec in ("h264_amf", "hevc_amf"):
+            cmd += ["-c:v", vcodec, "-quality", "balanced", "-pix_fmt", "yuv420p"]
         else:
             cmd += [
                 "-c:v",
@@ -1171,18 +1191,24 @@ def render_media_with_progress(
         stderr_txt = "".join(stderr_lines)
         return ret, stderr_txt
 
+    from studio.perf_monitor import perf_monitor
+
+    _t_perf = perf_monitor.start_stage("video_rendering", f"Export {fmt.upper()} ({chosen_codec})")
     ret, stderr_txt = _execute(chosen_codec)
-    # Automatic CPU fallback if NVENC fails at runtime
-    if ret != 0 and "nvenc" in chosen_codec:
+    # Automatic CPU fallback if any hardware encoder (NVENC / QSV / AMF) fails at runtime
+    if ret != 0 and any(tag in chosen_codec for tag in ("nvenc", "qsv", "amf")):
         fallback_codec = "libx264" if "h264" in chosen_codec else "libx265"
-        log.warning("NVENC (%s) failed at runtime, falling back to CPU (%s)", chosen_codec, fallback_codec)
+        log.warning("Hardware encoder (%s) failed at runtime, falling back to CPU (%s)", chosen_codec, fallback_codec)
+        chosen_codec = fallback_codec
         ret, stderr_txt = _execute(fallback_codec)
 
     if ret != 0:
         err_lines = [ln.strip() for ln in stderr_txt.splitlines() if ln.strip()]
         detail = err_lines[-1] if err_lines else f"Exit code {ret}"
+        perf_monitor.record_error("video_rendering", detail)
         raise MediaError(f"Video rendering failed: {detail}")
 
+    perf_monitor.finish_stage("video_rendering", _t_perf, media_sec=target_duration, items=1)
     if progress_cb:
         progress_cb(100.0, f"done ({chosen_codec})", 0.0)
     return output_path

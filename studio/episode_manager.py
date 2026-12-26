@@ -86,6 +86,7 @@ class EpisodeQueueManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._controls: dict[str, _QueueControl] = {}
+        self._ep_durations: dict[str, list[float]] = {}
 
     def _get_ctrl(self, project_id: str) -> _QueueControl:
         with self._lock:
@@ -115,6 +116,11 @@ class EpisodeQueueManager:
         elif failed > 0:
             state = "attention"
 
+        remaining_eps = sum(1 for e in eps if e.status in ("queued", "paused", "processing"))
+        durs = self._ep_durations.get(project.id, [])
+        avg_ep_sec = round(sum(durs) / len(durs), 1) if durs else 0.0
+        eta_sec = round(avg_ep_sec * remaining_eps, 1) if (avg_ep_sec > 0 and remaining_eps > 0) else None
+
         return {
             "series_project_id": project.id,
             "queue_state": state,
@@ -124,6 +130,8 @@ class EpisodeQueueManager:
             "completed_episodes": completed,
             "failed_episodes": failed,
             "active_episode_id": processing.episode_id if processing else None,
+            "avg_episode_sec": avg_ep_sec,
+            "eta_sec": eta_sec,
             "overall_progress_pct": round(
                 (sum(float(e.progress or 0.0) for e in eps) / max(1, len(eps))), 1
             ) if eps else 0.0,
@@ -304,7 +312,7 @@ class EpisodeQueueManager:
         last_idx = _stage_index(ep.last_completed_stage)
 
         try:
-            # 1. AUDIO EXTRACTION & STEM SEPARATION
+            # 1. AUDIO EXTRACTION & STEM SEPARATION (Single FFmpeg pass — avoids duplicate decode!)
             if last_idx < _stage_index("audio"):
                 if _check_control() != "ok":
                     ep.status = "paused" if _check_control() == "pause" else "queued"
@@ -315,9 +323,6 @@ class EpisodeQueueManager:
                 save_project(series_project)
                 orig_24k = audio_dir / "original_24k.wav"
                 orig_16k = audio_dir / "original_16k.wav"
-                extract_audio_wav(ep.video_path, orig_24k, sample_rate=int(settings.audio_sample_rate or 24000), channels=1)
-                extract_audio_wav(ep.video_path, orig_16k, sample_rate=16000, channels=1)
-                ep_proj.audio_fingerprint = compute_file_fingerprint(str(orig_16k))
                 try:
                     stems = separate_stems(
                         ep.video_path,
@@ -330,6 +335,11 @@ class EpisodeQueueManager:
                     ep_proj.stems_ready = True
                 except Exception as sep_exc:
                     log.debug("Episode %s stem separation optional skip: %s", ep.title, sep_exc)
+                if not orig_24k.exists():
+                    extract_audio_wav(ep.video_path, orig_24k, sample_rate=int(settings.audio_sample_rate or 24000), channels=1)
+                if not orig_16k.exists():
+                    extract_audio_wav(ep.video_path, orig_16k, sample_rate=16000, channels=1)
+                ep_proj.audio_fingerprint = compute_file_fingerprint(str(orig_16k))
                 ep_proj.status = "imported"
                 _mark_stage("audio", 15.0)
 
@@ -551,6 +561,13 @@ class EpisodeQueueManager:
             ep.updated_at = utc_now_iso()
             save_project_checkpoint(ep_proj, label="ep_completed")
             save_project(series_project)
+            # Release transient GPU/RAM models between episodes while keeping Whisper warm when VRAM permits
+            try:
+                from studio.model_manager import model_manager
+
+                model_manager.release_episode_memory(keep_whisper=True)
+            except Exception:
+                pass
             return ep
 
         except Exception as exc:
@@ -590,7 +607,10 @@ class EpisodeQueueManager:
                         nxt.status = "paused"
                         save_project(cur_proj)
                         break
-                    self.process_single_episode(cur_proj, nxt, settings, ctrl=ctrl, skip_export=skip_export)
+                    t_ep = time.perf_counter()
+                    done_ep = self.process_single_episode(cur_proj, nxt, settings, ctrl=ctrl, skip_export=skip_export)
+                    if done_ep.status == "completed":
+                        self._ep_durations.setdefault(project_id, []).append(round(time.perf_counter() - t_ep, 2))
                     if ctrl.pause_event.is_set() or ctrl.stop_event.is_set():
                         break
             finally:

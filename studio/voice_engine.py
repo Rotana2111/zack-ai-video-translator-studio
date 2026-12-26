@@ -283,6 +283,14 @@ def unload_voxcpm2_model() -> None:
             update_model_status("voxcpm2", False, None, None, "idle")
 
 
+try:
+    from studio.model_manager import model_manager as _mm_vox
+
+    _mm_vox.register_unloader("voxcpm2", unload_voxcpm2_model)
+except Exception:
+    pass
+
+
 def split_long_speech_text(text: str, max_chars: int = 180) -> list[str]:
     """
     Split long-form text at natural sentence/clause boundaries so VoxCPM2 generates
@@ -1041,6 +1049,10 @@ def synthesize_all_segments(
       5. Routes SECONDARY VoxCPM2 tasks sequentially with GPU VRAM protection & reference caching.
       6. Never silently switches engines on failure; logs complete per-segment audit trace.
     """
+    from studio.model_manager import get_profile_config, model_manager
+    from studio.perf_monitor import perf_monitor
+
+    _t_perf = perf_monitor.start_stage("voice_generation", f"Synthesize {len(segments)} segments ({target_language})")
     eff_proj = project or Project(
         id="batch",
         name="batch",
@@ -1142,9 +1154,10 @@ def synthesize_all_segments(
     done = 0
 
     # 1. PRIMARY ENGINE: Fast parallel batch for all Standard Neural TTS segments
-    # Use gentler concurrency on large 100+ line videos and automatically retry any transient drops!
+    # Profile-aware concurrency (Fast=10, Balanced=8, High Quality=6; gentle cap on huge 100+ line videos)
     if pending_edge:
-        batch_conc = 6 if len(pending_edge) > 80 else 8
+        prof_conc = int(get_profile_config(getattr(settings, "processing_profile", "balanced")).get("tts_concurrency", 8))
+        batch_conc = min(prof_conc, 6) if len(pending_edge) > 80 else prof_conc
         if progress_cb:
             progress_cb(5.0, f"Primary Standard TTS: generating {len(pending_edge)} segments in parallel...")
         target_sr = int(settings.audio_sample_rate or 24000)
@@ -1228,6 +1241,7 @@ def synthesize_all_segments(
 
     # 2. SECONDARY ENGINE: Sequential GPU-safe VoxCPM2 cloning/design (only loaded when actually requested!)
     if pending_vox:
+        model_manager.prepare_vram_for("voxcpm2", keep_keys=())
         cache_info = check_hf_model_cached(settings.voxcpm2_model_id or "openbmb/VoxCPM2", settings.model_storage_dir)
         if not cache_info["cached"] and progress_cb:
             progress_cb(
@@ -1273,6 +1287,10 @@ def synthesize_all_segments(
             100.0,
             f"Voice generation complete: {primary_count} Standard TTS (Primary), {vox_count} VoxCPM2 (Secondary), {err_count} errors ({blocked_count} validation blocked).",
         )
+
+    gen_audio_sec = sum(float(s.voice_duration or 0.0) for s in segments if s.voice_duration)
+    perf_monitor.record_cache("voice_generation", hits=cached_reused, misses=primary_count + vox_count)
+    perf_monitor.finish_stage("voice_generation", _t_perf, media_sec=gen_audio_sec, items=primary_count + vox_count + cached_reused)
 
     return segments, {
         "primary_segments": primary_count,

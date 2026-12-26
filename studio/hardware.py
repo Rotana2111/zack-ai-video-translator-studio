@@ -93,12 +93,16 @@ def query_nvidia_smi() -> dict[str, Any] | None:
 
 
 def probe_nvenc_encoder(codec: str = "h264_nvenc") -> bool:
-    """Verify whether FFmpeg can actually encode with NVENC on this GPU."""
+    """Verify whether FFmpeg can actually encode with a hardware encoder (NVENC / QSV / AMF)."""
     with _NVENC_LOCK:
         if codec in _NVENC_CACHE:
             return _NVENC_CACHE[codec]
 
-    if shutil.which("ffmpeg") is None or query_nvidia_smi() is None:
+    if shutil.which("ffmpeg") is None:
+        with _NVENC_LOCK:
+            _NVENC_CACHE[codec] = False
+        return False
+    if codec.endswith("_nvenc") and query_nvidia_smi() is None:
         with _NVENC_LOCK:
             _NVENC_CACHE[codec] = False
         return False
@@ -134,6 +138,19 @@ def probe_nvenc_encoder(codec: str = "h264_nvenc") -> bool:
         _NVENC_CACHE[codec] = ok
     log.info("Hardware encoder probe %s: %s", codec, "AVAILABLE" if ok else "unavailable")
     return ok
+
+
+def detect_best_hw_encoder(prefer_hevc: bool = False) -> str:
+    """Probe NVIDIA NVENC, Intel QSV, and AMD AMF hardware encoders, falling back to CPU."""
+    order = (
+        ("hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265")
+        if prefer_hevc
+        else ("h264_nvenc", "h264_qsv", "h264_amf", "libx264")
+    )
+    for enc in order[:-1]:
+        if probe_nvenc_encoder(enc):
+            return enc
+    return order[-1]
 
 
 def get_system_metrics(active_render_speed: str = "", queue_count: int = 0) -> dict[str, Any]:

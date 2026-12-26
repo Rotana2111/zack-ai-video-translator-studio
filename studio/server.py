@@ -3117,6 +3117,68 @@ def api_download_project_backup_zip(project_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Real-Time Performance Monitor, Model Lifecycle & 3 Processing Profiles
+# ---------------------------------------------------------------------------
+class ApplyProfileReq(BaseModel):
+    profile: str = "balanced"  # fast | balanced | high_quality
+    project_id: Optional[str] = None
+
+
+@app.get("/api/performance")
+def api_get_performance():
+    from studio.perf_monitor import perf_monitor
+
+    return perf_monitor.get_snapshot()
+
+
+@app.post("/api/performance/reset")
+def api_reset_performance():
+    from studio.perf_monitor import perf_monitor
+
+    perf_monitor.reset()
+    return {"reset": True, "snapshot": perf_monitor.get_snapshot()}
+
+
+@app.get("/api/models/status")
+def api_get_models_status():
+    from studio.model_manager import model_manager
+
+    return model_manager.validate_local_models(load_settings())
+
+
+@app.post("/api/models/unload-all")
+def api_unload_all_models():
+    from studio.model_manager import model_manager
+
+    unloaded = model_manager.unload_all_models()
+    return {"unloaded": unloaded, "status": model_manager.validate_local_models(load_settings())}
+
+
+@app.post("/api/profiles/apply")
+def api_apply_processing_profile(req: ApplyProfileReq):
+    from studio.model_manager import get_profile_config, normalize_profile_key
+
+    pkey = normalize_profile_key(req.profile)
+    cfg = get_profile_config(pkey)
+    settings = load_settings()
+    settings.processing_profile = pkey
+    settings.default_render_profile = str(cfg["render_profile"])
+    save_settings(settings)
+
+    updated_proj = None
+    if req.project_id:
+        proj = load_project(req.project_id)
+        if proj:
+            proj.processing_profile = pkey
+            proj.transcription_mode = str(cfg["asr_mode"])
+            proj.render.profile = str(cfg["render_profile"])
+            save_project(proj)
+            updated_proj = proj.model_dump()
+
+    return {"profile": cfg, "settings": settings.model_dump(), "project": updated_proj}
+
+
+# ---------------------------------------------------------------------------
 # Rendering & Export Endpoints
 # ---------------------------------------------------------------------------
 @app.post("/api/projects/{project_id}/render")

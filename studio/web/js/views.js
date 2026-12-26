@@ -4713,12 +4713,114 @@ window.StudioViews = (function () {
     });
   }
 
+  async function openPerformanceDashboardModal() {
+    A().openModal("📊 Real-Time Performance Dashboard & AI Model Manager", async (body) => {
+      const renderPerf = async () => {
+        const [perf, mdl] = await Promise.all([A().api("/api/performance"), A().api("/api/models/status")]);
+        const sys = perf.system || {};
+        const gpu = sys.gpu || {};
+        const act = perf.active || {};
+        const cache = perf.cache || {};
+        const stages = perf.stages || {};
+        const curProf = A().state.project?.processing_profile || A().state.settings?.processing_profile || "balanced";
+
+        const stageRows = [
+          ["transcription", "1. Transcription (ASR)"],
+          ["diarization", "2. Speaker Diarization"],
+          ["translation", "3. Translation"],
+          ["voice_generation", "4. Voice Generation (TTS)"],
+          ["audio_processing", "5. Audio Mixing & Ducking"],
+          ["video_rendering", "6. Video Rendering"],
+        ].map(([k, lbl]) => {
+          const s = stages[k] || {};
+          return `<tr>
+            <td><strong>${lbl}</strong></td>
+            <td class="mono">${s.runs || 0}</td>
+            <td class="mono">${s.last_elapsed_sec ? `${s.last_elapsed_sec}s` : "—"}</td>
+            <td class="mono">${esc(s.last_speed_label || "Idle")}</td>
+            <td class="mono">${s.last_items || 0}</td>
+          </tr>`;
+        }).join("");
+
+        body.innerHTML = `
+          <div class="toolbar" style="margin:0 0 10px;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+            <div class="toolbar-group" style="gap:6px;">
+              <span class="tag tag-accent">Stage: ${esc((act.stage || "idle").toUpperCase())}</span>
+              ${act.elapsed_sec ? `<span class="tag">Elapsed: ${act.elapsed_sec}s</span>` : ""}
+              ${act.eta_sec != null ? `<span class="tag">ETA: ${act.eta_sec}s</span>` : ""}
+              <span class="tag ${cache.hit_rate_pct > 0 ? "tag-ok" : ""}">Cache Hit Rate: ${cache.hit_rate_pct || 0}% (${cache.total_hits || 0}/${(cache.total_hits || 0) + (cache.total_misses || 0)})</span>
+            </div>
+            <div class="toolbar-group" style="gap:6px;">
+              <button class="btn btn-xs" id="pf-unload-vram" title="Unload idle AI models from GPU VRAM">🧹 Free VRAM</button>
+              <button class="btn btn-xs" id="pf-reset">↺ Reset Stats</button>
+              <button class="btn btn-xs btn-primary" id="pf-refresh">🔄 Refresh</button>
+            </div>
+          </div>
+
+          <div class="grid-3" style="gap:6px;margin-bottom:10px;">
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">CPU Usage</div><strong>${sys.cpu_percent || 0}% (${sys.cpu_cores || 0} cores)</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">RAM Usage</div><strong>${sys.ram_used_gb || 0} / ${sys.ram_total_gb || 0} GB (${sys.ram_percent || 0}%)</strong></div>
+            <div class="studio-card" style="margin:0;padding:7px 9px;"><div class="small muted">GPU / VRAM</div><strong>${gpu.available ? `${gpu.utilization_percent}% · ${Math.round(gpu.vram_used_mb)}/${Math.round(gpu.vram_total_mb)} MB` : "CPU Mode"}</strong></div>
+          </div>
+
+          <div class="studio-card" style="margin:0 0 10px;padding:8px 10px;">
+            <div class="section-heading" style="margin-bottom:6px;"><span>Processing Profile</span><span class="small muted">Applies consistent speed/quality settings across pipeline</span></div>
+            <div class="toolbar-group" style="gap:6px;flex-wrap:wrap;">
+              ${[["fast", "⚡ Fast Mode"], ["balanced", "⚖ Balanced Mode (Recommended)"], ["high_quality", "🎯 High Quality Mode"]].map(([pk, pl]) =>
+                `<button class="btn btn-xs ${curProf === pk ? "btn-primary" : ""}" data-pf-prof="${pk}">${pl}</button>`
+              ).join("")}
+            </div>
+          </div>
+
+          <table class="seg-table" style="margin-bottom:10px;">
+            <thead><tr><th>Pipeline Stage</th><th>Runs</th><th>Last Time</th><th>Measured Speed / RTF</th><th>Items</th></tr></thead>
+            <tbody>${stageRows}</tbody>
+          </table>
+
+          <div class="studio-card" style="margin:0;padding:8px 10px;">
+            <div class="section-heading" style="margin-bottom:6px;">
+              <span>External AI Models (${mdl.ready_count || 0}/${mdl.total_catalog || 0} Cached Locally)</span>
+              <span class="tag ${mdl.offline_ready ? "tag-ok" : "tag-warn"}">${mdl.offline_ready ? "✓ Offline Ready" : "⚠ Required Model Missing"}</span>
+            </div>
+            ${(mdl.warnings || []).map((w) => `<div class="small" style="color:var(--warn);margin-bottom:4px;">⚠ ${esc(w)}</div>`).join("")}
+            <div style="display:grid;gap:4px;">
+              ${(mdl.models || []).map((x) => `<div class="small" style="display:flex;justify-content:space-between;gap:8px;">
+                <span>${x.cached ? "🟢" : "⚪"} <strong>${esc(x.name)}</strong></span>
+                <span class="mono muted">${x.cached ? `${x.size_mb} MB local` : `~${x.approx_size_mb} MB on demand`}</span>
+              </div>`).join("")}
+            </div>
+          </div>
+          ${(perf.errors || []).length ? `<div class="compat-warning" style="margin-top:8px;">Recent Errors: ${perf.errors.slice(0, 3).map((e) => `[${esc(e.stage)}] ${esc(e.message)}`).join(" · ")}</div>` : ""}
+        `;
+
+        document.getElementById("pf-refresh").onclick = renderPerf;
+        document.getElementById("pf-reset").onclick = async () => { await A().api("/api/performance/reset", { method: "POST" }); await renderPerf(); };
+        document.getElementById("pf-unload-vram").onclick = async () => {
+          const r = await A().api("/api/models/unload-all", { method: "POST" });
+          A().toast(`Unloaded ${(r.unloaded || []).length} AI model(s) from VRAM.`, "ok");
+          await renderPerf();
+        };
+        body.querySelectorAll("[data-pf-prof]").forEach((b) => {
+          b.onclick = async () => {
+            const r = await A().api("/api/profiles/apply", { method: "POST", body: { profile: b.dataset.pfProf, project_id: A().state.project?.id || null } });
+            if (r.settings) A().state.settings = r.settings;
+            if (r.project) A().state.project = r.project;
+            A().toast(`Applied ${r.profile?.label || b.dataset.pfProf}!`, "ok");
+            await renderPerf();
+          };
+        });
+      };
+      await renderPerf();
+    });
+  }
+
   return {
     registerAllPanels,
     runCurrentStepAction,
     updateTimelineClipBar,
     openSyncValidationModal,
     openQualityPanelModal,
+    openPerformanceDashboardModal,
     openNewProjectModal,
     openProjectsModal,
     openSettingsModal,

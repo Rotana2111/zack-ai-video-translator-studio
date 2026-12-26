@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Build Standalone EXE & Installer - Zack AI Video Translator Studio v2.0
+title Build Standalone EXE ^& Installer - Zack AI Video Translator Studio v2.0
 cd /d "%~dp0"
 
 if not exist "venv_studio\Scripts\pyinstaller.exe" (
@@ -31,7 +31,23 @@ for /f "delims=" %%F in ('where ffprobe 2^>nul') do (
 )
 :copied_ffprobe
 
-echo [3/4] Compiling Windows Setup Installer if Inno Setup 6 is available...
+echo [3/4] Writing release README.txt and VERSION.txt into standalone folder...
+> "dist\ZackAIVideoTranslatorStudio\VERSION.txt" echo Zack AI Video Translator Studio v2.0.0
+(
+echo Zack AI Video Translator Studio v2.0 - Standalone Windows Release
+echo ==================================================================
+echo 1. Double-click ZackAIVideoTranslatorStudio.exe to launch the Desktop Studio.
+echo    Or run: ZackAIVideoTranslatorStudio.exe --web  ^(browser mode^)
+echo 2. User data, projects, checkpoints, and logs are saved in:
+echo    %%LOCALAPPDATA%%\ZackAIVideoTranslatorStudio\studio_data
+echo    ^(Create an empty portable.flag file beside the EXE for portable mode.^)
+echo 3. Multi-GB AI models ^(Whisper, Khmer Whisper, MIT AST, ECAPA-TDNN, Wav2Vec2,
+echo    VoxCPM2^) are stored externally in %%USERPROFILE%%\.cache\huggingface\hub
+echo    ^(configurable in Settings -^> Model Storage Directory^).
+echo 4. FFmpeg and FFprobe are bundled in this folder.
+) > "dist\ZackAIVideoTranslatorStudio\README.txt"
+
+echo [3.5/4] Compiling Windows Setup Installer if Inno Setup 6 is available...
 set "ISCC_EXE="
 if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
 if exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" set "ISCC_EXE=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -51,4 +67,4 @@ if defined ISCC_EXE (
 
 echo [4/4] Done!
 echo Standalone EXE: dist\ZackAIVideoTranslatorStudio\ZackAIVideoTranslatorStudio.exe
-pause
+if /I NOT "%~1"=="--nopause" pause

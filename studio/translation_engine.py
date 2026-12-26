@@ -1153,6 +1153,9 @@ def translate_segments(
     if not segments:
         return segments, {"provider": settings.translation_provider, "translated": 0, "skipped_edited": 0, "tm_hits": 0}
 
+    from studio.perf_monitor import perf_monitor
+
+    _t_perf = perf_monitor.start_stage("translation", f"Translate {len(segments)} segments -> {target_language}")
     t0 = time.time()
     eff_style = auto_detect_translation_style(segments) if auto_select_style else (style_key or "movie_dubbing")
     eff_numeral_style = (numeral_style or getattr(settings, "khmer_numeral_style", "khmer") or "khmer").lower()
@@ -1365,6 +1368,8 @@ def translate_segments(
         proj_cache.save()
     elapsed = round(time.time() - t0, 2)
     avg_qa_score = round(sum(qa_scores) / max(1, len(qa_scores)), 1)
+    perf_monitor.record_cache("translation", hits=tm_hits, misses=done_count)
+    perf_monitor.finish_stage("translation", _t_perf, items=len(segments))
     log.info(
         "Translated %d segments (%d TM hits, %d refined, avg_qa=%.1f, %d qa_warns, style=%s, num=%s) in %.2fs via %s",
         done_count,
