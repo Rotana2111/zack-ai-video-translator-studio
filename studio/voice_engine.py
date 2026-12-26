@@ -618,14 +618,17 @@ def _resolve_script_safe_edge_voice(text: str, preferred_voice: str, gender: str
     is_female = gender == "female"
     has_khmer = bool(re.search(r"[\u1780-\u17FF]", text))
     has_chinese = bool(re.search(r"[\u4e00-\u9fff]", text))
+    has_devanagari = bool(re.search(r"[\u0900-\u097F]", text))
     has_latin = bool(re.search(r"[A-Za-z]", text))
 
+    if has_devanagari and not preferred_voice.startswith("hi-"):
+        return "hi-IN-SwaraNeural" if is_female else "hi-IN-MadhurNeural"
     if preferred_voice.startswith("km-KH"):
         if has_chinese and not has_khmer:
             return "zh-CN-XiaoxiaoNeural" if is_female else "zh-CN-YunxiNeural"
         if has_latin and not has_khmer:
             return "en-US-JennyNeural" if is_female else "en-US-GuyNeural"
-    elif preferred_voice.startswith("en-"):
+    elif preferred_voice.startswith(("en-", "de-")):
         if has_khmer:
             return "km-KH-SreymomNeural" if is_female else "km-KH-PisethNeural"
         if has_chinese and not has_latin:

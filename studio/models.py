@@ -297,6 +297,100 @@ class RenderSettings(BaseModel):
     output_dir: str = ""
 
 
+class MaskBox(BaseModel):
+    """Multi-Box Blur / Pixel Mosaic / Solid Blackout video mask with optional keyframe tracking."""
+    id: str
+    label: str = "Mask 1"
+    enabled: bool = True
+    mode: str = "blur"  # blur | mosaic | blackout
+    x: float = 0.10  # normalized 0..1 left
+    y: float = 0.80  # normalized 0..1 top
+    w: float = 0.80  # normalized 0..1 width
+    h: float = 0.14  # normalized 0..1 height
+    blur_strength: int = 20  # 2..50
+    mosaic_size: int = 16  # 4..48 px
+    start_sec: float = 0.0
+    end_sec: float = 0.0  # 0.0 = full video duration
+    keyframes: list[dict[str, float]] = Field(default_factory=list)  # [{t, x, y, w, h}]
+
+
+class LogoOverlay(BaseModel):
+    """Logo image overlay (PNG/JPG/transparent) with optional Chroma Key background removal."""
+    id: str
+    label: str = "Logo 1"
+    enabled: bool = True
+    image_path: str = ""
+    x: float = 0.82
+    y: float = 0.04
+    w: float = 0.14
+    h: float = 0.0  # 0 = preserve aspect ratio from w
+    opacity: float = 0.95
+    preset: str = "top_right"  # custom | top_left | top_right | bottom_left | bottom_right | center
+    start_sec: float = 0.0
+    end_sec: float = 0.0  # 0.0 = full video duration
+    chroma_key_enabled: bool = False
+    chroma_color: str = "#00ff00"
+    chroma_similarity: float = 0.18
+    chroma_blend: float = 0.08
+    chroma_smoothness: float = 0.20
+
+
+class KolOverlay(BaseModel):
+    """Green-screen / blue-screen KOL presenter video banner with Chroma Key, Despill, Feathering & Loop."""
+    id: str
+    label: str = "KOL Banner 1"
+    enabled: bool = True
+    video_path: str = ""
+    x: float = 0.68
+    y: float = 0.56
+    scale: float = 0.30  # width fraction relative to main video width (0.10..1.20)
+    start_sec: float = 0.0
+    end_sec: float = 0.0  # 0.0 = full video duration
+    loop_enabled: bool = True
+    chroma_key_enabled: bool = True
+    chroma_color: str = "#00ff00"  # #00ff00 (green) | #0000ff (blue) | custom hex
+    chroma_similarity: float = 0.22
+    chroma_blend: float = 0.10
+    despill_enabled: bool = True
+    despill_type: str = "green"  # green | blue
+    edge_feather: float = 1.5  # 0..8 px alpha smoothing
+    audio_enabled: bool = False
+    audio_volume: float = 0.80
+    opacity: float = 1.0
+
+
+class SponsorAd(BaseModel):
+    """Mid-roll sponsor advertisement clip inserted cleanly WITHOUT masks, logos, or KOL overlays."""
+    id: str
+    label: str = "Sponsor Ad 1"
+    enabled: bool = True
+    video_path: str = ""
+    insert_mode: str = "auto"  # auto | manual
+    insert_count: int = 1  # 1 | 2 | 3
+    insert_timestamps: list[float] = Field(default_factory=list)  # manual insertion times (s)
+    duration_sec: float = 0.0  # 0.0 = full sponsor clip duration
+    audio_volume: float = 1.0
+    preserve_aspect: bool = True
+
+
+class CompositingConfig(BaseModel):
+    """Unified video compositing, masking, logo, KOL & sponsor ad pipeline settings."""
+    masks: list[MaskBox] = Field(default_factory=list)
+    logos: list[LogoOverlay] = Field(default_factory=list)
+    kols: list[KolOverlay] = Field(default_factory=list)
+    sponsors: list[SponsorAd] = Field(default_factory=list)
+    exclude_overlays_during_sponsors: bool = True
+    stage_order: list[str] = Field(
+        default_factory=lambda: [
+            "masks",
+            "subtitles",
+            "logos",
+            "kols",
+            "sponsors",
+        ]
+    )
+
+
 class EpisodeItem(BaseModel):
     episode_id: str
     title: str
@@ -369,6 +463,7 @@ class Project(BaseModel):
     characters: list[CharacterProfile] = Field(default_factory=list)
     audio_mix: AudioMixSettings = Field(default_factory=AudioMixSettings)
     subtitles: SubtitleSettings = Field(default_factory=SubtitleSettings)
+    compositing: CompositingConfig = Field(default_factory=CompositingConfig)
     render: RenderSettings = Field(default_factory=RenderSettings)
     exports: list[ExportRecord] = Field(default_factory=list)
     episodes: list[EpisodeItem] = Field(default_factory=list)

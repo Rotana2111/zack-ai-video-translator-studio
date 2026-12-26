@@ -67,6 +67,8 @@ def launch_desktop_studio(port: int = 7861, browser_mode: bool = False, open_bro
                 return ""
             if kind == "audio":
                 ftypes = ("Audio Files (*.wav;*.mp3;*.flac;*.m4a;*.ogg)", "All files (*.*)")
+            elif kind == "image":
+                ftypes = ("Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)", "All files (*.*)")
             else:
                 ftypes = ("Video Files (*.mp4;*.mkv;*.mov;*.avi;*.webm;*.m4v)", "All files (*.*)")
             dialog_type = getattr(webview, "FileDialog", None)

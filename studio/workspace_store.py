@@ -27,6 +27,7 @@ ALL_PANELS: list[dict[str, str]] = [
     {"id": "translation", "title": "Translation", "icon": "🌐"},
     {"id": "voice_library", "title": "Voice Library", "icon": "🎭"},
     {"id": "audio_editor", "title": "Audio Mixer", "icon": "🎚"},
+    {"id": "video_overlays", "title": "Overlays & Ads", "icon": "🎞"},
     {"id": "subtitle_editor", "title": "Subtitles", "icon": "💬"},
     {"id": "export_settings", "title": "Export", "icon": "🚀"},
     {"id": "processing_monitor", "title": "Jobs", "icon": "⚡"},
@@ -82,7 +83,7 @@ PREDEFINED_LAYOUTS: dict[str, dict[str, Any]] = {
         docks={
             "left": ["project_browser"],
             "center": ["video_preview"],
-            "bottom": ["transcription", "translation", "voice_library", "subtitle_editor", "audio_editor", "export_settings"],
+            "bottom": ["transcription", "translation", "voice_library", "video_overlays", "subtitle_editor", "audio_editor", "export_settings"],
             "right": ["speaker_manager", "smart_inspector"],
         },
         active_tabs={
@@ -204,6 +205,12 @@ def load_workspace_state() -> dict[str, Any]:
                     save_workspace_state(st)
                     return st
                 raw.setdefault("ui_mode", "advanced")
+                # Ensure newly added video_overlays panel is accessible in existing saved layouts
+                cl = raw.get("current_layout") or {}
+                docks = cl.get("docks") or {}
+                all_docked = sum((docks.get(z) or [] for z in ("left", "right", "top", "center", "bottom")), [])
+                if "video_overlays" not in all_docked and "video_overlays" not in (cl.get("hidden_panels") or []):
+                    docks.setdefault("bottom", []).append("video_overlays")
                 return raw
         except Exception as exc:
             log.warning("Failed reading workspace_layouts.json, using default: %s", exc)

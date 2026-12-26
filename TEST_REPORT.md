@@ -70,13 +70,16 @@ Executed via `tests/test_full_studio_28.py`, `tests/test_complete_master_studio.
 
 ---
 
-## 3. Regression Test Suites
+## 3. Regression & v2.1 Video Compositing + Multilingual Test Suites
 
 | Suite | Result | Verified Highlights |
 |---|---|---|
+| `tests/test_video_compositing_master.py` | **7/7 PASS (118s)** | T1 Multi-Box Blur/Mosaic/Blackout + Keyframes (`blackout=0.0`, `blur_grad=19.5->0.0`, NVENC); T2 Multi-Logo Transparent PNG + Chroma Key JPG (`keyed_corner=[14,30,61]` dark navy, red emblem `[253,18,18]`); T3 Green & Blue-Screen KOL + Despill + Feather + Loop (`6.0s` from `2.0s` clips + audio); T4 Sponsor Mid-Roll `1x/2x/3x/Manual` (`8.0s/10.02s/12.0s/10.0s`) with pixel-verified zero overlay bleed (`before=0.0`, `during=[0,227,253]` pure cyan, `after=0.0`); T5 4 Render Profiles + CPU `libx264` fallback; T6 Multilingual `km`/`en`/`de`/`hi` (5/5 TTS, auto-detected ASR `en`/`de`/`hi`, Wav2Vec2 M/F gender, native translation); T7 8-Track Timeline + `logo_kol_overlap` conflict detection + API persistence |
+| `tests/test_full_studio_28.py` | **28/28 PASS (43s)** | Full 28-item regression suite passed with zero regressions after v2.1 compositing upgrade |
 | `tests/test_complete_master_studio.py` | **5/5 PASS (38s)** | BGM/SFX ducking, 4-mode targeted ASR, 5-level translation repair, voice preview/cache, multi-episode + 12-metric dashboard |
 | `tests/test_real_project_before_after.py` | **PASS** | Fresh Off The Boat `det_lang=zh-CN`, `avg_qa=100.0/100`, 26.9s drama blob split into 6 clean segments |
 | `tests/test_voice_timeline_sync.py` | **PASS** | All 7 timeline sync checks PASS, reopened MP4 `median_drift=0.000s`, genuine overlap preserved |
+| Standalone EXE v2.1 Live Verify (`verify_exe.py`) | **PASS (67s)** | Booted in `6.0s` (clean env without `venv_studio`), verified `compositing.js` (`45,976 B`), ASR + Khmer translation + Edge-TTS + Multi-Box Blur/Blackout masks + Live FFmpeg Preview Frame + 8-Track Timeline + Composited MP4 Export (`72,637 B`), zero DLL/startup errors |
 
 ---
 

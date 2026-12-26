@@ -80,6 +80,7 @@ from studio.media_engine import (
 from studio.models import (
     AppSettings,
     AudioMixSettings,
+    CompositingConfig,
     RenderSettings,
     Segment,
     SpeakerProfile,
@@ -632,6 +633,8 @@ def api_update_project(project_id: str, payload: dict[str, Any]):
         proj.audio_mix = AudioMixSettings.model_validate(payload["audio_mix"])
     if "subtitles" in payload:
         proj.subtitles = SubtitleSettings.model_validate(payload["subtitles"])
+    if "compositing" in payload:
+        proj.compositing = CompositingConfig.model_validate(payload["compositing"])
     if "render" in payload:
         proj.render = RenderSettings.model_validate(payload["render"])
     save_project(proj)
@@ -3176,6 +3179,129 @@ def api_apply_processing_profile(req: ApplyProfileReq):
             updated_proj = proj.model_dump()
 
     return {"profile": cfg, "settings": settings.model_dump(), "project": updated_proj}
+
+
+# ---------------------------------------------------------------------------
+# Video Compositing, Masks, Logos + Chroma Key, KOL Banners & Sponsor Mid-Rolls
+# ---------------------------------------------------------------------------
+class PreviewFrameReq(BaseModel):
+    timestamp_sec: float = 0.0
+    compositing: Optional[CompositingConfig] = None
+
+
+class AutoSponsorReq(BaseModel):
+    sponsors: Optional[list[dict[str, Any]]] = None
+
+
+@app.get("/api/dialogs/pick-image")
+def api_pick_image():
+    fn = _NATIVE_DIALOGS.get("pick_file")
+    if fn:
+        try:
+            return {"path": fn("image") or ""}
+        except Exception:
+            pass
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        p = filedialog.askopenfilename(filetypes=[("Image Files", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All Files", "*.*")])
+        root.destroy()
+        return {"path": p or ""}
+    except Exception:
+        return {"path": ""}
+
+
+@app.get("/api/projects/{project_id}/compositing")
+def api_get_compositing(project_id: str):
+    proj = _require_project(project_id)
+    return proj.compositing.model_dump()
+
+
+@app.put("/api/projects/{project_id}/compositing")
+def api_update_compositing(project_id: str, cfg: CompositingConfig):
+    proj = _require_project(project_id)
+    proj.compositing = cfg
+    save_project(proj)
+    return {"compositing": proj.compositing.model_dump(), "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/compositing/upload-asset")
+async def api_upload_compositing_asset(
+    project_id: str,
+    kind: str = Query("logo"),  # logo | kol | sponsor
+    file: UploadFile = File(...),
+):
+    proj = _require_project(project_id)
+    folders = ensure_project_folders(Path(proj.project_dir))
+    safe_kind = kind if kind in ("logo", "kol", "sponsor") else "logo"
+    assets_dir = folders["source"] / "overlay_assets" / safe_kind
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    orig_name = Path(file.filename or f"{safe_kind}_asset").name
+    clean_name = re.sub(r"[^A-Za-z0-9._\-]+", "_", orig_name) or f"{safe_kind}.bin"
+    dest = assets_dir / f"{int(__import__('time').time()) % 100000}_{clean_name}"
+    with open(dest, "wb") as f_out:
+        while chunk := await file.read(1024 * 1024):
+            f_out.write(chunk)
+    meta = {}
+    if safe_kind in ("kol", "sponsor"):
+        try:
+            from studio.media_engine import probe_video
+
+            vm = probe_video(str(dest))
+            meta = {"duration": vm.duration, "width": vm.width, "height": vm.height, "fps": vm.fps}
+        except Exception:
+            pass
+    return {
+        "kind": safe_kind,
+        "filename": dest.name,
+        "path": str(dest),
+        "stream_url": f"/api/media/stream?path={dest}",
+        "meta": meta,
+    }
+
+
+@app.post("/api/projects/{project_id}/compositing/preview-frame")
+def api_compositing_preview_frame(project_id: str, req: PreviewFrameReq):
+    from studio.compositing_engine import render_composited_preview_frame
+
+    proj = _require_project(project_id)
+    if req.compositing is not None:
+        proj.compositing = req.compositing
+        save_project(proj)
+    folders = ensure_project_folders(Path(proj.project_dir))
+    out_png = folders["preview"] / f"comp_frame_{int(req.timestamp_sec * 100)}.png"
+    try:
+        render_composited_preview_frame(proj, req.timestamp_sec, out_png)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    return {
+        "timestamp_sec": req.timestamp_sec,
+        "image_path": str(out_png),
+        "image_url": f"/api/media/stream?path={out_png}&_t={int(__import__('time').time() * 1000)}",
+    }
+
+
+@app.post("/api/projects/{project_id}/compositing/auto-sponsor-times")
+def api_auto_sponsor_times(project_id: str, req: AutoSponsorReq):
+    from studio.compositing_engine import compute_sponsor_schedule
+    from studio.models import SponsorAd
+
+    proj = _require_project(project_id)
+    ads = [SponsorAd.model_validate(a) for a in req.sponsors] if req.sponsors is not None else proj.compositing.sponsors
+    sched = compute_sponsor_schedule(ads, float(proj.video.duration or 60.0))
+    return {"duration_sec": proj.video.duration, "schedule": sched}
+
+
+@app.get("/api/projects/{project_id}/compositing/timeline")
+def api_get_8track_timeline(project_id: str):
+    from studio.compositing_engine import build_8track_timeline
+
+    proj = _require_project(project_id)
+    return build_8track_timeline(proj)
 
 
 # ---------------------------------------------------------------------------

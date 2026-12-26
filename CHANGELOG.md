@@ -2,6 +2,23 @@
 
 All notable engineering upgrades, bug fixes, and verified releases for **Zack AI Video Translator Studio**.
 
+## [2.1.0] — 2026-12-26
+
+### Added
+- **Intelligent 12-Stage Video Compositing Engine (`studio/compositing_engine.py`)**:
+  - **Multi-Box Blur / Pixel Mosaic / Solid Blackout**: Unlimited simultaneous masks with interactive preview draw/drag/resize, Gaussian blur (`gblur`), pixel mosaic (`area` + `neighbor`), solid blackout (`drawbox`), per-box time ranges, and piecewise-linear motion keyframe tracking.
+  - **Logo Overlay + Chroma Key**: Multiple transparent PNG / JPG overlays with position presets (`top_left`, `top_right`, `bottom_left`, `bottom_right`, `center`, `custom`), opacity, timestamps, and adjustable `colorkey` background removal.
+  - **KOL Video Banners**: Green-screen and blue-screen presenter video overlays with `chromakey`, green/blue `despill`, alpha-channel `gblur` edge feathering, `-stream_loop -1` Loop Playback, timestamps, multiple concurrent overlays, and independent KOL audio mixing (`amix`).
+  - **Sponsor Video Advertisements (Mid-Roll)**: Multiple sponsor clips with 1× / 2× / 3× auto-scheduling or manual timestamps, custom durations, aspect-ratio preservation (`decrease` + centered `pad`), independent audio volume, silent-track fallback (`anullsrc`), and **Stage B clean concatenation** guaranteeing zero overlay bleed onto sponsor frames and immediate restoration after every ad.
+  - **Live FFmpeg Frame Preview & 8-Track Timeline**: Single-frame `< 1s` real FFmpeg composited preview (`POST /api/projects/{id}/compositing/preview-frame`) and unified 8-track timeline + spatial/temporal conflict detector (`GET /api/projects/{id}/compositing/timeline`).
+  - **FFmpeg 9.1 Filter Compatibility & Hardware Acceleration**: Automatic NVENC / Intel QSV / AMD AMF selection with CPU `libx264`/`libx265` fallback across 4 render profiles (`fast_preview`, `balanced`, `high_quality`, `maximum_quality`) and automatic `-/filter_complex` script switching for ultra-large graphs.
+- **Dedicated Overlays & Ads Workspace Panel + EN / ខ្មែរ UI Toggle (`studio/web/js/compositing.js`)**:
+  - Dockable **🎞 Overlays & Ads** panel with interactive video preview canvas (`#overlay-edit-canvas`), native image file picker (`GET /api/dialogs/pick-image`), and live **EN / ខ្មែរ (Khmer)** interface toggle (`#hdr-lang`).
+- **Expanded Multilingual Audio & Voice Roster (`studio/config.py`, `studio/voice_engine.py`)**:
+  - Added verified German (`de`: Katja, Amala, Conrad, Killian), Hindi (`hi`: Swara, Ananya, Madhur, Arjun), and Indian language (`ta`, `te`, `bn`) voice characters and Devanagari script-safe TTS routing, verified end-to-end with Faster-Whisper auto-detection, Wav2Vec2 gender classification, translation, and Edge-TTS.
+- **Verification & Documentation**:
+  - Added `tests/test_video_compositing_master.py` (7/7 PASS with pixel-level Chroma Key, Blur/Blackout, Despill/Loop, and Sponsor Zero-Bleed checks) and `COMPOSITING_PIPELINE.md`.
+
 ## [2.0.0] — 2026-12-26
 
 ### Added

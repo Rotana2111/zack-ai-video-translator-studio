@@ -40,6 +40,7 @@ hiddenimports = [
     "starlette",
     "fastapi",
     "pydantic",
+    "studio.compositing_engine",
 ]
 
 # Collect core runtime packages & native extensions

@@ -111,6 +111,9 @@ LANGUAGES: dict[str, dict[str, str | bool]] = {
     "id": {"label": "Indonesian (Bahasa Indonesia)", "whisper": "id", "translator": "id", "voxcpm2": True},
     "ms": {"label": "Malay (Bahasa Melayu)", "whisper": "ms", "translator": "ms", "voxcpm2": True},
     "hi": {"label": "Hindi (हिन्दी)", "whisper": "hi", "translator": "hi", "voxcpm2": True},
+    "ta": {"label": "Tamil (தமிழ்)", "whisper": "ta", "translator": "ta", "voxcpm2": True},
+    "te": {"label": "Telugu (తెలుగు)", "whisper": "te", "translator": "te", "voxcpm2": True},
+    "bn": {"label": "Bengali (বাংলা)", "whisper": "bn", "translator": "bn", "voxcpm2": True},
     "ar": {"label": "Arabic (العربية)", "whisper": "ar", "translator": "ar", "voxcpm2": True},
     "ru": {"label": "Russian (Русский)", "whisper": "ru", "translator": "ru", "voxcpm2": True},
     "pt": {"label": "Portuguese (Português)", "whisper": "pt", "translator": "pt", "voxcpm2": True},
@@ -503,6 +506,80 @@ VOICE_CHARACTERS: list[dict[str, str | int]] = [
         "voxcpm_prompt": "deep resonant Korean male cinematic narrator voice",
         "sample_text": "모든 것을 뒤바꿀 결정적인 순간이 다가오고 있습니다.",
     },
+
+    # --- GERMAN (Deutsch) — 4 Distinct Characters ---
+    {
+        "id": "de_f_katja_natural", "name": "Katja (Natural German)", "gender": "female", "language": "de",
+        "role": "Conversational", "description": "Clear, natural everyday German female voice.",
+        "edge_voice_id": "de-DE-KatjaNeural", "pitch": 0, "rate": 0,
+        "voxcpm_prompt": "natural clear German female voice, warm conversational tone",
+        "sample_text": "Hallo zusammen! Dies ist eine natürliche deutsche Sprachprobe.",
+    },
+    {
+        "id": "de_f_amala_drama", "name": "Amala (Expressive German)", "gender": "female", "language": "de",
+        "role": "Movie Dubbing", "description": "Expressive German female voice for films and series.",
+        "edge_voice_id": "de-DE-AmalaNeural", "pitch": 2, "rate": 2,
+        "voxcpm_prompt": "expressive cinematic German female actress voice",
+        "sample_text": "Glaubst du wirklich, dass wir das heute noch schaffen können?",
+    },
+    {
+        "id": "de_m_conrad_natural", "name": "Conrad (Natural German)", "gender": "male", "language": "de",
+        "role": "Conversational", "description": "Clear, balanced German male voice for dialogue & narration.",
+        "edge_voice_id": "de-DE-ConradNeural", "pitch": 0, "rate": 0,
+        "voxcpm_prompt": "natural clear German male voice, friendly articulate tone",
+        "sample_text": "Guten Tag! Willkommen zu unserer heutigen Videopräsentation.",
+    },
+    {
+        "id": "de_m_killian_cinematic", "name": "Killian (Deep German Hero)", "gender": "male", "language": "de",
+        "role": "Movie Hero", "description": "Deep, authoritative German male voice for cinema & documentary.",
+        "edge_voice_id": "de-DE-KillianNeural", "pitch": -5, "rate": -3,
+        "voxcpm_prompt": "deep authoritative German male documentary and movie narrator voice",
+        "sample_text": "In einer Welt voller Geheimnisse beginnt jetzt ein neues Kapitel.",
+    },
+
+    # --- HINDI / INDIAN LANGUAGES (हिन्दी / தமிழ் / తెలుగు) — 6 Distinct Characters ---
+    {
+        "id": "hi_f_swara_natural", "name": "Swara स्वरा (Natural Hindi)", "gender": "female", "language": "hi",
+        "role": "Conversational", "description": "Warm, clear natural Hindi female voice.",
+        "edge_voice_id": "hi-IN-SwaraNeural", "pitch": 0, "rate": 0,
+        "voxcpm_prompt": "natural warm Hindi female conversational voice",
+        "sample_text": "नमस्ते दोस्तों! यह एक प्राकृतिक हिंदी आवाज़ का नमूना है।",
+    },
+    {
+        "id": "hi_f_ananya_story", "name": "Ananya अनन्या (Warm Storyteller)", "gender": "female", "language": "hi",
+        "role": "Storyteller", "description": "Expressive Hindi female voice for drama & storytelling.",
+        "edge_voice_id": "hi-IN-SwaraNeural", "pitch": -4, "rate": -4,
+        "voxcpm_prompt": "warm expressive Hindi female drama storyteller voice",
+        "sample_text": "आज हम एक बेहद दिलचस्प कहानी सुनने जा रहे हैं।",
+    },
+    {
+        "id": "hi_m_madhur_natural", "name": "Madhur मधुर (Natural Hindi)", "gender": "male", "language": "hi",
+        "role": "Conversational", "description": "Clear, natural everyday Hindi male voice.",
+        "edge_voice_id": "hi-IN-MadhurNeural", "pitch": 0, "rate": 0,
+        "voxcpm_prompt": "natural clear Hindi male voice, friendly conversational tone",
+        "sample_text": "नमस्ते! हमारे स्टूडियो में आपका हार्दिक स्वागत है।",
+    },
+    {
+        "id": "hi_m_arjun_cinematic", "name": "Arjun अर्जुन (Deep Hindi Hero)", "gender": "male", "language": "hi",
+        "role": "Movie Hero", "description": "Deep resonant Hindi male voice for movie dubbing & trailers.",
+        "edge_voice_id": "hi-IN-MadhurNeural", "pitch": -6, "rate": -4,
+        "voxcpm_prompt": "deep resonant Hindi male cinematic movie narrator voice",
+        "sample_text": "यह कहानी अब एक नए और रोमांचक मोड़ पर आ चुकी है।",
+    },
+    {
+        "id": "ta_f_pallavi", "name": "Pallavi பல்லவி (Tamil Female)", "gender": "female", "language": "ta",
+        "role": "Conversational", "description": "Clear, natural Tamil female voice.",
+        "edge_voice_id": "ta-IN-PallaviNeural", "pitch": 0, "rate": 0,
+        "voxcpm_prompt": "natural clear Tamil female voice",
+        "sample_text": "வணக்கம்! இது தமிழ் குரல் மாதிரி.",
+    },
+    {
+        "id": "ta_m_valluvar", "name": "Valluvar வள்ளுவர் (Tamil Male)", "gender": "male", "language": "ta",
+        "role": "Conversational", "description": "Clear, natural Tamil male voice.",
+        "edge_voice_id": "ta-IN-ValluvarNeural", "pitch": 0, "rate": 0,
+        "voxcpm_prompt": "natural clear Tamil male voice",
+        "sample_text": "வணக்கம்! எங்கள் ஒலிப்பதிவு ஸ்டுடியோவிற்கு நல்வரவு.",
+    },
 ]
 
 VOICE_CHARACTERS_BY_ID: dict[str, dict[str, str | int]] = {c["id"]: c for c in VOICE_CHARACTERS}
@@ -608,8 +685,16 @@ FALLBACK_VOICE_POOLS: dict[str, dict[str, list[dict[str, str | int]]]] = {
         "male": [{"id": "es-ES-AlvaroNeural", "label": "Spanish Male (Alvaro)", "pitch": 0, "rate": 0}],
     },
     "de": {
-        "female": [{"id": "de-DE-KatjaNeural", "label": "German Female (Katja)", "pitch": 0, "rate": 0}],
-        "male": [{"id": "de-DE-ConradNeural", "label": "German Male (Conrad)", "pitch": 0, "rate": 0}],
+        "female": [
+            {"id": "de-DE-KatjaNeural", "label": "German Female 1 (Katja)", "pitch": 0, "rate": 0},
+            {"id": "de-DE-AmalaNeural", "label": "German Female 2 (Amala)", "pitch": 0, "rate": 0},
+            {"id": "de-DE-KatjaNeural", "label": "German Female 3 (Katja Warm)", "pitch": -5, "rate": -2},
+        ],
+        "male": [
+            {"id": "de-DE-ConradNeural", "label": "German Male 1 (Conrad)", "pitch": 0, "rate": 0},
+            {"id": "de-DE-KillianNeural", "label": "German Male 2 (Killian)", "pitch": 0, "rate": 0},
+            {"id": "de-DE-ConradNeural", "label": "German Male 3 (Conrad Deep)", "pitch": -6, "rate": -3},
+        ],
     },
     "id": {
         "female": [{"id": "id-ID-GadisNeural", "label": "Indonesian Female (Gadis)", "pitch": 0, "rate": 0}],
@@ -620,8 +705,28 @@ FALLBACK_VOICE_POOLS: dict[str, dict[str, list[dict[str, str | int]]]] = {
         "male": [{"id": "ms-MY-OsmanNeural", "label": "Malay Male (Osman)", "pitch": 0, "rate": 0}],
     },
     "hi": {
-        "female": [{"id": "hi-IN-SwaraNeural", "label": "Hindi Female (Swara)", "pitch": 0, "rate": 0}],
-        "male": [{"id": "hi-IN-MadhurNeural", "label": "Hindi Male (Madhur)", "pitch": 0, "rate": 0}],
+        "female": [
+            {"id": "hi-IN-SwaraNeural", "label": "Hindi Female 1 (Swara)", "pitch": 0, "rate": 0},
+            {"id": "hi-IN-SwaraNeural", "label": "Hindi Female 2 (Swara Warm)", "pitch": -5, "rate": -3},
+            {"id": "hi-IN-SwaraNeural", "label": "Hindi Female 3 (Swara Bright)", "pitch": 5, "rate": 3},
+        ],
+        "male": [
+            {"id": "hi-IN-MadhurNeural", "label": "Hindi Male 1 (Madhur)", "pitch": 0, "rate": 0},
+            {"id": "hi-IN-MadhurNeural", "label": "Hindi Male 2 (Madhur Deep)", "pitch": -6, "rate": -3},
+            {"id": "hi-IN-MadhurNeural", "label": "Hindi Male 3 (Madhur Crisp)", "pitch": 5, "rate": 3},
+        ],
+    },
+    "ta": {
+        "female": [{"id": "ta-IN-PallaviNeural", "label": "Tamil Female (Pallavi)", "pitch": 0, "rate": 0}],
+        "male": [{"id": "ta-IN-ValluvarNeural", "label": "Tamil Male (Valluvar)", "pitch": 0, "rate": 0}],
+    },
+    "te": {
+        "female": [{"id": "te-IN-ShrutiNeural", "label": "Telugu Female (Shruti)", "pitch": 0, "rate": 0}],
+        "male": [{"id": "te-IN-MohanNeural", "label": "Telugu Male (Mohan)", "pitch": 0, "rate": 0}],
+    },
+    "bn": {
+        "female": [{"id": "bn-IN-TanishaaNeural", "label": "Bengali Female (Tanishaa)", "pitch": 0, "rate": 0}],
+        "male": [{"id": "bn-IN-BashkarNeural", "label": "Bengali Male (Bashkar)", "pitch": 0, "rate": 0}],
     },
     "ar": {
         "female": [{"id": "ar-SA-ZariyahNeural", "label": "Arabic Female (Zariyah)", "pitch": 0, "rate": 0}],

@@ -31,6 +31,14 @@ A professional, standalone, GPU-accelerated **Windows 10 / 11 Desktop AI Video T
   - **5-Layer Audio Control Center**: Original Dialogue, Translated AI Voice, Background Music (BGM), Sound Effects (SFX), and Ambient / Environmental Audio, with **asymmetric Attack / Release / Fade smooth auto-ducking** (independent BGM & SFX ducking strength, hold-bridging to prevent pumping, and Manual Volume Override).
 - **Multi-Episode Sequential Processing Queue**:
   - Processes series episodes **strictly ONE episode at a time** (`Extract → Transcribe → Verify → Translate → Repair → Voice → Auto-Fit → Mix → Export`) with stage checkpoints, Pause / Resume / Stop / Retry from failed stage, isolated per-episode storage, and cross-episode consistent speaker voice mapping.
+- **Intelligent 12-Stage Video Compositing, Overlays & Sponsor Mid-Rolls (`studio/compositing_engine.py`, `🎞 Overlays & Ads`)**:
+  - **Multi-Box Blur / Pixel Mosaic / Solid Blackout**: Unlimited simultaneous masks drawn, dragged, and resized directly on the video preview with per-box timestamps, intensity/pixel controls, and linear motion keyframe tracking.
+  - **Logo Overlay + Chroma Key**: Import PNG (transparent RGBA) / JPG logos with position presets, drag/resize, opacity, timestamps, and adjustable Chroma Key background removal.
+  - **KOL Video Banners**: Import multiple green-screen or blue-screen presenter videos with automatic Chroma Key, green/blue Despill, alpha edge feathering, Loop Playback, timestamps, and independent KOL audio mixing.
+  - **Sponsor Video Advertisements (Mid-Roll)**: Auto-insert 1×, 2×, or 3× (or manual timestamps) across multiple sponsor clips with aspect-ratio preservation, audio volume mixing, and **strict Stage B overlay exclusion** (zero masks/logos/subtitles/KOL overlays ever bleed onto sponsor frames, and normal overlays restore immediately after every ad).
+  - **Live FFmpeg Preview & 8-Track Timeline**: Render exact single-frame composited previews in `< 1s`, inspect all 8 tracks (Video, Original Audio, Translated Audio, Subtitles, Logos, Masks, KOL, Sponsors) with automatic overlap conflict detection, and toggle **EN / ខ្មែរ (Khmer)** UI language live.
+- **Expanded Multilingual Audio & Voice Support**:
+  - Verified ASR, automatic language detection, acoustic/neural gender detection, translation, and native neural TTS voices for **Khmer (`km`)**, **English (`en`)**, **German (`de`)**, **Hindi (`hi`)**, **Tamil (`ta`)**, **Telugu (`te`)**, **Bengali (`bn`)**, plus Chinese, Thai, Vietnamese, Japanese, Korean, French, Spanish, and more.
 - **12-Metric Quality Control Dashboard & Project Safety**:
   - Displays all 12 project health metrics with status badges (`Completed` / `Processing` / `Needs Review` / `Failed` / `Warning`) and **clickable segment navigation** straight to affected dialogue lines.
   - Automatic & manual versioned **Checkpoints**, crash-recovery detection for interrupted projects, one-click rollback (with automatic `pre_restore` safety backup), and portable **Project Backup ZIP** export.
@@ -69,6 +77,7 @@ venv_studio\Scripts\python.exe video_translator.py --web    :: Browser Mode (htt
 
 ### Verification Tests
 ```bat
+venv_studio\Scripts\python.exe tests/test_video_compositing_master.py
 venv_studio\Scripts\python.exe tests/test_full_studio_28.py
 venv_studio\Scripts\python.exe tests/test_complete_master_studio.py
 venv_studio\Scripts\python.exe tests/test_real_project_before_after.py
@@ -82,9 +91,10 @@ venv_studio\Scripts\python.exe tests/test_voice_timeline_sync.py
 - **Slow Video Export**: Keep Resolution & FPS on `original` with Subtitles OFF to engage lossless instant **Stream Copy** (`-c:v copy`).
 
 ### Documentation
+- [COMPOSITING_PIPELINE.md](COMPOSITING_PIPELINE.md) — 12-stage Video Compositing, Overlays, KOL, Sponsor Mid-Rolls & Multilingual Reference
 - [PROJECT_ARCHITECTURE.md](PROJECT_ARCHITECTURE.md) — System & pipeline architecture
 - [BUILD_INSTRUCTIONS.md](BUILD_INSTRUCTIONS.md) — Standalone Windows EXE & Installer build guide
-- [TEST_REPORT.md](TEST_REPORT.md) — 28-item functional tests, regression tests & Before/After benchmarks
+- [TEST_REPORT.md](TEST_REPORT.md) — Functional, compositing, multilingual, EXE & benchmark test report
 - [CHANGELOG.md](CHANGELOG.md) — Version history & release notes
 
 ### AI Models (Stored Externally, Downloaded On Demand)
@@ -127,6 +137,7 @@ ZACK_AI_VIDEO_STUDIO/
 │   ├── autofit_engine.py          # Measured Khmer duration fitting & sync validation
 │   ├── sync_engine.py             # Asymmetric BGM/SFX auto-ducking & 5-layer mixer
 │   ├── media_engine.py            # FFmpeg/FFprobe, stem separation & NVENC renderer
+│   ├── compositing_engine.py      # 12-stage Masks, Logos, KOL, Sponsor Mid-Rolls & 8-Track Timeline
 │   ├── subtitle_engine.py         # Independent SRT, styled ASS & WebVTT generator
 │   ├── cache_manager.py           # Strict project-scoped cache isolation & controls
 │   ├── project_manager.py         # Project persistence, checkpoints, recovery & backup ZIP

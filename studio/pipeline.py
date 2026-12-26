@@ -797,18 +797,36 @@ class PipelineManager:
                     message=f"Rendering {fmt.upper()}: {pct:.0f}% | {spd}",
                 )
 
-            render_media_with_progress(
-                source_video=project.video.source_path,
-                mixed_audio_wav=str(mixed_wav),
-                output_path=dest_file,
-                render_settings=project.render,
-                source_meta=project.video,
-                subtitle_ass_path=sub_paths["ass"] if project.subtitles.enabled else None,
-                burn_subtitles=bool(project.subtitles.enabled and project.subtitles.burn_into_video),
-                subtitle_srt_path=sub_paths["srt"] if (project.subtitles.enabled and not project.subtitles.burn_into_video) else None,
-                progress_cb=_on_ffmpeg_prog,
-                cancel_check=cancel_ev.is_set,
-            )
+            from studio.compositing_engine import has_active_compositing, render_composited_video
+
+            if fmt not in ("wav", "mp3") and has_active_compositing(project.compositing):
+                self._update_job(job_id, stage="rendering", progress=58.0, message=f"Compositing overlays & encoding {fmt.upper()} ({project.render.profile})...")
+                render_composited_video(
+                    source_video=project.video.source_path,
+                    mixed_audio_wav=str(mixed_wav),
+                    output_path=dest_file,
+                    compositing=project.compositing,
+                    render_settings=project.render,
+                    source_meta=project.video,
+                    subtitle_ass_path=sub_paths["ass"] if project.subtitles.enabled else None,
+                    burn_subtitles=bool(project.subtitles.enabled and project.subtitles.burn_into_video),
+                    subtitle_srt_path=sub_paths["srt"] if (project.subtitles.enabled and not project.subtitles.burn_into_video) else None,
+                    progress_cb=_on_ffmpeg_prog,
+                    cancel_check=cancel_ev.is_set,
+                )
+            else:
+                render_media_with_progress(
+                    source_video=project.video.source_path,
+                    mixed_audio_wav=str(mixed_wav),
+                    output_path=dest_file,
+                    render_settings=project.render,
+                    source_meta=project.video,
+                    subtitle_ass_path=sub_paths["ass"] if project.subtitles.enabled else None,
+                    burn_subtitles=bool(project.subtitles.enabled and project.subtitles.burn_into_video),
+                    subtitle_srt_path=sub_paths["srt"] if (project.subtitles.enabled and not project.subtitles.burn_into_video) else None,
+                    progress_cb=_on_ffmpeg_prog,
+                    cancel_check=cancel_ev.is_set,
+                )
 
             # Export companion subtitle files only when user manually enabled subtitles
             sub_exports: list[str] = []

@@ -813,6 +813,7 @@ window.StudioApp = (function () {
       await window.StudioWorkspace.init();
       renderHeader();
       renderWorkflowRibbon();
+      window.StudioCompositing?.applyUiLanguage(localStorage.getItem("zack_ui_lang") || "en");
     } catch (err) {
       toast(`Startup error: ${err.message}`, "err");
     }
@@ -822,6 +823,7 @@ window.StudioApp = (function () {
     document.getElementById("hdr-redo").onclick = redo;
     document.getElementById("hdr-clear-ws").onclick = () => window.StudioViews.openClearWorkspaceDialog();
     document.getElementById("hdr-settings").onclick = () => window.StudioViews.openSettingsModal();
+    document.getElementById("hdr-lang")?.addEventListener("click", () => window.StudioCompositing?.toggleUiLanguage());
     document.getElementById("hdr-perf")?.addEventListener("click", () => window.StudioViews.openPerformanceDashboardModal());
     document.getElementById("hdr-refresh")?.addEventListener("click", () => refreshAndRevalidateProject());
     document.getElementById("hdr-cache")?.addEventListener("click", () => window.StudioViews.openCacheManagerModal());

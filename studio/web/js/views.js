@@ -234,6 +234,7 @@ window.StudioViews = (function () {
       <div class="video-panel-wrap">
         <div class="video-viewport" id="video-viewport" title="Click video to inspect properties">
           <video id="studio-video" playsinline preload="metadata" poster="/api/projects/${esc(p.id)}/thumbnail?_t=${encodeURIComponent(p.updated_at || "1")}" src="${streamUrl}"></video>
+          <canvas id="overlay-edit-canvas" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:6;"></canvas>
           <div class="live-subtitle-overlay pos-${esc(p.subtitles?.position || "bottom")}" id="live-sub-overlay">
             <span class="live-sub-text" id="live-sub-text"></span>
           </div>
@@ -346,9 +347,10 @@ window.StudioViews = (function () {
     updateTimelineClipBar();
     vid.addEventListener("play", () => { playBtn.textContent = "⏸"; });
     vid.addEventListener("pause", () => { playBtn.textContent = "▶"; });
-    vid.addEventListener("timeupdate", () => { updTime(); A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); });
-    vid.addEventListener("loadedmetadata", () => { updTime(); A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); });
-    setTimeout(() => { A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); }, 50);
+    vid.addEventListener("timeupdate", () => { updTime(); A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); window.StudioCompositing?.drawVideoOverlayCanvas(); });
+    vid.addEventListener("loadedmetadata", () => { updTime(); A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); window.StudioCompositing?.drawVideoOverlayCanvas(); });
+    window.StudioCompositing?.bindOverlayCanvasEvents();
+    setTimeout(() => { A().updateLiveSubtitleOverlay(); A().drawStudioWaveform(); window.StudioCompositing?.drawVideoOverlayCanvas(); }, 50);
   }
 
   // ========================================================================
@@ -3211,6 +3213,7 @@ window.StudioViews = (function () {
     W().registerPanelRenderer("translation", renderTranslation);
     W().registerPanelRenderer("voice_library", (c, st) => window.StudioVoiceLibrary.renderPanel(c, st));
     W().registerPanelRenderer("audio_editor", renderAudioEditor);
+    W().registerPanelRenderer("video_overlays", (c, st) => window.StudioCompositing?.renderPanel(c, st));
     W().registerPanelRenderer("subtitle_editor", renderSubtitleEditor);
     W().registerPanelRenderer("export_settings", renderExportSettings);
     W().registerPanelRenderer("processing_monitor", renderProcessingMonitor);
