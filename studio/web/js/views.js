@@ -3264,6 +3264,7 @@ window.StudioViews = (function () {
     W().registerPanelRenderer("speaker_manager", renderSpeakerManager);
     W().registerPanelRenderer("transcription", renderTranscription);
     W().registerPanelRenderer("translation", renderTranslation);
+    W().registerPanelRenderer("review_qa", (c, st) => window.StudioReview?.renderPanel(c, st));
     W().registerPanelRenderer("voice_library", (c, st) => window.StudioVoiceLibrary.renderPanel(c, st));
     W().registerPanelRenderer("audio_editor", renderAudioEditor);
     W().registerPanelRenderer("video_overlays", (c, st) => window.StudioCompositing?.renderPanel(c, st));

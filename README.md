@@ -80,6 +80,7 @@ venv_studio\Scripts\python.exe video_translator.py --web    :: Browser Mode (htt
 
 ### Verification Tests
 ```bat
+venv_studio\Scripts\python.exe tests/test_asr_translation_v3_metrics.py
 venv_studio\Scripts\python.exe tests/test_v3_professional_suite.py
 venv_studio\Scripts\python.exe tests/test_video_compositing_master.py
 venv_studio\Scripts\python.exe tests/test_full_studio_28.py

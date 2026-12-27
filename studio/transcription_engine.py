@@ -89,10 +89,12 @@ def _choose_device_and_compute(settings: AppSettings, force_cpu: bool = False, m
 
     if has_ct2_cuda and settings.ai_device in ("auto", "cuda"):
         compute = settings.whisper_compute_type
-        if compute == "auto":
-            # Fine-tuned Khmer small model (~480MB) loses Khmer Unicode byte precision under int8 quantization;
-            # keep full float16 on CUDA for crisp Khmer spelling!
-            compute = "float16" if model_id == "whisper-khmer" else "int8_float16"
+        # Fine-tuned Khmer small model (~480MB) loses Khmer Unicode byte precision under int8 quantization;
+        # ALWAYS keep full float16 on CUDA for crisp Khmer spelling!
+        if model_id == "whisper-khmer":
+            compute = "float16"
+        elif compute == "auto":
+            compute = "int8_float16"
         return "cuda", compute
 
     return "cpu", "int8"
@@ -1256,8 +1258,19 @@ def _pass2_refine_segments(
             no_sp = float(np.mean([float(getattr(r, "no_speech_prob", 0.0) or 0.0) for r in raws]))
             new_conf = round(max(0.05, min(0.99, math.exp(max(-3.0, avg_lp)))), 2)
 
-            # Accept Pass 2 refinement only when genuinely clearer and non-hallucinated
-            if no_sp < 0.65 and new_conf > seg.confidence + 0.05:
+            # Linguistic & length sanity guard: never accept Pass 2 if it drops >60% of text,
+            # explodes >2.6x, or switches to an unrelated garbage script!
+            orig_len = max(1, len(seg.original_text.strip()))
+            len_ratio = len(merged_txt) / float(orig_len)
+            orig_has_kh = bool(re.search(r"[\u1780-\u17FF]", seg.original_text))
+            new_has_kh = bool(re.search(r"[\u1780-\u17FF]", merged_txt))
+            orig_has_dev = bool(re.search(r"[\u0900-\u097F]", seg.original_text))
+            new_has_dev = bool(re.search(r"[\u0900-\u097F]", merged_txt))
+            script_ok = (not orig_has_kh or new_has_kh) and (not orig_has_dev or new_has_dev)
+            len_ok = 0.40 <= len_ratio <= 2.60
+
+            # Accept Pass 2 refinement only when genuinely clearer, non-hallucinated & linguistically consistent
+            if no_sp < 0.65 and script_ok and len_ok and new_conf > seg.confidence + 0.05:
                 seg.original_text = merged_txt
                 seg.source_text_hash = compute_text_hash(merged_txt)
                 seg.confidence = new_conf
@@ -1357,12 +1370,29 @@ def _pass2_refine_segments(
                         # Immediately split any long recovered gap blob (>8.5s) at real word pauses!
                         split_new = _split_long_asr_segments([seg_new], y_16k, sr, eff_nf, max_dur_sec=8.5)
                         for sn in split_new:
-                            # Never duplicate a segment that overlaps an existing Pass 1 segment
+                            sn_dur = max(0.05, float(sn.end) - float(sn.start))
+                            sn_norm = _normalize_for_dedupe(sn.original_text)
+                            # 1. Reject physically impossible micro-burst hallucinations (e.g. 27 chars in 0.16s!)
+                            cjk_n = len(re.findall(r"[\u4e00-\u9fff]", sn.original_text or ""))
+                            if (cjk_n > 0 and (cjk_n / sn_dur) > 22.0) or (len(sn_norm) >= 10 and (len(sn_norm) / sn_dur) > 52.0):
+                                continue
+                            # 2. Never duplicate a segment contained inside or overlapping an existing Pass 1 segment!
                             ov_exist = any(
-                                (min(ex.end, sn.end) - max(ex.start, sn.start)) > max(0.25, (sn.end - sn.start) * 0.45)
-                                for ex in segments
+                                (min(ex.end, sn.end) - max(ex.start, sn.start)) >= min(0.22, sn_dur * 0.45)
+                                for ex in (segments + recovered_segs)
                             )
-                            if not ov_exist:
+                            if ov_exist:
+                                continue
+                            # 3. Never insert a prefix/suffix echo duplicate of an adjacent existing segment (<= 2.5s away)!
+                            echo_exist = any(
+                                abs(sn.start - ex.end) <= 2.5 or abs(ex.start - sn.end) <= 2.5
+                                for ex in (segments + recovered_segs)
+                                if len(sn_norm) >= 6 and (
+                                    sn_norm in _normalize_for_dedupe(ex.original_text)
+                                    or _normalize_for_dedupe(ex.original_text) in sn_norm
+                                )
+                            )
+                            if not echo_exist:
                                 recovered_segs.append(sn)
                                 recovered_count += 1
                                 found_valid = True
@@ -2641,3 +2671,64 @@ def apply_targeted_repair(
         "restored_ids": [],
         "skipped_protected_ids": skipped_protected_ids,
     }
+
+
+def smart_resegment_subtitles(
+    segments: list[Segment],
+    max_gap_sec: float = 0.42,
+    max_merged_dur_sec: float = 7.2,
+    max_merged_chars: int = 120,
+) -> list[Segment]:
+    """
+    Smart Sentence & Subtitle Segmentation (Requirement #6):
+      - Merges mid-sentence fragments ONLY when consecutive boxes share the EXACT same speaker_id,
+        have a short natural pause (<= max_gap_sec), are non-overlapping, and the first box lacks
+        terminal sentence punctuation (or is an orphan <= 2-word fragment).
+      - STRICTLY respects speaker changes — NEVER combines two different speakers into one subtitle box!
+      - Keeps every subtitle box coherent, readable (<= max_merged_dur_sec, <= max_merged_chars),
+        and strictly chronological while preserving word timestamps.
+    """
+    if len(segments) < 2:
+        return segments
+
+    ordered = sorted(segments, key=lambda s: (s.start, s.id))
+    term_re = re.compile(r"[.!?។៕。！？…\"'”’)\]]\s*$")
+    merged: list[Segment] = [ordered[0]]
+
+    for nxt in ordered[1:]:
+        cur = merged[-1]
+        cur_txt = (cur.original_text or "").strip()
+        nxt_txt = (nxt.original_text or "").strip()
+        gap = float(nxt.start) - float(cur.end)
+        combined_dur = float(nxt.end) - float(cur.start)
+
+        same_speaker = (cur.speaker_id == nxt.speaker_id) and (not cur.overlap_detected) and (not nxt.overlap_detected)
+        no_terminal = bool(cur_txt) and not term_re.search(cur_txt)
+        nxt_is_orphan = len(nxt_txt) <= 8 and (float(nxt.end) - float(nxt.start)) <= 0.65
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", cur_txt + nxt_txt))
+        joiner = "" if has_cjk else " "
+        comb_txt = f"{cur_txt}{joiner}{nxt_txt}".strip()
+
+        if (
+            same_speaker
+            and -0.08 <= gap <= max_gap_sec
+            and (no_terminal or nxt_is_orphan)
+            and combined_dur <= max_merged_dur_sec
+            and len(comb_txt) <= max_merged_chars
+            and not cur.user_edited_orig
+            and not nxt.user_edited_orig
+        ):
+            cur.end = max(cur.end, nxt.end)
+            cur.original_text = comb_txt
+            cur.source_text_hash = compute_text_hash(comb_txt)
+            cur.words = list(cur.words or []) + list(nxt.words or [])
+            cur.confidence = round((cur.confidence + nxt.confidence) * 0.5, 2)
+            cur.incomplete_sentence = _is_incomplete_sentence(comb_txt)
+            cur.speech_speed_wps, cur.speed_label = _compute_speech_speed(comb_txt, max(0.2, cur.end - cur.start))
+            _assign_confidence_indicators(cur)
+        else:
+            merged.append(nxt)
+
+    for idx, s in enumerate(merged, start=1):
+        s.id = idx
+    return merged

@@ -2,6 +2,28 @@
 
 All notable engineering upgrades, bug fixes, and verified releases for **Zack AI Video Translator Studio**.
 
+## [3.1.0] — 2026-12-27 — Advanced ASR, Diarization Continuity & Gender/Context Translation Upgrade
+
+### Added
+- **Gender-Aware Khmer Pronoun & Referent Consistency Engine (`studio/khmer_localizer.py`, `studio/translation_engine.py`)**:
+  - `enforce_khmer_pronoun_consistency()` & `check_khmer_pronoun_consistency()` distinguish the speaker from the person being discussed (preserving `នាង` when a man speaks about a woman, repairing erroneous `នាង → គាត់` for male characters/referents, handling Chinese `她/他` spoken homophones, defaulting uncertain/unknown gender to neutral `គាត់`, and enforcing `បាទ/ចាស`).
+  - Expanded `CharacterProfile` with `relationship` and `pronoun_preference` (`auto | male | female | neutral`), persisted via `PUT /api/projects/{id}/characters/{cid}` and injected with rolling conversation summaries across long multi-scene videos.
+  - Added `subtitle_friendly` Khmer style and Chinese-to-Khmer calque cleanup.
+- **Speaker Diarization Stability & Temporal Continuity (`studio/speaker_engine.py`, `studio/models.py`)**:
+  - Added configurable `speaker_similarity_threshold` and `speaker_temporal_smoothing`, outlier-resilient single-speaker homogeneity guard, acoustic-corroborated returning-speaker merge, and `_apply_temporal_speaker_continuity()` hysteresis smoother eliminating `A → B → A` speaker flicker across pauses, volume shifts, and BGM changes (`0.0%` DER on 10-sentence single-speaker and 4-speaker 2M+2F benchmarks).
+- **Smart Sentence & Subtitle Segmentation + 9-Category QC Audit (`studio/transcription_engine.py`, `studio/translation_engine.py`)**:
+  - Added `smart_resegment_subtitles()` (`POST /api/projects/{id}/segments/smart-resegment`) merging same-speaker mid-sentence fragments while strictly respecting speaker boundaries.
+  - Added `run_project_quality_audit()` (`GET /api/projects/{id}/quality-audit`) detecting pronoun mismatches, speaker flipping, duplicates, missing speech, suspicious short transcripts, unnatural translations, inconsistent names, timing errors, and segmentation warnings.
+- **Dedicated Transcription & Translation Review Panel (`studio/web/js/review_panel.js`, `📝 Review & QA`)**:
+  - Inline review table displaying Original/Translated text, Speaker ID, Character Name, Gender, Confidence, QA score, timestamps, 9-category warning badges, persistent Character Profile editor, and 1-click Verify & Repair / Smart Re-Segment / Retranslate / Retranscribe actions.
+- **Quantitative Metrics Benchmark Suite (`tests/test_asr_translation_v3_metrics.py`)**:
+  - All 8 scenarios verified (`WER`, `CER`, `DER`, `Pronoun Consistency %`, `Timestamp Error`).
+
+### Fixed
+- Fixed Khmer Pass-2 gap-recovery bugs in `studio/transcription_engine.py` where contained micro-burst hallucinations (`0.16s`) and adjacent prefix echoes inflated fast Khmer CER from `0.0%` to `107.2%`; forced `float16` CUDA precision for `whisper-khmer`.
+- Fixed Khmer spaceless regex lookahead in `_KH_FEMALE_PRON_RE` so spaceless Cambodian Khmer clauses (`នាងបានទៅទីនោះ។`) match and repair accurately while protecting compound nouns (`នាងរាំ`, `នាងល្ខោន`, `នាងដៃ`).
+- Consolidated `PUT /api/projects/{id}/characters/{id}` in `studio/server.py` to support `relationship` and `pronoun_preference` cleanly without route shadowing.
+
 ## [3.0.0] — 2026-12-26 — V3 Professional Edition
 
 ### Added

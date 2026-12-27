@@ -607,11 +607,20 @@ def run_translation_qa(
         if ("ម៉ាក់" in trans or "ប៉ា" in trans) and "អ្នក" in trans and len(trans) <= 55:
             khmer_warnings.append("Informal family line addresses Mom/Dad using formal 'អ្នក'.")
 
-        # 4. Gender particle check
+        # 4. Gender particle & third-person pronoun consistency check
         if speaker_gender == "female" and re.search(r"(?:^|\s)បាទ(?=[,\s!?.។]|$)", trans):
             khmer_warnings.append("Male polite particle 'បាទ' used for female speaker (should be 'ចាស').")
         elif speaker_gender == "male" and re.search(r"(?:^|\s)ចាស(?=[,\s!?.។]|$)", trans):
             khmer_warnings.append("Female polite particle 'ចាស' used for male speaker (should be 'បាទ').")
+
+        pron_check = check_khmer_pronoun_consistency(
+            trans,
+            orig_text=orig,
+            speaker_gender=speaker_gender,
+            pronoun_preference=getattr(seg, "pronoun_preference", "auto") or "auto",
+        )
+        if pron_check["warning"]:
+            accuracy_warnings.append(pron_check["warning"])
 
         # 5. Semantic meaning-inversion alerts (known MT pivot traps)
         if "ខាំអ្នក" in trans and not any(k in orig.lower() for k in ("bite", "咬")):
@@ -823,3 +832,157 @@ def compress_khmer_for_dubbing(
         "needs_manual_review": needs_review,
         "changed": cand != full_clean,
     }
+
+
+# ---------------------------------------------------------------------------
+# Gender-Aware Khmer Pronoun & Referent Consistency Engine (V3.1)
+# ---------------------------------------------------------------------------
+_STRONG_FEMALE_REF_RE = re.compile(
+    r"(?:\b(?:she|her|hers|herself|woman|women|girl|girls|lady|mother|mom|mama|sister|wife|daughter|aunt|grandma|grandmother|queen|princess|ms\.?|mrs\.?|miss|female|girlfriend|actress|bride|madam|frau|mutter|schwester|tochter|ehefrau)\b|"
+    r"(?:女士|女人|女孩|女生|姑娘|妈妈|媽媽|母亲|母親|姐姐|妹妹|妻子|老婆|女儿|女兒|阿姨|奶奶|外婆|姑姑|皇后|公主|女朋友|小姐|太太|夫人)|"
+    r"(?:लड़की|महिला|औरत|माँ|बहन|पत्नी|बेटी))",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_MALE_REF_RE = re.compile(
+    r"(?:\b(?:he|him|his|himself|man|men|boy|boys|gentleman|father|dad|papa|brother|husband|son|uncle|grandpa|grandfather|king|prince|mr\.?|sir|male|boyfriend|actor|groom|boss|mann|vater|bruder|sohn|ehemann)\b|"
+    r"(?:他|先生|男人|男孩|男生|小伙|爸爸|父亲|父親|哥哥|弟弟|丈夫|老公|儿子|兒子|叔叔|爷爷|爺爺|外公|国王|國王|王子|男朋友|老板|老闆|大哥|兄弟)|"
+    r"(?:लड़का|आदमी|पुरुष|पिता|भाई|पति|बेटा))",
+    re.IGNORECASE,
+)
+
+_WEAK_CN_SHE_RE = re.compile(r"她")
+# Khmer has no spaces between words (e.g. 'នាងបានទៅទីនោះ' = 'she went there'), so never block following Khmer letters!
+# Only exclude compound nouns like នាងរាំ (dancer), នាងល្ខោន, នាងនាដ, នាងកញ្ញា, នាងដៃ (ring finger), and coeng subscripts.
+_KH_FEMALE_PRON_RE = re.compile(r"(?<!\u17D2)នាងខ្ញុំ|(?<!\u17D2)នាង(?!រាំ|ល្ខោន|នាដ|កញ្ញា|ដៃ)")
+
+
+def _detect_source_referent_gender(orig_text: str, prev_text: str = "") -> dict[str, bool]:
+    """
+    Distinguish explicit person being discussed from speaker gender:
+      - `strong_female`: source explicitly mentions she/her/woman/girl/mom/sister/etc.
+      - `explicit_male`: source explicitly mentions he/him/his/man/boy/dad/brother/他/etc.
+      - `bare_cn_she`: Chinese ASR transcribed '她' (homophonous with '他' in spoken Mandarin!)
+      - `ctx_female`: immediately preceding line explicitly introduced a female character
+    """
+    src = orig_text or ""
+    strong_female = bool(_STRONG_FEMALE_REF_RE.search(src))
+    explicit_male = bool(_EXPLICIT_MALE_REF_RE.search(src))
+    bare_cn_she = bool(_WEAK_CN_SHE_RE.search(src)) and not strong_female
+    ctx_female = bool(_STRONG_FEMALE_REF_RE.search(prev_text or ""))
+    return {
+        "strong_female": strong_female,
+        "explicit_male": explicit_male,
+        "bare_cn_she": bare_cn_she,
+        "ctx_female": ctx_female,
+    }
+
+
+def check_khmer_pronoun_consistency(
+    khmer_text: str,
+    orig_text: str,
+    speaker_gender: str = "uncertain",
+    pronoun_preference: str = "auto",
+    prev_orig_text: str = "",
+) -> dict[str, Any]:
+    """Check whether Khmer text uses erroneous female pronoun 'នាង' for a male or unknown referent."""
+    t = (khmer_text or "").strip()
+    if not t or not _KH_FEMALE_PRON_RE.search(t):
+        return {"has_mismatch": False, "warning": "", "reason": "ok"}
+
+    refs = _detect_source_referent_gender(orig_text, prev_orig_text)
+    pref = (pronoun_preference or "auto").lower()
+    eff_g = pref if pref in ("male", "female", "neutral") else (speaker_gender or "uncertain").lower()
+
+    # Never flag if source explicitly talks about a female person ("She went to the market" spoken by a man!)
+    if refs["strong_female"] and not refs["explicit_male"]:
+        return {"has_mismatch": False, "warning": "", "reason": "explicit_female_referent"}
+
+    # Rule 1: Explicit male referent in source text -> 'នាង' is strictly wrong!
+    if refs["explicit_male"] and not refs["strong_female"]:
+        return {
+            "has_mismatch": True,
+            "warning": "Pronoun gender mismatch: female pronoun 'នាង' used for an explicit male referent (should be 'គាត់').",
+            "reason": "explicit_male_referent",
+        }
+
+    # Rule 2: Male character/speaker (or male pronoun preference) with NO strong female referent (nor female ctx)
+    if eff_g == "male" and not refs["strong_female"] and not (refs["bare_cn_she"] and refs["ctx_female"]):
+        return {
+            "has_mismatch": True,
+            "warning": "Pronoun gender mismatch: female pronoun 'នាង' used for male character/speaker (should be 'គាត់').",
+            "reason": "male_character_pronoun",
+        }
+
+    # Rule 3: Unknown / Neutral gender with NO female cue -> never guess 'នាង', prefer neutral 'គាត់'
+    if eff_g in ("uncertain", "unknown", "neutral", "") and not refs["strong_female"] and not refs["bare_cn_she"]:
+        return {
+            "has_mismatch": True,
+            "warning": "Uncertain gender guessed female pronoun 'នាង' without female evidence (use neutral 'គាត់').",
+            "reason": "unknown_gender_default_neutral",
+        }
+
+    return {"has_mismatch": False, "warning": "", "reason": "ok"}
+
+
+def enforce_khmer_pronoun_consistency(
+    khmer_text: str,
+    orig_text: str,
+    speaker_gender: str = "uncertain",
+    pronoun_preference: str = "auto",
+    prev_orig_text: str = "",
+    style_key: str = "movie_dubbing",
+) -> tuple[str, bool, str]:
+    """
+    Gender-Aware Khmer Pronoun, Polite Particle & Anti-Calque Repair:
+      - Repairs erroneous 'នាង' -> 'គាត់' and 'នាងខ្ញុំ' -> 'ខ្ញុំ' when referent is male or unknown
+      - Strictly preserves 'នាង' when source explicitly discusses a female person (even if speaker is male!)
+      - Repairs polite particles 'បាទ' (male) vs 'ចាស' (female)
+      - Cleans unnatural Chinese-copied Khmer calques without removing meaning
+    Returns (fixed_text, changed, reason).
+    """
+    t = (khmer_text or "").strip()
+    if not t:
+        return t, False, "empty"
+
+    orig_t = t
+    reason = "ok"
+    pref = (pronoun_preference or "auto").lower()
+    eff_g = pref if pref in ("male", "female", "neutral") else (speaker_gender or "uncertain").lower()
+
+    chk = check_khmer_pronoun_consistency(
+        t,
+        orig_text=orig_text,
+        speaker_gender=speaker_gender,
+        pronoun_preference=pronoun_preference,
+        prev_orig_text=prev_orig_text,
+    )
+    if chk["has_mismatch"]:
+        # Replace female first-person 'នាងខ្ញុំ' -> 'ខ្ញុំ' and third-person 'នាង' -> 'គាត់'
+        t = re.sub(r"(?<!\u17D2)នាងខ្ញុំ", "ខ្ញុំ", t)
+        t = re.sub(r"(?<!\u17D2)នាង(?!រាំ|ល្ខោន|នាដ|កញ្ញា|ដៃ)", "គាត់", t)
+        reason = chk["reason"]
+
+    # Respect speaker polite particles: male -> បាទ, female -> ចាស
+    if eff_g == "female":
+        t = re.sub(r"(?:^|\s)បាទ(?=[,\s!?.។]|$)", lambda m: m.group(0).replace("បាទ", "ចាស"), t)
+    elif eff_g == "male":
+        t = re.sub(r"(?:^|\s)ចាស(?=[,\s!?.។]|$)", lambda m: m.group(0).replace("ចាស", "បាទ"), t)
+
+    # Subtitle-friendly & natural anti-Chinese-calque cleanup (removes stiff double-pivot artifacts)
+    if style_key in ("natural", "casual", "movie_dubbing", "emotional", "subtitle_friendly"):
+        calques = (
+            ("នៅពេលដែលគាត់បាន", "ពេលគាត់"),
+            ("នៅពេលដែលនាងបាន", "ពេលនាង"),
+            ("នៅពេលដែលខ្ញុំបាន", "ពេលខ្ញុំ"),
+            ("វាគឺជាការពិតណាស់ដែល", "ពិតមែនហើយ"),
+            ("ធ្វើឱ្យខ្ញុំមានអារម្មណ៍ថា", "ខ្ញុំមានអារម្មណ៍ថា"),
+            ("គឺជាមនុស្សម្នាក់ដែល", "ជាមនុស្សដែល"),
+            ("ដោយសារតែហេតុផលនេះ", "ព្រោះតែរឿងនេះ"),
+        )
+        for old, new in calques:
+            if old in t:
+                t = t.replace(old, new)
+
+    t = re.sub(r"\s{2,}", " ", t).strip()
+    return t, (t != orig_t), reason

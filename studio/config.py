@@ -157,6 +157,10 @@ TRANSLATION_STYLES: dict[str, dict[str, str]] = {
         "label": "Formal Khmer",
         "guidance": "Courteous, dignified formal Khmer suitable for ceremonies, news, speeches, and official address.",
     },
+    "subtitle_friendly": {
+        "label": "Subtitle-Friendly Khmer",
+        "guidance": "Crisp, scannable, grammatically clean Khmer optimized for fast subtitle reading without losing meaning, names, or gender pronouns.",
+    },
     "casual": {
         "label": "Casual Conversational Khmer",
         "guidance": "Lively, modern, expressive casual speech suitable for friends, vlogs, comedy, and social videos.",

@@ -407,6 +407,8 @@ class PipelineManager:
                     project_dir=project.project_dir,
                     video_fingerprint=project.video_fingerprint,
                     audio_fingerprint=project.audio_fingerprint,
+                    similarity_threshold=float(getattr(project, "speaker_similarity_threshold", 0.50) or 0.50),
+                    temporal_smoothing=bool(getattr(project, "speaker_temporal_smoothing", True)),
                 )
                 project.speakers = speakers
                 project.diarization_done = True
@@ -443,6 +445,7 @@ class PipelineManager:
                     audio_fingerprint=project.audio_fingerprint,
                     numeral_style=project.khmer_numeral_style,
                     auto_select_style=bool(project.auto_translation_style),
+                    characters=project.characters,
                     progress_cb=lambda p, m: self._update_job(
                         job_id,
                         stage="translating",
@@ -514,6 +517,7 @@ class PipelineManager:
                     audio_fingerprint=project.audio_fingerprint,
                     numeral_style=project.khmer_numeral_style,
                     auto_select_style=False,
+                    characters=project.characters,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=p, message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -534,6 +538,7 @@ class PipelineManager:
                     audio_fingerprint=project.audio_fingerprint,
                     numeral_style=project.khmer_numeral_style,
                     auto_select_style=bool(project.auto_translation_style),
+                    characters=project.characters,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=p, message=m),
                     cancel_check=cancel_ev.is_set,
                 )
@@ -998,6 +1003,8 @@ class PipelineManager:
                     project_dir=project.project_dir,
                     video_fingerprint=project.video_fingerprint,
                     audio_fingerprint=project.audio_fingerprint,
+                    similarity_threshold=float(getattr(project, "speaker_similarity_threshold", 0.50) or 0.50),
+                    temporal_smoothing=bool(getattr(project, "speaker_temporal_smoothing", True)),
                 )
                 project.diarization_done = True
                 recompute_speaker_stats(project)
@@ -1043,6 +1050,7 @@ class PipelineManager:
                     audio_fingerprint=project.audio_fingerprint,
                     numeral_style=project.khmer_numeral_style,
                     auto_select_style=bool(project.auto_translation_style),
+                    characters=project.characters,
                     progress_cb=lambda p, m: self._update_job(job_id, stage="translating", progress=round(60.0 + p * 0.16, 1), message=m),
                     cancel_check=cancel_ev.is_set,
                 )

@@ -2430,6 +2430,8 @@ class RecheckUnclearReq(BaseModel):
 class UpdateCharacterReq(BaseModel):
     display_name: Optional[str] = None
     gender: Optional[str] = None
+    relationship: Optional[str] = None
+    pronoun_preference: Optional[str] = None
     voice_profile_id: Optional[str] = None
     voice_engine: Optional[str] = None
     locked: Optional[bool] = None
@@ -2517,6 +2519,10 @@ def api_update_character(project_id: str, character_id: str, req: UpdateCharacte
         ch.display_name = req.display_name.strip()
     if req.gender in ("female", "male", "uncertain"):
         ch.gender = req.gender
+    if req.relationship is not None:
+        ch.relationship = req.relationship.strip()
+    if req.pronoun_preference is not None and req.pronoun_preference.lower() in ("auto", "male", "female", "neutral"):
+        ch.pronoun_preference = req.pronoun_preference.lower()
     if req.voice_profile_id is not None:
         ch.voice_profile_id = req.voice_profile_id or None
         if ch.voice_profile_id:
@@ -2538,7 +2544,10 @@ def api_update_character(project_id: str, character_id: str, req: UpdateCharacte
     recompute_speaker_stats(proj)
     build_scenes_and_characters(proj, analyze_visuals=False)
     save_project(proj)
-    return proj.model_dump()
+    updated_ch = next((c for c in proj.characters if c.character_id == character_id), ch)
+    out = proj.model_dump()
+    out["character"] = updated_ch.model_dump()
+    return out
 
 
 @app.post("/api/projects/{project_id}/characters/merge")
@@ -3310,6 +3319,26 @@ def api_audit_project_assets(project_id: str):
 
     proj = _require_project(project_id)
     return audit_project_assets(proj)
+
+
+@app.get("/api/projects/{project_id}/quality-audit")
+def api_project_quality_audit(project_id: str):
+    from studio.translation_engine import run_project_quality_audit
+
+    proj = _require_project(project_id)
+    return run_project_quality_audit(proj)
+
+
+@app.post("/api/projects/{project_id}/segments/smart-resegment")
+def api_smart_resegment_subtitles(project_id: str):
+    from studio.transcription_engine import smart_resegment_subtitles
+
+    proj = _require_project(project_id)
+    before_n = len(proj.segments or [])
+    proj.segments = smart_resegment_subtitles(proj.segments or [])
+    after_n = len(proj.segments)
+    save_project(proj)
+    return {"before_count": before_n, "after_count": after_n, "merged_count": max(0, before_n - after_n), "project": proj.model_dump()}
 
 
 # ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ ALL_PANELS: list[dict[str, str]] = [
     {"id": "speaker_manager", "title": "Speakers", "icon": "🗣"},
     {"id": "transcription", "title": "Transcription", "icon": "🎙"},
     {"id": "translation", "title": "Translation", "icon": "🌐"},
+    {"id": "review_qa", "title": "Review & QA", "icon": "📝"},
     {"id": "voice_library", "title": "Voice Library", "icon": "🎭"},
     {"id": "audio_editor", "title": "Audio Mixer", "icon": "🎚"},
     {"id": "video_overlays", "title": "Overlays & Ads", "icon": "🎞"},
@@ -83,7 +84,7 @@ PREDEFINED_LAYOUTS: dict[str, dict[str, Any]] = {
         docks={
             "left": ["project_browser"],
             "center": ["video_preview"],
-            "bottom": ["transcription", "translation", "voice_library", "video_overlays", "subtitle_editor", "audio_editor", "export_settings"],
+            "bottom": ["transcription", "translation", "review_qa", "voice_library", "video_overlays", "subtitle_editor", "audio_editor", "export_settings"],
             "right": ["speaker_manager", "smart_inspector"],
         },
         active_tabs={
@@ -205,12 +206,13 @@ def load_workspace_state() -> dict[str, Any]:
                     save_workspace_state(st)
                     return st
                 raw.setdefault("ui_mode", "advanced")
-                # Ensure newly added video_overlays panel is accessible in existing saved layouts
+                # Ensure newly added video_overlays & review_qa panels are accessible in existing saved layouts
                 cl = raw.get("current_layout") or {}
                 docks = cl.get("docks") or {}
                 all_docked = sum((docks.get(z) or [] for z in ("left", "right", "top", "center", "bottom")), [])
-                if "video_overlays" not in all_docked and "video_overlays" not in (cl.get("hidden_panels") or []):
-                    docks.setdefault("bottom", []).append("video_overlays")
+                for new_pid in ("video_overlays", "review_qa"):
+                    if new_pid not in all_docked and new_pid not in (cl.get("hidden_panels") or []):
+                        docks.setdefault("bottom", []).append(new_pid)
                 return raw
         except Exception as exc:
             log.warning("Failed reading workspace_layouts.json, using default: %s", exc)

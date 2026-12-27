@@ -52,6 +52,8 @@ class CharacterProfile(BaseModel):
     primary_speaker_id: str = ""
     speaker_ids: list[str] = Field(default_factory=list)
     gender: str = "uncertain"  # female | male | uncertain
+    relationship: str = ""  # e.g. Protagonist, Boss, Mother, Brother, Narrator
+    pronoun_preference: str = "auto"  # auto | male (គាត់/បាទ) | female (នាង/ចាស) | neutral (គាត់)
     voice_profile_id: Optional[str] = None
     voice_profile_name: str = ""
     voice_engine: str = "edge_tts"  # edge_tts | voxcpm2
@@ -474,6 +476,8 @@ class Project(BaseModel):
     transcription_qc: dict[str, Any] = Field(default_factory=dict)
     sync_report: dict[str, Any] = Field(default_factory=dict)
     voice_mode: str = "multi"  # multi | single
+    speaker_similarity_threshold: float = 0.50  # 0.35..0.75 cosine merge threshold (lower = merge more aggressively)
+    speaker_temporal_smoothing: bool = True  # eliminate A->B->A single-line speaker flicker across short pauses
     default_tts_engine: str = "edge_tts"  # edge_tts (PRIMARY) | voxcpm2 (SECONDARY)
     single_voice_character_id: str = "km_m_piseth_natural"
     single_voice_engine: str = "edge_tts"  # edge_tts (PRIMARY) | voxcpm2 (SECONDARY)

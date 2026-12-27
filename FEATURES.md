@@ -17,8 +17,11 @@
 - **SQLite Voice Character Library**: Unlimited profiles, Grid/List/Compact views, custom collections, tags, live preview, A/B comparison, and reference audio quality validator.
 - **Candidate Preview Before Replacement**: Preview regenerated audio side-by-side against the active clip before replacing or restoring.
 
-## 4. Natural Contextual Translation & Khmer Localization
-- **7 Khmer Translation Styles** + Auto-Style Detection (`Movie Dubbing`, `Natural`, `Casual`, `Formal`, `Professional`, `Emotional`, `Documentary`).
+## 4. Natural Contextual Translation, Gender-Aware Pronouns & Review Panel
+- **8 Khmer Translation Styles** (`Natural`, `Formal`, `Conversational`, `Subtitle-Friendly`, `Movie Dubbing`, `Professional`, `Emotional`, `Documentary`) + Auto-Style Detection & Chinese-to-Khmer calque cleanup.
+- **Gender-Aware Khmer Pronoun Engine (`enforce_khmer_pronoun_consistency`)**: Enforces `គាត់` for male characters/referents and unknown gender, preserves `នាង` for female characters or when a male speaker explicitly talks about a woman, handles spoken Chinese `她/他` homophones, and enforces polite particles `បាទ/ចាស`.
+- **Persistent Character Profiles & Rolling Long-Video Context**: Stores `Character ID`, `Name`, `Speaker ID`, `Gender`, `Relationship`, `Pronoun Preference`, `Voice Profile`, `Confidence`, `Notes`, and `Lock` across scenes.
+- **Dedicated 📝 Review & QA Panel + 9-Category Quality Audit**: Detects pronoun mismatches, speaker flipping, duplicates, missing speech, short transcripts, unnatural translations, inconsistent names, timing errors, and segmentation warnings with inline editing & 1-click **Smart Re-Segment**.
 - **Semantic Khmer Number & Unit Localization**: `1,000 → ១ ពាន់`, `10,000 → ១ ម៉ឺន`, `100,000 → ១ សែន`, `1,000,000 → ១ លាន`, `1,000,000,000 → ១ ពាន់លាន` while protecting phone numbers, IDs, and model codes.
 - **Verify → Repair → 5-Level Fallback** with strict Quality-Score Guard + **Dual Full vs Shortened Dubbing Translation**.
 

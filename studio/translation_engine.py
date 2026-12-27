@@ -37,14 +37,16 @@ from studio.khmer_localizer import (
     CONTEXTUAL_EN_IDIOM_REPLACEMENTS,
     CONTEXTUAL_ZH_IDIOM_REPLACEMENTS,
     auto_detect_translation_style,
+    check_khmer_pronoun_consistency,
     compress_khmer_for_dubbing,
+    enforce_khmer_pronoun_consistency,
     estimate_spoken_duration_sec,
     localize_khmer_numbers_and_units,
     resolve_contextual_khmer_idiom,
     run_translation_qa,
 )
 from studio.logging_utils import get_logger
-from studio.models import AppSettings, Segment, SpeakerProfile
+from studio.models import AppSettings, CharacterProfile, Segment, SpeakerProfile
 
 log = get_logger("translation")
 
@@ -372,6 +374,8 @@ def _naturalize_khmer_dialogue(
     speaker_gender: str = "uncertain",
     duration_sec: float = 0.0,
     numeral_style: str = "khmer",
+    pronoun_preference: str = "auto",
+    prev_orig_text: str = "",
 ) -> str:
     """
     Transform stiff, textbook Google-Translate Khmer into genuine natural spoken Khmer
@@ -544,11 +548,15 @@ def _naturalize_khmer_dialogue(
             if len(t) <= 30 and t.startswith("អ្នក") and not t.startswith("អ្នកណា"):
                 t = t[len("អ្នក") :].lstrip()
 
-    # 6. Respect speaker gender for Khmer polite particle បាទ (male) vs ចាស (female)
-    if speaker_gender == "female":
-        t = re.sub(r"(?:^|\s)បាទ(?=[,\s!?.។]|$)", lambda m: m.group(0).replace("បាទ", "ចាស"), t)
-    elif speaker_gender == "male":
-        t = re.sub(r"(?:^|\s)ចាស(?=[,\s!?.។]|$)", lambda m: m.group(0).replace("ចាស", "បាទ"), t)
+    # 6. Gender-Aware Khmer Pronoun (គាត់ vs នាង) & Polite Particle (បាទ vs ចាស) Consistency + Anti-Calque
+    t, _, _ = enforce_khmer_pronoun_consistency(
+        t,
+        orig_text=orig_text,
+        speaker_gender=speaker_gender,
+        pronoun_preference=pronoun_preference,
+        prev_orig_text=prev_orig_text,
+        style_key=style_key,
+    )
 
     # 7. Punctuation polish: remove stiff formal period "។" on short conversational utterances
     t = re.sub(r"។\s*([!?])", r"\1", t)
@@ -571,13 +579,24 @@ def _naturalize_translation(
     speaker_gender: str = "uncertain",
     duration_sec: float = 0.0,
     numeral_style: str = "khmer",
+    pronoun_preference: str = "auto",
+    prev_orig_text: str = "",
 ) -> str:
     t = _restore_special_expressions(translated, tgt_code)
     t = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", t)
     t = re.sub(r"\s+", " ", t).strip()
 
     if tgt_code == "km":
-        return _naturalize_khmer_dialogue(t, orig_text, style_key, speaker_gender, duration_sec, numeral_style=numeral_style)
+        return _naturalize_khmer_dialogue(
+            t,
+            orig_text,
+            style_key,
+            speaker_gender,
+            duration_sec,
+            numeral_style=numeral_style,
+            pronoun_preference=pronoun_preference,
+            prev_orig_text=prev_orig_text,
+        )
 
     # Light conversational polish for English dubbing
     if tgt_code == "en" and style_key in _CASUAL_STYLES:
@@ -762,6 +781,46 @@ def _gtx_translate_text(text: str, src_code: str, tgt_code: str) -> str:
 # ---------------------------------------------------------------------------
 # LLM Context-Aware Full-Story Dubbing Translation (Gemini / Groq / OpenAI / Ollama)
 # ---------------------------------------------------------------------------
+def _build_character_context_map(
+    speakers: list[SpeakerProfile],
+    characters: list[CharacterProfile] | None = None,
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """
+    Build unified per-speaker character metadata (Name, Gender, Relationship, Pronoun Preference, Notes)
+    plus a concise character directory block injected into context-aware LLM prompts and Khmer pronoun checks.
+    """
+    char_by_spk: dict[str, CharacterProfile] = {}
+    for ch in (characters or []):
+        if ch.primary_speaker_id:
+            char_by_spk[ch.primary_speaker_id] = ch
+        for sid in (ch.speaker_ids or []):
+            char_by_spk[sid] = ch
+
+    info_map: dict[str, dict[str, Any]] = {}
+    summary_lines: list[str] = []
+    for spk in (speakers or []):
+        ch = char_by_spk.get(spk.speaker_id)
+        eff_gender = (ch.gender if (ch and ch.gender in ("male", "female")) else spk.gender) or "uncertain"
+        pron_pref = (getattr(ch, "pronoun_preference", "auto") if ch else "auto") or "auto"
+        rel = (getattr(ch, "relationship", "") if ch else "") or ""
+        cname = (ch.display_name if ch else spk.display_name) or spk.speaker_id
+        notes = (ch.notes if ch else "") or ""
+        info_map[spk.speaker_id] = {
+            "character_id": ch.character_id if ch else "",
+            "name": cname,
+            "gender": eff_gender,
+            "relationship": rel,
+            "pronoun_preference": pron_pref,
+            "confidence": round(float(ch.confidence if ch else spk.gender_confidence), 2),
+            "notes": notes,
+        }
+        rel_txt = f", role={rel}" if rel else ""
+        pron_txt = f", pronoun={pron_pref}" if pron_pref != "auto" else ""
+        summary_lines.append(f"- {spk.speaker_id} ({cname}): gender={eff_gender}{rel_txt}{pron_txt}")
+
+    return info_map, ("\n".join(summary_lines) or "No confirmed character profiles yet.")
+
+
 def _translate_batch_via_llm(
     batch: list[Segment],
     speakers_map: dict[str, SpeakerProfile],
@@ -774,6 +833,9 @@ def _translate_batch_via_llm(
     prev_context: list[Segment],
     next_context: list[Segment] | None = None,
     story_context: str = "",
+    char_info_map: dict[str, dict[str, Any]] | None = None,
+    character_directory_txt: str = "",
+    rolling_summary: str = "",
 ) -> dict[int, str]:
     style_info = TRANSLATION_STYLES.get(style_key, TRANSLATION_STYLES["movie_dubbing"])
     glossary_txt = "\n".join(f"- {k} => {v}" for k, v in glossary.items() if k.strip() and v.strip()) or "None"
@@ -781,19 +843,25 @@ def _translate_batch_via_llm(
         f"[{s.speaker_id}] {s.original_text} -> {s.translated_text}" for s in prev_context[-6:] if s.translated_text
     ) or "None (start of conversation)"
     next_txt = "\n".join(
-        f"[{s.speaker_id}] {s.original_text}" for s in (next_context or [])[:3] if s.original_text
+        f"[{s.speaker_id}] {s.original_text}" for s in (next_context or [])[:4] if s.original_text
     ) or "None"
-    story_txt = (story_context or "").strip()[:320] or "Infer from dialogue context."
+    story_txt = (story_context or "").strip()[:360] or "Infer from dialogue context."
+    char_dir = (character_directory_txt or "").strip() or "No confirmed character profiles yet."
+    roll_txt = (rolling_summary or "").strip()[:480] or "Start of video."
 
     lines_payload = []
     for s in batch:
+        cinfo = (char_info_map or {}).get(s.speaker_id)
         spk = speakers_map.get(s.speaker_id)
-        gender = spk.gender if spk else "unknown"
-        name = spk.display_name if spk else s.speaker_id
+        gender = (cinfo["gender"] if cinfo else (spk.gender if spk else "unknown"))
+        name = (cinfo["name"] if cinfo else (spk.display_name if spk else s.speaker_id))
+        rel = cinfo["relationship"] if cinfo else ""
+        pron = cinfo["pronoun_preference"] if cinfo else "auto"
         dur = round(max(0.3, s.end - s.start), 2)
         lines_payload.append({
             "id": s.id,
-            "speaker": f"{name} ({gender})",
+            "speaker": f"{name} ({gender}{', ' + rel if rel else ''})",
+            "pronoun_pref": pron,
             "emotion": getattr(s, "emotion", "neutral") or "neutral",
             "duration_sec": dur,
             "text": s.original_text,
@@ -802,12 +870,16 @@ def _translate_batch_via_llm(
     khmer_extra = ""
     if tgt_code == "km":
         khmer_extra = (
-            "\nKhmer Native Dubbing & Number Localization Rules:\n"
-            "- Write 100% natural, idiomatic Cambodian Khmer matching the requested style — NEVER stiff literal word-for-word translation!\n"
+            "\nKhmer Native Dubbing, Gender-Aware Pronoun & Number Localization Rules:\n"
+            "- Write 100% natural, idiomatic Cambodian Khmer matching the requested style — NEVER literal Chinese/English sentence structures!\n"
+            "- GENDER & PRONOUN RULES (CRITICAL):\n"
+            "  * Male character/referent -> ALWAYS use 'គាត់' (NEVER 'នាង') and male polite particle 'បាទ'.\n"
+            "  * Female character/referent -> use 'នាង' and female polite particle 'ចាស'.\n"
+            "  * Unknown/uncertain gender -> use neutral natural Khmer 'គាត់' (NEVER guess 'នាង' without clear female evidence).\n"
+            "  * NEVER confuse the speaker with the person being discussed (e.g. a man talking about a woman still uses 'នាង' for her; a woman talking about a man uses 'គាត់' for him).\n"
+            "  * NEVER assume a narrator's gender is the same as the character they are describing.\n"
             "- Convert spoken quantities semantically: 1,000->១ ពាន់, 10,000->១ ម៉ឺន, 100,000->១ សែន, 1,000,000->១ លាន, 1,000,000,000->១ ពាន់លាន, 1.5 million->១.៥ លាន, $50->៥០ ដុល្លារ, 25%->២៥ ភាគរយ, 100km->១០០ គីឡូម៉ែត្រ, 30 min->៣០ នាទី, 2 hr->២ ម៉ោង, year 2026->២០២៦.\n"
             "- NEVER convert phone numbers, account numbers, IDs, serial numbers, or model numbers into spoken quantities!\n"
-            "- Match speaker gender particles accurately: female uses ចាស, male uses បាទ; use natural family pronouns (ម៉ាក់, ប៉ា, បង, អូន, ថៅកែ).\n"
-            "- Resolve idioms contextually ('What's up?', 'I got you', 'No way!') based on scene emotion and surrounding lines.\n"
             "- Do NOT insert zero-width spaces (\\u200b)."
         )
 
@@ -816,18 +888,19 @@ def _translate_batch_via_llm(
         f"into ultra-natural, idiomatic spoken {tgt_lang_label}.\n"
         f"Style: {style_info['label']} — {style_info['guidance']}\n"
         "Core Rules:\n"
-        "1. Understand the WHOLE story, scene, character relationships, humor, sarcasm, and emotion before translating.\n"
-        "2. Silently repair obvious speech-recognition homophone typos using the story context before translating (e.g. 网香水 -> 网箱水 in a crab-farming story).\n"
-        "3. Translate MEANING and FEELING for the scene, NEVER word-for-word literal idioms.\n"
+        "1. Understand the WHOLE story, character profiles, relationships, scene, humor, sarcasm, and emotion before translating.\n"
+        "2. Silently repair obvious speech-recognition homophone typos using story context (including Mandarin 他/她 homophones when context proves male/female).\n"
+        "3. Translate MEANING and FEELING for the scene, NEVER word-for-word literal idioms, and NEVER invent absent facts.\n"
         "4. Keep EVERY translated line strictly aligned to its own segment id — never bleed words into the next segment.\n"
-        "5. Match spoken pacing to duration_sec — concise, punchy spoken lines that sound awesome when dubbed aloud.\n"
-        "6. Preserve character names and glossary terms consistently.\n"
-        "7. Output ONLY a valid JSON object mapping each segment id (as string) to its translated text string."
+        "5. Match spoken pacing to duration_sec and keep character names, relationships, and pronouns 100% consistent across all scenes.\n"
+        "6. Output ONLY a valid JSON object mapping each segment id (as string) to its translated text string."
         f"{khmer_extra}"
     )
 
     user_prompt = (
         f"Story / Video Topic:\n{story_txt}\n\n"
+        f"Persistent Character Profiles:\n{char_dir}\n\n"
+        f"Rolling Earlier-Scenes Context Summary:\n{roll_txt}\n\n"
         f"Glossary / Character Names:\n{glossary_txt}\n\n"
         f"Previous dialogue context:\n{prev_txt}\n\n"
         f"Upcoming scene lookahead (for context only, do NOT include in output JSON):\n{next_txt}\n\n"
@@ -947,6 +1020,7 @@ def _translate_batch_smart_free(
     glossary: dict[str, str],
     numeral_style: str = "khmer",
     all_segments: list[Segment] | None = None,
+    char_info_map: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[int, str], set[int]]:
     """
     Context-aware fast translator:
@@ -986,8 +1060,12 @@ def _translate_batch_smart_free(
         protected_items.append((seg, p_txt, tok))
 
     def _finalize(seg: Segment, raw_tr: str, tok: dict[str, str]) -> str:
+        cinfo = (char_info_map or {}).get(seg.speaker_id)
         spk = speakers_map.get(seg.speaker_id)
-        gender = spk.gender if spk else "uncertain"
+        gender = (cinfo["gender"] if cinfo else (spk.gender if spk else "uncertain"))
+        pron_pref = (cinfo["pronoun_preference"] if cinfo else "auto")
+        idx_a = pos_map.get(seg.id, -1)
+        prev_orig = ordered_all[idx_a - 1].original_text if idx_a > 0 else ""
         restored = _restore_glossary(raw_tr, tok)
         seg.literal_translation = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", restored).strip()
         return _naturalize_translation(
@@ -998,6 +1076,8 @@ def _translate_batch_smart_free(
             speaker_gender=gender,
             duration_sec=max(0.2, seg.end - seg.start),
             numeral_style=numeral_style,
+            pronoun_preference=pron_pref,
+            prev_orig_text=prev_orig,
         )
 
     # Check if any segment is already a pure special expression token (instant, zero MT errors!)
@@ -1142,6 +1222,7 @@ def translate_segments(
     auto_select_style: bool = False,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    characters: list[CharacterProfile] | None = None,
 ) -> tuple[list[Segment], dict[str, Any]]:
     """
     High-speed context-aware natural dialogue translation with:
@@ -1173,6 +1254,7 @@ def translate_segments(
     effective_mt_src = "auto" if (has_cjk_any and has_en_any) else src_code
 
     speakers_map = {s.speaker_id: s for s in speakers}
+    char_info_map, char_dir_txt = _build_character_context_map(speakers, characters)
     provider_used = settings.translation_provider
     model_ver = f"{CACHE_SCHEMA_VERSION}|{_TM_VERSION}|{provider_used}|{settings.llm_model if provider_used != 'smart_free' else 'gtx'}|{eff_style}|{eff_numeral_style}"
     proj_cache = ProjectCacheStore(project_dir, project_id) if (use_tm and project_id and project_dir) else None
@@ -1227,6 +1309,7 @@ def translate_segments(
     batch_size = 20 if provider_used in ("openai_compatible", "ollama") else 24
     total = max(1, len(to_translate))
     done_count = 0
+    rolling_notes: list[str] = []
 
     for start_idx in range(0, len(to_translate), batch_size):
         if cancel_check and cancel_check():
@@ -1236,7 +1319,8 @@ def translate_segments(
         first_id = batch[0].id
         last_id = batch[-1].id
         prev_ctx = [s for s in segments if s.id < first_id and s.translated_text][-6:]
-        next_ctx = [s for s in segments if s.id > last_id and s.original_text][:3]
+        next_ctx = [s for s in segments if s.id > last_id and s.original_text][:4]
+        rolling_summary_txt = " | ".join(rolling_notes[-6:])
 
         mapped: dict[int, str] = {}
         succeeded_ids: set[int] = set()
@@ -1254,24 +1338,48 @@ def translate_segments(
                     prev_ctx,
                     next_context=next_ctx,
                     story_context=story_context,
+                    char_info_map=char_info_map,
+                    character_directory_txt=char_dir_txt,
+                    rolling_summary=rolling_summary_txt,
                 )
-                # Ensure semantic Khmer number localization stays 100% consistent even on LLM output!
+                # Ensure semantic Khmer numbers & gender-aware pronouns stay 100% consistent even on LLM output!
                 if tgt_code == "km":
                     seg_by_id = {s.id: s for s in batch}
+                    ordered_all = sorted(segments, key=lambda s: (s.start, s.id))
+                    pos_all = {s.id: idx_p for idx_p, s in enumerate(ordered_all)}
                     for sid, val in list(mapped.items()):
-                        orig_t = seg_by_id[sid].original_text if sid in seg_by_id else ""
-                        mapped[sid] = localize_khmer_numbers_and_units(val, orig_text=orig_t, numeral_style=eff_numeral_style)
+                        s_obj = seg_by_id.get(sid)
+                        orig_t = s_obj.original_text if s_obj else ""
+                        cinfo = char_info_map.get(s_obj.speaker_id) if s_obj else None
+                        g_eff = cinfo["gender"] if cinfo else "uncertain"
+                        p_pref = cinfo["pronoun_preference"] if cinfo else "auto"
+                        p_idx = pos_all.get(sid, -1)
+                        prev_o = ordered_all[p_idx - 1].original_text if p_idx > 0 else ""
+                        val_loc = localize_khmer_numbers_and_units(val, orig_text=orig_t, numeral_style=eff_numeral_style)
+                        val_loc, _, _ = enforce_khmer_pronoun_consistency(
+                            val_loc, orig_text=orig_t, speaker_gender=g_eff, pronoun_preference=p_pref, prev_orig_text=prev_o, style_key=eff_style
+                        )
+                        mapped[sid] = val_loc
                 succeeded_ids = set(mapped.keys())
             except Exception as exc:
                 log.warning("LLM translation provider (%s) failed (%s); falling back to Natural v2 Free Translator", provider_used, exc)
                 provider_used = "smart_free (LLM fallback)"
                 mapped, succeeded_ids = _translate_batch_smart_free(
-                    batch, speakers_map, effective_mt_src, tgt_code, eff_style, glossary, numeral_style=eff_numeral_style, all_segments=segments
+                    batch, speakers_map, effective_mt_src, tgt_code, eff_style, glossary, numeral_style=eff_numeral_style, all_segments=segments, char_info_map=char_info_map
                 )
         else:
             mapped, succeeded_ids = _translate_batch_smart_free(
-                batch, speakers_map, effective_mt_src, tgt_code, eff_style, glossary, numeral_style=eff_numeral_style, all_segments=segments
+                batch, speakers_map, effective_mt_src, tgt_code, eff_style, glossary, numeral_style=eff_numeral_style, all_segments=segments, char_info_map=char_info_map
             )
+
+        # Update rolling persistent conversation summary for long videos (preserves names & scene continuity!)
+        batch_snippets = [
+            f"{(char_info_map.get(s.speaker_id) or {}).get('name', s.speaker_id)}: {(s.original_text or '')[:42]}"
+            for s in batch[:2]
+            if (s.original_text or "").strip()
+        ]
+        if batch_snippets:
+            rolling_notes.append("; ".join(batch_snippets))
 
         for seg in batch:
             tr = mapped.get(seg.id)
@@ -1531,16 +1639,22 @@ def _apply_deterministic_khmer_fixes(
     speaker_gender: str,
     style_key: str,
     numeral_style: str,
+    pronoun_preference: str = "auto",
+    prev_orig_text: str = "",
 ) -> str:
-    """Fix deterministic Khmer QA defects (gender particles, zero-width chars, number localization, formal prefix)."""
+    """Fix deterministic Khmer QA defects (gender pronouns គាត់/នាង, particles បាទ/ចាស, zero-width chars, numbers, formal prefix)."""
     t = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", (text or "")).strip()
     if not t:
         return t
-    if speaker_gender == "female":
-        t = re.sub(r"(^|\s)បាទ(?=[,\s!?.។]|$)", r"\1ចាស", t)
-    elif speaker_gender == "male":
-        t = re.sub(r"(^|\s)ចាស(?=[,\s!?.។]|$)", r"\1បាទ", t)
-    if style_key in ("natural", "casual", "movie_dubbing", "emotional") and t.startswith("តើ") and len(t) <= 45:
+    t, _, _ = enforce_khmer_pronoun_consistency(
+        t,
+        orig_text=orig_text,
+        speaker_gender=speaker_gender,
+        pronoun_preference=pronoun_preference,
+        prev_orig_text=prev_orig_text,
+        style_key=style_key,
+    )
+    if style_key in ("natural", "casual", "movie_dubbing", "emotional", "subtitle_friendly") and t.startswith("តើ") and len(t) <= 45:
         t = re.sub(r"^តើ\s*", "", t).strip()
     t = localize_khmer_numbers_and_units(t, orig_text=orig_text, numeral_style=numeral_style)
     return t
@@ -1878,4 +1992,149 @@ def verify_and_repair_translations(
         "avg_score_after": round(sum(scores_after) / max(1, len(scores_after)), 1),
         "compressed_count": compressed_count,
         "details": details[:100],
+    }
+
+
+def run_project_quality_audit(project: Any) -> dict[str, Any]:
+    """
+    Comprehensive 9-Category Transcription & Translation Quality Control Audit (Requirement #8):
+      1. Male/female pronoun inconsistency (`pronoun_inconsistency`)
+      2. Suspicious speaker identity switching (`speaker_switching`)
+      3. Duplicate sentences (`duplicate_sentence`)
+      4. Missing speech / untranslated text (`missing_speech`)
+      5. Suspiciously short transcription (`suspicious_short_transcript`)
+      6. Unnatural or literal translation (`unnatural_translation`)
+      7. Inconsistent character / glossary names (`inconsistent_character_name`)
+      8. Incorrect subtitle timing (`timing_error`)
+      9. Unusually long/short or mid-sentence subtitle segmentation (`segmentation_warning`)
+    """
+    segments: list[Segment] = sorted(project.segments or [], key=lambda s: (s.start, s.id))
+    speakers = project.speakers or []
+    characters = getattr(project, "characters", None) or []
+    glossary = getattr(project, "glossary", None) or {}
+    tgt_code = str(LANGUAGES.get(project.target_language, LANGUAGES["km"])["translator"])
+    style_key = project.translation_style or "movie_dubbing"
+    num_style = getattr(project, "khmer_numeral_style", "khmer") or "khmer"
+
+    char_info_map, _ = _build_character_context_map(speakers, characters)
+    issues: list[dict[str, Any]] = []
+    counts: dict[str, int] = {
+        "pronoun_inconsistency": 0,
+        "speaker_switching": 0,
+        "duplicate_sentence": 0,
+        "missing_speech": 0,
+        "suspicious_short_transcript": 0,
+        "unnatural_translation": 0,
+        "inconsistent_character_name": 0,
+        "timing_error": 0,
+        "segmentation_warning": 0,
+    }
+
+    def _add(cat: str, seg: Segment, severity: str, msg: str):
+        counts[cat] = counts.get(cat, 0) + 1
+        issues.append({
+            "category": cat,
+            "segment_id": seg.id,
+            "speaker_id": seg.speaker_id,
+            "start": round(float(seg.start), 2),
+            "end": round(float(seg.end), 2),
+            "severity": severity,
+            "message": msg,
+        })
+
+    pronoun_checked = 0
+    pronoun_consistent = 0
+
+    for i, seg in enumerate(segments):
+        orig = (seg.original_text or "").strip()
+        trans = (seg.translated_text or "").strip()
+        dur = float(seg.end) - float(seg.start)
+        cinfo = char_info_map.get(seg.speaker_id) or {}
+        gender = cinfo.get("gender", "uncertain")
+        pron_pref = cinfo.get("pronoun_preference", "auto")
+        prev_orig = segments[i - 1].original_text if i > 0 else ""
+
+        # 1. Pronoun consistency check (Khmer)
+        if tgt_code == "km" and trans:
+            pronoun_checked += 1
+            pchk = check_khmer_pronoun_consistency(
+                trans, orig_text=orig, speaker_gender=gender, pronoun_preference=pron_pref, prev_orig_text=prev_orig
+            )
+            if pchk["has_mismatch"]:
+                _add("pronoun_inconsistency", seg, "high", pchk["warning"])
+            else:
+                pronoun_consistent += 1
+
+        # 2. Suspicious A -> B -> A single-line speaker switching across short pauses
+        if 0 < i < len(segments) - 1:
+            prev_s = segments[i - 1]
+            next_s = segments[i + 1]
+            if (
+                prev_s.speaker_id == next_s.speaker_id
+                and seg.speaker_id != prev_s.speaker_id
+                and not seg.overlap_detected
+                and (seg.start - prev_s.end) <= 1.8
+                and (next_s.start - seg.end) <= 1.8
+                and dur <= 3.5
+            ):
+                _add(
+                    "speaker_switching",
+                    seg,
+                    "medium",
+                    f"Single-line speaker flip ({prev_s.speaker_id} -> {seg.speaker_id} -> {next_s.speaker_id}); verify if same speaker.",
+                )
+
+        # 3. Duplicate consecutive sentence
+        if i > 0 and trans and _norm_for_dup_check(trans) and _norm_for_dup_check(trans) == _norm_for_dup_check(segments[i - 1].translated_text or ""):
+            if _norm_for_dup_check(orig) != _norm_for_dup_check(prev_orig):
+                _add("duplicate_sentence", seg, "high", f"Translated text duplicates segment #{segments[i - 1].id}.")
+            elif (seg.start - segments[i - 1].end) <= 1.5:
+                _add("duplicate_sentence", seg, "medium", f"Repeated consecutive utterance with segment #{segments[i - 1].id}.")
+
+        # 4. Missing speech / missing translation
+        if not orig or getattr(seg, "missing_speech_warning", False):
+            _add("missing_speech", seg, "high", "Missing or flagged speech gap.")
+        elif orig and not trans:
+            _add("missing_speech", seg, "high", "Segment has transcription but no translation yet.")
+
+        # 5. Suspiciously short transcription on long audio
+        if orig and ((dur >= 1.8 and len(orig) <= 2) or (dur < 0.25 and len(orig) >= 15)):
+            _add("suspicious_short_transcript", seg, "medium", f"Suspicious text length ({len(orig)} chars) for {dur:.2f}s duration.")
+
+        # 6 & 7. Unnatural translation & inconsistent character/glossary names
+        if trans:
+            qa = run_translation_qa(
+                seg,
+                target_language=tgt_code,
+                style_key=style_key,
+                speaker_gender=gender,
+                numeral_style=num_style,
+                glossary=glossary,
+            )
+            for w in qa["warnings"]:
+                if "Glossary term" in w:
+                    _add("inconsistent_character_name", seg, "medium", w)
+                elif "Pronoun gender mismatch" not in w and "Uncertain gender guessed" not in w:
+                    _add("unnatural_translation", seg, "medium" if qa["score"] >= 75 else "high", w)
+
+        # 8. Subtitle timing checks
+        if dur <= 0.02:
+            _add("timing_error", seg, "high", f"Invalid timing (start={seg.start:.2f}s >= end={seg.end:.2f}s).")
+        if i > 0 and not seg.overlap_detected and seg.start < segments[i - 1].end - 0.15:
+            _add("timing_error", seg, "medium", f"Timestamp overlaps previous segment #{segments[i - 1].id} by {segments[i - 1].end - seg.start:.2f}s.")
+
+        # 9. Subtitle segmentation checks (unusually long/short boxes)
+        if dur > 9.5 or len(trans or orig) > 125:
+            _add("segmentation_warning", seg, "low", f"Unusually long subtitle box ({dur:.1f}s, {len(trans or orig)} chars) — consider splitting.")
+        elif 0.02 < dur < 0.35 and len(orig) >= 4:
+            _add("segmentation_warning", seg, "low", f"Very short subtitle box ({dur:.2f}s) — consider merging with neighbor.")
+
+    pron_pct = round((pronoun_consistent / float(max(1, pronoun_checked))) * 100.0, 1) if pronoun_checked else 100.0
+    return {
+        "total_segments": len(segments),
+        "total_issues": len(issues),
+        "high_severity": sum(1 for x in issues if x["severity"] == "high"),
+        "pronoun_consistency_pct": pron_pct,
+        "counts": counts,
+        "issues": issues[:250],
     }

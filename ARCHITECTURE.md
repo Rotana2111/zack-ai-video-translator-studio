@@ -42,13 +42,15 @@ Import Video (FFprobe + Video Fingerprint)
   │
   ▼
 3. Speaker Diarization & Voice Classification (speaker_engine.py, voice_classifier.py)
-   ├─ SpeechBrain ECAPA-TDNN 192-d clustering + audEERING Wav2Vec2 + acoustic F0/Formants
-   └─ Persistent Speaker-to-Character Assignment (assignment_manager.py -> SQLite voice_library.py)
+   ├─ SpeechBrain ECAPA-TDNN 192-d clustering + configurable similarity threshold + temporal continuity hysteresis smoother
+   ├─ audEERING Wav2Vec2 Age/Gender + acoustic F0/Formant fusion -> Persistent Character Profiles (relationship, pronoun_preference)
+   └─ Smart Sentence/Subtitle Re-Segmentation (merges same-speaker mid-sentence fragments, strictly respects speaker changes)
   │
   ▼
-4. Context-Aware Natural Translation & Khmer Compression (translation_engine.py, khmer_localizer.py)
-   ├─ 7 Khmer styles + Semantic Khmer Numbers/Units + 9-pt QA + 5-Level Fallback + Score Guard
-   └─ Dual Full Translation vs Shortened Dubbing Translation
+4. Gender-Aware & Context-Aware Translation + 9-Category QC Audit (translation_engine.py, khmer_localizer.py, review_panel.js)
+   ├─ 8 Khmer styles (incl. subtitle_friendly) + Rolling Context Summary + Gender Pronoun Consistency Engine (គាត់ vs នាង)
+   ├─ 9-Point Translation QA + 5-Level Fallback + 9-Category Project QC Audit + Dual Full/Shortened Dubbing
+   └─ Dedicated 📝 Review & QA Panel (inline text/speaker/character/pronoun/gender editor)
   │
   ▼
 5. Multi-Engine TTS & Candidate Preview (voice_engine.py)

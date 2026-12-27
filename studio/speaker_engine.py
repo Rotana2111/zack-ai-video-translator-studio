@@ -863,16 +863,22 @@ def _cluster_ecapa_embeddings(
     E_norm: np.ndarray,
     num_speakers: int | None,
     max_speakers: int,
+    similarity_threshold: float = 0.50,
+    f0_vals: list[float] | None = None,
+    f3_vals: list[float] | None = None,
 ) -> tuple[np.ndarray, int]:
     """
     Neural ECAPA-TDNN (192-dim L2-normalized) Global Speaker Clustering & Re-Identification:
       - Uses pure cosine distance directly in pretrained VoxCeleb speaker-embedding space
-      - Single-speaker homogeneity guard prevents emotional variation / BGM from splitting 1 speaker
-      - Post-cluster returning-speaker merge combines centroids with cosine similarity >= 0.50
+      - Outlier-resilient single-speaker homogeneity guard prevents pauses/emotion/volume/BGM from splitting 1 speaker
+      - Post-cluster returning-speaker merge combines centroids with cosine similarity >= similarity_threshold
+        (plus acoustic-corroborated merge when pitch & formant F3 confirm the exact same vocal tract)
     """
     n = E_norm.shape[0]
     if n < 2:
         return np.zeros(n, dtype=int), 1
+
+    sim_thresh = max(0.35, min(0.75, float(similarity_threshold or 0.50)))
 
     # Ensure unit L2 norm
     E = E_norm / (np.linalg.norm(E_norm, axis=1, keepdims=True) + 1e-8)
@@ -889,23 +895,24 @@ def _cluster_ecapa_embeddings(
         # Exact 2-segment special case (silhouette requires >= 3 samples, so compare ECAPA cosine distance directly!)
         if n == 2:
             cos_dist = float(1.0 - float(np.dot(E[0], E[1])))
-            if cos_dist >= 0.62:
+            if cos_dist >= max(0.55, 1.0 - sim_thresh + 0.12):
                 return np.array([0, 1], dtype=int), 2
         return np.zeros(n, dtype=int), 1
 
-    # Single-speaker homogeneity check in calibrated ECAPA-TDNN cosine distance space:
-    # Same-speaker clips (normal/fast/quiet/BGM) stay well below p90 < 0.58 & median < 0.45.
-    # Real multi-speaker TV/movie scenes (e.g., 4-5 family members in one room) have median >= 0.68!
+    # Outlier-resilient single-speaker homogeneity check in calibrated ECAPA-TDNN cosine distance space:
+    # Same-speaker clips across 10+ sentences (even with pauses, volume, emotion, or BGM shifts)
+    # have low median (<0.44) & p80 (<0.54), whereas multi-speaker scenes have median >= 0.62!
     dists = pdist(E, metric="cosine") if n >= 2 else np.array([0.0])
     d_med = float(np.median(dists))
+    d_p80 = float(np.percentile(dists, 80))
     d_p90 = float(np.percentile(dists, 90))
-    if d_p90 < 0.58 and d_med < 0.45:
+    if (d_med < 0.44 and d_p80 < 0.54) or (d_p90 < 0.58 and d_med < 0.45):
         return np.zeros(n, dtype=int), 1
 
     best_k = 1
     # Adaptive silhouette threshold: real multi-speaker rooms (d_med >= 0.68) have naturally
     # tighter inter-cluster silhouettes (0.16..0.24) than studio-clean synthetic 2-speaker clips!
-    best_score = 0.16 if d_med >= 0.68 else 0.24
+    best_score = 0.16 if d_med >= 0.68 else 0.25
     best_labels = np.zeros(n, dtype=int)
 
     for k in range(2, upper_k + 1):
@@ -913,7 +920,7 @@ def _cluster_ecapa_embeddings(
             clust = AgglomerativeClustering(n_clusters=k, metric="cosine", linkage="average")
             cand = clust.fit_predict(E)
             counts = np.bincount(cand)
-            if np.min(counts) == 1 and ((n >= 12) or (n >= 7 and k > 2)):
+            if np.min(counts) == 1 and ((n >= 10) or (n >= 6 and k > 2)):
                 continue
             sil = float(silhouette_score(E, cand, metric="cosine"))
             if sil > best_score:
@@ -923,10 +930,13 @@ def _cluster_ecapa_embeddings(
         except Exception:
             continue
 
-    # Post-cluster Returning-Speaker Merge:
-    # Two clusters with ECAPA-TDNN centroid cosine similarity >= 0.56 are the SAME returning speaker -> merge!
+    # Post-cluster Returning-Speaker & Same-Voice Merge:
+    # Merges clusters whose ECAPA centroid cosine similarity >= sim_thresh (0.50 default),
+    # OR (sim >= sim_thresh - 0.06 AND matching vocal-tract F0/F3 acoustics)!
     if best_k > 1:
         merged = best_labels.copy()
+        f0_arr = np.array(f0_vals, dtype=np.float32) if (f0_vals and len(f0_vals) == n) else None
+        f3_arr = np.array(f3_vals, dtype=np.float32) if (f3_vals and len(f3_vals) == n) else None
         changed = True
         while changed:
             changed = False
@@ -934,14 +944,35 @@ def _cluster_ecapa_embeddings(
             if len(uniq) <= 1:
                 break
             centers = {}
+            c_f0 = {}
+            c_f3 = {}
             for cid in uniq:
-                v = np.mean(E[merged == cid], axis=0)
+                mask = merged == cid
+                v = np.mean(E[mask], axis=0)
                 centers[cid] = v / (np.linalg.norm(v) + 1e-8)
+                if f0_arr is not None:
+                    vf = f0_arr[mask]
+                    vf = vf[(vf > 65.0) & (vf < 355.0)]
+                    c_f0[cid] = float(np.median(vf)) if len(vf) else 0.0
+                if f3_arr is not None:
+                    v3 = f3_arr[mask]
+                    v3 = v3[(v3 > 1800.0) & (v3 < 3900.0)]
+                    c_f3[cid] = float(np.median(v3)) if len(v3) else 0.0
             for i_idx in range(len(uniq)):
                 for j_idx in range(i_idx + 1, len(uniq)):
                     c1, c2 = uniq[i_idx], uniq[j_idx]
                     sim = float(np.dot(centers[c1], centers[c2]))
-                    if sim >= 0.56:
+                    ac_match = False
+                    if sim >= max(0.36, sim_thresh - 0.06) and c_f0.get(c1, 0) > 0 and c_f0.get(c2, 0) > 0:
+                        f0_diff = abs(c_f0[c1] - c_f0[c2])
+                        f3_ok = (
+                            c_f3.get(c1, 0) <= 0
+                            or c_f3.get(c2, 0) <= 0
+                            or abs(c_f3[c1] - c_f3[c2]) <= 180.0
+                        )
+                        if f0_diff <= 18.0 and f3_ok:
+                            ac_match = True
+                    if sim >= sim_thresh or ac_match:
                         merged[merged == c2] = c1
                         changed = True
                         break
@@ -953,6 +984,73 @@ def _cluster_ecapa_embeddings(
         best_k = len(final_uniq)
 
     return best_labels, best_k
+
+
+def _apply_temporal_speaker_continuity(
+    segments: list[Segment],
+    labels: list[int],
+    embeddings: list[np.ndarray | None],
+    centers: dict[int, np.ndarray],
+) -> tuple[list[int], int]:
+    """
+    Temporal Continuity & Hysteresis Smoother:
+      1. Eliminates A -> B -> A single-segment speaker-switching islands across short pauses (<= 2.2s)
+         unless B beats A in ECAPA cosine similarity by a strong margin (>= 0.16).
+      2. Requires a clear acoustic margin (>= 0.08) before switching speakers across rapid continuous
+         utterances (gap <= 0.65s, non-overlapping) so pauses/loudness/BGM shifts never cause flicker.
+    Never merges genuinely distinct speakers (e.g. alternating 2M+2F scenes have margins 0.35-0.75).
+    """
+    n = len(segments)
+    if n < 3 or len(centers) <= 1:
+        return labels, 0
+
+    out = list(labels)
+    smoothed = 0
+
+    # Pass 1: Eliminate isolated A -> B -> A islands without strong acoustic proof
+    for i in range(1, n - 1):
+        if out[i] == out[i - 1] or out[i - 1] != out[i + 1]:
+            continue
+        if segments[i].overlap_detected:
+            continue
+        gap_prev = max(0.0, float(segments[i].start) - float(segments[i - 1].end))
+        gap_next = max(0.0, float(segments[i + 1].start) - float(segments[i].end))
+        if gap_prev > 2.2 or gap_next > 2.2:
+            continue
+        emb = embeddings[i]
+        cand_a = out[i - 1]
+        cand_b = out[i]
+        if emb is None or cand_a not in centers or cand_b not in centers:
+            out[i] = cand_a
+            smoothed += 1
+            continue
+        sim_a = float(np.dot(emb, centers[cand_a]))
+        sim_b = float(np.dot(emb, centers[cand_b]))
+        if (sim_b - sim_a) < 0.16:
+            out[i] = cand_a
+            smoothed += 1
+
+    # Pass 2: Gentle hysteresis on rapid continuous non-overlapping speech (gap <= 0.65s)
+    for i in range(1, n):
+        if out[i] == out[i - 1] or segments[i].overlap_detected:
+            continue
+        gap_prev = max(0.0, float(segments[i].start) - float(segments[i - 1].end))
+        if gap_prev > 0.65:
+            continue
+        emb = embeddings[i]
+        prev_c = out[i - 1]
+        cur_c = out[i]
+        if emb is None or prev_c not in centers or cur_c not in centers:
+            continue
+        sim_prev = float(np.dot(emb, centers[prev_c]))
+        sim_cur = float(np.dot(emb, centers[cur_c]))
+        if (sim_cur - sim_prev) < 0.08:
+            out[i] = prev_c
+            smoothed += 1
+
+    if smoothed > 0:
+        log.info("Temporal speaker continuity smoothed %d spurious speaker flip(s)", smoothed)
+    return out, smoothed
 
 
 def _refine_medium_confidence_speaker(
@@ -1114,6 +1212,8 @@ def diarize_and_match_speakers(
     project_dir: str | Path | None = None,
     video_fingerprint: str = "",
     audio_fingerprint: str = "",
+    similarity_threshold: float = 0.50,
+    temporal_smoothing: bool = True,
 ) -> tuple[list[Segment], list[SpeakerProfile]]:
     """
     Advanced Multi-Speaker Detection & Voice Characteristic Classification Pipeline:
@@ -1196,7 +1296,16 @@ def diarize_and_match_speakers(
         other_ecapa_idx = [i for i in ecapa_valid_indices if i not in set(cluster_indices)]
 
         E_cluster = np.vstack([ecapa_embeddings[i] for i in cluster_indices])
-        valid_labels, best_k = _cluster_ecapa_embeddings(E_cluster, num_speakers, max_speakers)
+        c_f0s = [f0s[i] for i in cluster_indices]
+        c_f3s = [float(seg_stats[i].get("formant_f3", 0.0)) for i in cluster_indices]
+        valid_labels, best_k = _cluster_ecapa_embeddings(
+            E_cluster,
+            num_speakers,
+            max_speakers,
+            similarity_threshold=similarity_threshold,
+            f0_vals=c_f0s,
+            f3_vals=c_f3s,
+        )
 
         ecapa_centers = {}
         for cid in range(best_k):
@@ -1225,6 +1334,14 @@ def diarize_and_match_speakers(
                     labels[i] = labels[i - 1]
                 else:
                     labels[i] = next((labels[j] for j in range(i + 1, len(segments)) if labels[j] != -1), 0)
+
+        # Temporal Continuity & Hysteresis Smoother (prevents pauses/loudness/BGM from causing speaker flicker!)
+        if temporal_smoothing and best_k > 1 and num_speakers is None:
+            norm_embs = [
+                (e / (np.linalg.norm(e) + 1e-8)) if e is not None else None
+                for e in ecapa_embeddings
+            ]
+            labels, _ = _apply_temporal_speaker_continuity(segments, labels, norm_embs, ecapa_centers)
     else:
         all_e = [float(seg_stats[i]["energy_db"]) for i in valid_indices]
         med_e = float(np.median(all_e)) if all_e else -25.0
